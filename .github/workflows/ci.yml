@@ -4,12 +4,25 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
+    inputs:
+      package_version:
+        description: 'Optional NuGet version override (e.g. 0.1.55-alpha.1); empty uses Clef.Pdf.csproj'
+        required: false
+        default: ''
+        type: string
+      run_tests:
+        description: 'Run full test suite before building NuGet package'
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: read
 
 jobs:
   test:
+    if: github.event_name != 'workflow_dispatch' || inputs.run_tests
     runs-on: ubuntu-24.04
     strategy:
       fail-fast: false
@@ -78,4 +91,15 @@ jobs:
       - name: Build shipped native libraries
         run: scripts/ci/native.sh linux-x64 linux-musl-x64
       - name: Pack and verify Clef.Pdf
+        env:
+          CLEF_PACKAGE_VERSION: ${{ inputs.package_version }}
         run: packaging/test.sh
+      - name: Upload NuGet package artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: clef-pdf-nuget${{ inputs.package_version && format('-{0}', inputs.package_version) || '' }}
+          path: |
+            .tmp/packaging/feed/*.nupkg
+            .tmp/packaging/feed/*.snupkg
+          if-no-files-found: error
+          retention-days: 14

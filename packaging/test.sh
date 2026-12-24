@@ -13,7 +13,12 @@ mkdir -p "$work/feed" "$work/core" "$work/ns2"
 fail() { echo "FAIL: $*" >&2; exit 1; }
 sha256() { (if command -v sha256sum >/dev/null; then sha256sum "$1"; else shasum -a 256 "$1"; fi) | cut -d' ' -f1; }
 
-dotnet pack "$root/src/Clef.Pdf" -c Release -o "$work/feed" -v q -nologo >"$work/pack.log" 2>&1 || { tail -20 "$work/pack.log" >&2; fail "dotnet pack Clef.Pdf"; }
+if [ -n "${CLEF_PACKAGE_VERSION:-}" ]; then
+    [[ "$CLEF_PACKAGE_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]] || fail "invalid CLEF_PACKAGE_VERSION: $CLEF_PACKAGE_VERSION"
+    dotnet pack "$root/src/Clef.Pdf" -c Release -p:Version="$CLEF_PACKAGE_VERSION" -o "$work/feed" -v q -nologo >"$work/pack.log" 2>&1 || { tail -20 "$work/pack.log" >&2; fail "dotnet pack Clef.Pdf"; }
+else
+    dotnet pack "$root/src/Clef.Pdf" -c Release -o "$work/feed" -v q -nologo >"$work/pack.log" 2>&1 || { tail -20 "$work/pack.log" >&2; fail "dotnet pack Clef.Pdf"; }
+fi
 dotnet build "$root/tests/tools/ApiTool" -c Release -v q -nologo >"$work/tool.log" 2>&1 || { tail -20 "$work/tool.log" >&2; fail "tests/tools/ApiTool"; }
 
 value() { sed -n "s:.*<$1>\(.*\)</$1>.*:\1:p" "$2" | head -1; }
