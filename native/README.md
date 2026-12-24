@@ -16,7 +16,7 @@ the rules are in [docs/ABI.md](../docs/ABI.md).
 
 ```sh
 scripts/native/fetch-tools.sh              # pinned zig 0.17.1 -> .tools/
-engine/build.sh x86_64-linux-v2            # Stave -> .tmp/native/clef_writer-x86_64-linux-v2.o (in Lima)
+engine/build.sh x86_64-linux-v2            # Stave -> .tmp/native/clef_writer-x86_64-linux-v2.o (direct on Linux x64/arm64, or Lima on macOS)
 scripts/native/build.sh [rid ...]          # -> native/bin/<rid>/libclef_writer.so (fails if build paths leak)
 ```
 
