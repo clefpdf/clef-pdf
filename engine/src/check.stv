@@ -1,0 +1,476 @@
+// Checks a whole page stream (native/include/clef_writer.h) before anything of it is drawn. page.stv relies on every check here.
+
+import num;
+import part;
+import std.string;
+import std.vec;
+import type0;
+
+pub const OP_MATRIX: u32 = 1;
+pub const OP_RECT: u32 = 2;
+pub const OP_GLYPHS: u32 = 3;
+pub const OP_IMAGE: u32 = 4;
+pub const OP_LINK_URI: u32 = 5;
+pub const OP_LINK_DEST: u32 = 6;
+pub const OP_DEST: u32 = 7;
+pub const OP_SAVE: u32 = 8;
+pub const OP_RESTORE: u32 = 9;
+pub const OP_CLIP: u32 = 10;
+pub const OP_PATH: u32 = 11;
+pub const OP_GRADIENT: u32 = 12;
+pub const OP_TEXT: u32 = 13;
+pub const OP_IMAGE_BLEND: u32 = 14;
+pub const OP_LAYER: u32 = 15;
+pub const OP_LAYER_MASK: u32 = 16;
+pub const OP_LAYER_END: u32 = 17;
+pub const OP_TEMPLATE: u32 = 18;
+
+pub const HEAD: usize = 8;
+pub const GLYPHS_HEAD: usize = 36;
+pub const TEXT_HEAD: usize = 64;
+pub const GLYPH: usize = 16;
+pub const CLIP_HEAD: usize = 12;
+pub const PATH_HEAD: usize = 48;
+pub const GRADIENT_HEAD: usize = 60;
+pub const STOP: usize = 8;
+
+const MAX_NESTING: usize = 64;
+// clef-pdf's renderer drops groups and masks that are nested deeper than 8. Text and shapes may need one more group.
+pub const MAX_RASTER_LAYERS: usize = 6;
+
+// What is open while the stream is checked.
+const OPEN_SAVE: u8 = 1;
+const OPEN_LAYER: u8 = 2;
+const OPEN_MASK: u8 = 3;
+
+const NOT_FINITE: &str = "a number is not finite";
+const LENGTH: &str = "wrong record length";
+const PADDING: &str = "padding is not zero";
+
+pub fn pad4(n: usize) -> usize {
+    return (n + 3) & (~3usize);
+}
+
+// All bits of it are set in a float that is not finite.
+const EXPONENT: u32 = 0x7F80_0000;
+
+fn finite(b: &[u8], from_off: usize, to_off: usize) -> bool {
+    let mut at = from_off;
+    while at < to_off {
+        if (num.read_u32(b, at) & EXPONENT) == EXPONENT {
+            return false;
+        }
+        at = at + 4;
+    }
+    return true;
+}
+
+fn zeros(b: &[u8], from_off: usize, to_off: usize) -> bool {
+    for i in from_off..to_off {
+        if b[i] != 0 {
+            return false;
+        }
+    }
+    return true;
+}
+
+fn fixed(b: &[u8], n: usize, floats_from: usize, floats_to: usize) -> &str {
+    if b.len() != n {
+        return LENGTH;
+    }
+    return if finite(b, floats_from, floats_to) then "" else NOT_FINITE;
+}
+
+// The text of a link or destination at the end of `b`, whose length is the u32 before it.
+fn check_text(b: &[u8], at: usize, floats: usize) -> &str {
+    if b.len() < at {
+        return LENGTH;
+    }
+    let t = num.read_u32(b, at - 4) as usize;
+    if b.len() != at + pad4(t) {
+        return LENGTH;
+    }
+    if t == 0 {
+        return "a link or destination without text";
+    }
+    if !string.valid_utf8(&b[at..at + t]) {
+        return "malformed UTF-8";
+    }
+    if !zeros(b, at + t, b.len()) {
+        return PADDING;
+    }
+    return if finite(b, 0, floats) then "" else NOT_FINITE;
+}
+
+// The glyphs and text of GLYPHS and TEXT. The two counts are the last fields before `head`.
+fn check_run(b: &[u8], head: usize, font: u32, fonts: &[type0.Face]) -> &str {
+    // usize has 64 bits on every target, so these products cannot overflow.
+    let n = num.read_u32(b, head - 8) as usize;
+    let t = num.read_u32(b, head - 4) as usize;
+    let text_at = head + GLYPH * n;
+    if b.len() != text_at + pad4(2 * t) {
+        return LENGTH;
+    }
+    if font == 0 || (font as usize) > fonts.len() {
+        return "unknown font";
+    }
+    let count = fonts[(font - 1) as usize].glyph_count();
+    let clusters = if t == 0 then 1u32 else t as% u32;
+    let mut last: u32 = 0;
+    for i in 0..n {
+        let g = num.read_4(b, head + i * GLYPH);
+        let id = g.extract::<0>();
+        let endless = ((g.extract::<1>() & EXPONENT) == EXPONENT) | ((g.extract::<2>() & EXPONENT) == EXPONENT);
+        let c = g.extract::<3>();
+        if (id >= count) | endless | (c < last) | (c >= clusters) {
+            return if id >= count then "glyph id not in the font" else if endless then NOT_FINITE else "bad cluster";
+        }
+        last = c;
+    }
+    return if zeros(b, text_at + 2 * t, b.len()) then "" else PADDING;
+}
+
+fn check_glyphs(b: &[u8], fonts: &[type0.Face]) -> &str {
+    if b.len() < GLYPHS_HEAD {
+        return LENGTH;
+    }
+    if !finite(b, 4, 16) || !finite(b, 20, 28) {
+        return NOT_FINITE;
+    }
+    if !(num.read_f32(b, 4) > 0.0) {
+        return "font size is not greater than 0";
+    }
+    if num.read_f32(b, 24) < 0.0 {
+        return "negative line width";
+    }
+    return check_run(b, GLYPHS_HEAD, num.read_u32(b, 0), fonts);
+}
+
+fn check_paint(b: &[u8], gradients: usize) -> &str {
+    if (num.read_u32(b, 4) as usize) > gradients {
+        return "unknown gradient";
+    }
+    return if num.read_u32(b, 8) > 15 then "unknown blend mode" else "";
+}
+
+// Verbs, padding and numbers from `at` to the end of `b`.
+fn check_path(b: &[u8], at: usize, verbs: usize, numbers: usize) -> &str {
+    let numbers_at = at + pad4(verbs);
+    if b.len() != numbers_at + 4 * numbers {
+        return LENGTH;
+    }
+    let mut need: usize = 0;
+    let mut open = false;
+    for i in at..at + verbs {
+        let v = b[i];
+        if v > 3 {
+            return "unknown path verb";
+        }
+        if v != 0 && !open {
+            return "a contour does not start with a move";
+        }
+        open = v != 3;
+        need = need + (if v == 2 then 6 else if v == 3 then 0 else 2);
+    }
+    if need != numbers {
+        return "the path verbs need another count of numbers";
+    }
+    if !zeros(b, at + verbs, numbers_at) {
+        return PADDING;
+    }
+    return if finite(b, numbers_at, b.len()) then "" else NOT_FINITE;
+}
+
+fn check_clip(b: &[u8]) -> &str {
+    if b.len() < CLIP_HEAD {
+        return LENGTH;
+    }
+    if num.read_u32(b, 0) > 1 {
+        return "unknown fill rule";
+    }
+    return check_path(b, CLIP_HEAD, num.read_u32(b, 4) as usize, num.read_u32(b, 8) as usize);
+}
+
+fn check_shape(b: &[u8], gradients: usize) -> &str {
+    if b.len() < PATH_HEAD {
+        return LENGTH;
+    }
+    let paint = check_paint(b, gradients);
+    if paint.len() != 0 {
+        return paint;
+    }
+    let flags = num.read_u32(b, 12);
+    if flags > 7 || (flags & 3) == 0 {
+        return "neither fill nor stroke, or an unknown flag";
+    }
+    if !finite(b, 16, 24) || !finite(b, 32, 36) {
+        return NOT_FINITE;
+    }
+    if num.read_f32(b, 16) < 0.0 || num.read_f32(b, 32) < 0.0 {
+        return "negative line width or dash phase";
+    }
+    if num.read_f32(b, 20) < 1.0 {
+        return "the miter limit is below 1";
+    }
+    if num.read_u32(b, 24) > 2 || num.read_u32(b, 28) > 2 {
+        return "unknown line cap or join";
+    }
+    let dashes = num.read_u32(b, 36) as usize;
+    let at = PATH_HEAD + 4 * dashes;
+    if b.len() < at {
+        return LENGTH;
+    }
+    if (dashes & 1) != 0 {
+        return "an odd number of dashes";
+    }
+    if !finite(b, PATH_HEAD, at) {
+        return NOT_FINITE;
+    }
+    let mut sum: f64 = 0.0;
+    for i in 0..dashes {
+        let d = num.read_f32(b, PATH_HEAD + 4 * i);
+        if d < 0.0 {
+            return "a negative dash";
+        }
+        sum = sum + d;
+    }
+    if dashes > 0 && !(sum > 0.0) {
+        return "all dashes are 0";
+    }
+    return check_path(b, at, num.read_u32(b, 40) as usize, num.read_u32(b, 44) as usize);
+}
+
+fn check_gradient(b: &[u8]) -> &str {
+    if b.len() < GRADIENT_HEAD {
+        return LENGTH;
+    }
+    let stops = num.read_u32(b, 56) as usize;
+    if b.len() != GRADIENT_HEAD + STOP * stops {
+        return LENGTH;
+    }
+    let kind = num.read_u32(b, 0);
+    if kind < 1 || kind > 3 || num.read_u32(b, 4) > 3 {
+        return "unknown gradient kind or extend flag";
+    }
+    if !finite(b, 8, 56) {
+        return NOT_FINITE;
+    }
+    let det = num.read_f32(b, 8) * num.read_f32(b, 20) - num.read_f32(b, 12) * num.read_f32(b, 16);
+    if det == 0.0 {
+        return "the gradient matrix is singular";
+    }
+    if kind == 2 && (num.read_f32(b, 40) < 0.0 || num.read_f32(b, 52) < 0.0) {
+        return "a negative radius";
+    }
+    if kind == 3 {
+        let start = num.read_f32(b, 40);
+        let end = num.read_f32(b, 44);
+        if !(start >= 0.0 && start < end && end <= 360.0) {
+            return "the angles are not 0 <= start < end <= 360";
+        }
+    }
+    // Fields that the kind does not use, so that they stay free for later.
+    if kind != 2 && (num.read_f32(b, 48) != 0.0 || num.read_f32(b, 52) != 0.0) {
+        return "an unused number of the geometry is not 0";
+    }
+    if stops < 2 {
+        return "a gradient needs two stops";
+    }
+    let mut last: f64 = 0.0;
+    for i in 0..stops {
+        if !finite(b, GRADIENT_HEAD + STOP * i, GRADIENT_HEAD + STOP * i + 4) {
+            return NOT_FINITE;
+        }
+        let t = num.read_f32(b, GRADIENT_HEAD + STOP * i);
+        if t < last || (i == 0 && t != 0.0) || (i + 1 == stops && t != 1.0) {
+            return "the offsets do not rise from 0 to 1";
+        }
+        last = t;
+    }
+    return "";
+}
+
+fn check_styled_text(b: &[u8], fonts: &[type0.Face], gradients: usize) -> &str {
+    if b.len() < TEXT_HEAD {
+        return LENGTH;
+    }
+    let paint = check_paint(b, gradients);
+    if paint.len() != 0 {
+        return paint;
+    }
+    let flags = num.read_u32(b, 12);
+    if flags < 1 || flags > 3 {
+        return "neither fill nor stroke, or an unknown flag";
+    }
+    if !finite(b, 16, 24) || !finite(b, 32, 56) {
+        return NOT_FINITE;
+    }
+    if !(num.read_f32(b, 32) > 0.0) {
+        return "font size is not greater than 0";
+    }
+    if num.read_f32(b, 16) < 0.0 || num.read_f32(b, 52) < 0.0 {
+        return "negative line width";
+    }
+    if num.read_f32(b, 52) > 0.0 && (flags & 1) == 0 {
+        return "a bold width without the fill flag";
+    }
+    if num.read_f32(b, 20) < 1.0 {
+        return "the miter limit is below 1";
+    }
+    if num.read_u32(b, 24) > 2 {
+        return "unknown line join";
+    }
+    if num.read_f32(b, 44) == 0.0 {
+        return "scale x is 0";
+    }
+    return check_run(b, TEXT_HEAD, num.read_u32(b, 28), fonts);
+}
+
+fn check_image(b: &[u8], len: usize, images: &[part.Image], in_template: bool) -> &str {
+    let why = fixed(b, len, 4, 20);
+    if why.len() != 0 {
+        return why;
+    }
+    let id = num.read_u32(b, 0) as usize;
+    if id == 0 || id > images.len() {
+        return "unknown image";
+    }
+    if in_template && images[id - 1].linked {
+        return "a template cannot hold an imported page with links or destinations";
+    }
+    if len > 20 && num.read_u32(b, 20) > 255 {
+        return "alpha is above 255";
+    }
+    return if len > 20 && num.read_u32(b, 24) > 15 then "unknown blend mode" else "";
+}
+
+fn check_layer(b: &[u8]) -> &str {
+    let why = fixed(b, 28, 0, 16);
+    if why.len() != 0 {
+        return why;
+    }
+    if num.read_u32(b, 16) > 255 {
+        return "alpha is above 255";
+    }
+    if num.read_u32(b, 20) > 15 {
+        return "unknown blend mode";
+    }
+    return if num.read_u32(b, 24) > 3 then "unknown layer flag" else "";
+}
+
+fn check_template(b: &[u8], templates: usize, in_template: bool) -> &str {
+    let why = fixed(b, 12, 4, 12);
+    if why.len() != 0 {
+        return why;
+    }
+    let id = num.read_u32(b, 0) as usize;
+    if id == 0 || id > templates {
+        return if in_template then "not a template that was reserved before this one" else "unknown template";
+    }
+    return "";
+}
+
+// Keeps `open` in step with the records that nest.
+fn nest(op: u32, open: &mut vec.Vec<u8>, raster: bool) -> &str {
+    let top = if open.is_empty() then 0u8 else open[open.len() - 1];
+    if op == OP_SAVE || op == OP_LAYER {
+        if open.len() >= MAX_NESTING {
+            return "nested too deeply";
+        }
+        open.push(if op == OP_SAVE then OPEN_SAVE else OPEN_LAYER);
+        if raster && op == OP_LAYER {
+            let mut layers: usize = 0;
+            for k in &*open {
+                if *k != OPEN_SAVE {
+                    layers = layers + 1;
+                }
+            }
+            if layers > MAX_RASTER_LAYERS {
+                return "a document that is only drawn allows 6 layers inside each other";
+            }
+        }
+        return "";
+    }
+    if op == OP_RESTORE && top != OPEN_SAVE {
+        return "RESTORE without SAVE in this part of the layer";
+    }
+    if op == OP_LAYER_MASK {
+        if top != OPEN_LAYER {
+            return "LAYER_MASK outside of a layer's content";
+        }
+        open[open.len() - 1] = OPEN_MASK;
+        return "";
+    }
+    if op == OP_LAYER_END && top != OPEN_LAYER && top != OPEN_MASK {
+        return "LAYER_END without LAYER";
+    }
+    let _ = open.pop();
+    return "";
+}
+
+// Empty when the whole stream is valid, else what is wrong. The ids of templates go from 1 to `templates`.
+pub fn check(s: &[u8], fonts: &[type0.Face], images: &[part.Image], templates: usize, in_template: bool, raster: bool) -> string.String {
+    let mut open = vec.Vec::<u8>.new();
+    let mut gradients: usize = 0;
+    let mut at: usize = 0;
+    while at < s.len() {
+        let mut why: &str = "record is cut off";
+        if s.len() - at >= HEAD {
+            let op = num.read_u32(s, at);
+            let n = num.read_u32(s, at + 4) as usize;
+            if (n & 3) != 0 {
+                why = "record length is not a multiple of 4";
+            } else if n <= s.len() - at - HEAD {
+                let b = &s[at + HEAD..at + HEAD + n];
+                if op == OP_MATRIX {
+                    why = fixed(b, 24, 0, 24);
+                } else if op == OP_RECT {
+                    why = fixed(b, 20, 0, 16);
+                } else if op == OP_GLYPHS {
+                    why = check_glyphs(b, fonts);
+                } else if op == OP_IMAGE {
+                    why = check_image(b, 20, images, in_template);
+                } else if in_template && (op == OP_LINK_URI || op == OP_LINK_DEST || op == OP_DEST) {
+                    why = "a template cannot hold links or destinations";
+                } else if op == OP_LINK_URI || op == OP_LINK_DEST {
+                    why = check_text(b, 20, 16);
+                } else if op == OP_DEST {
+                    why = check_text(b, 12, 8);
+                } else if op == OP_CLIP {
+                    why = check_clip(b);
+                } else if op == OP_PATH {
+                    why = check_shape(b, gradients);
+                } else if op == OP_GRADIENT {
+                    why = check_gradient(b);
+                    gradients = gradients + 1;
+                } else if op == OP_TEXT {
+                    why = check_styled_text(b, fonts, gradients);
+                } else if op == OP_IMAGE_BLEND {
+                    why = check_image(b, 28, images, in_template);
+                } else if op == OP_TEMPLATE {
+                    why = check_template(b, templates, in_template);
+                } else if op == OP_SAVE || op == OP_RESTORE || op == OP_LAYER_END {
+                    why = if n != 0 then LENGTH else nest(op, &mut open, raster);
+                } else if op == OP_LAYER {
+                    why = check_layer(b);
+                    if why.len() == 0 {
+                        why = nest(op, &mut open, raster);
+                    }
+                } else if op == OP_LAYER_MASK {
+                    why = if n != 4 then LENGTH else if num.read_u32(b, 0) > 1 then "unknown mask kind" else nest(op, &mut open, raster);
+                } else {
+                    why = "unknown record";
+                }
+                if why.len() == 0 {
+                    at = at + HEAD + n;
+                    continue;
+                }
+            }
+        }
+        return f"page stream, byte {at}: {why}";
+    }
+    if !open.is_empty() {
+        return f"page stream, byte {at}: SAVE or LAYER is still open at the end";
+    }
+    return string.String.new();
+}

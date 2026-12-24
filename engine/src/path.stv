@@ -1,0 +1,213 @@
+// Matrices, and paths with their PDF operators.
+
+import num;
+import std.vec;
+
+pub const MOVE: u8 = 0;
+pub const LINE: u8 = 1;
+pub const CUBIC: u8 = 2;
+pub const CLOSE: u8 = 3;
+
+pub struct Matrix {
+    pub a: f64,
+    pub b: f64,
+    pub c: f64,
+    pub d: f64,
+    pub e: f64,
+    pub f: f64,
+}
+
+impl Copy for Matrix {}
+
+pub const IDENTITY: Matrix = Matrix.{ a: 1.0, b: 0.0, c: 0.0, d: 1.0, e: 0.0, f: 0.0 };
+
+impl Matrix {
+    pub fn read(b: &[u8], at: usize) -> Matrix {
+        return Matrix.{
+            a: num.read_f32(b, at),
+            b: num.read_f32(b, at + 4),
+            c: num.read_f32(b, at + 8),
+            d: num.read_f32(b, at + 12),
+            e: num.read_f32(b, at + 16),
+            f: num.read_f32(b, at + 20),
+        };
+    }
+
+    pub fn apply(self, x: f64, y: f64) -> (f64, f64) {
+        return (x * self.a + y * self.c + self.e, x * self.b + y * self.d + self.f);
+    }
+
+    // First `first`, then this one.
+    pub fn after(self, first: Matrix) -> Matrix {
+        return Matrix.{
+            a: self.a * first.a + self.c * first.b,
+            b: self.b * first.a + self.d * first.b,
+            c: self.a * first.c + self.c * first.d,
+            d: self.b * first.c + self.d * first.d,
+            e: self.a * first.e + self.c * first.f + self.e,
+            f: self.b * first.e + self.d * first.f + self.f,
+        };
+    }
+
+    pub fn det(self) -> f64 {
+        return self.a * self.d - self.b * self.c;
+    }
+
+    // Everything collapses to a line or point; viewers disagree on how to draw that.
+    pub fn singular(self) -> bool {
+        return !(self.det().abs() >= 1.0e-12);
+    }
+
+    // Only for a matrix with a determinant other than 0.
+    pub fn inverse(self) -> Matrix {
+        let k = 1.0 / self.det();
+        return Matrix.{
+            a: self.d * k,
+            b: -self.b * k,
+            c: -self.c * k,
+            d: self.a * k,
+            e: (self.c * self.f - self.d * self.e) * k,
+            f: (self.b * self.e - self.a * self.f) * k,
+        };
+    }
+
+    // The largest factor by which a length can grow, or a little more.
+    pub fn scale(self) -> f64 {
+        return (self.a * self.a + self.b * self.b + self.c * self.c + self.d * self.d).sqrt();
+    }
+
+    pub fn moves_only(self) -> bool {
+        return self.a == 1.0 && self.b == 0.0 && self.c == 0.0 && self.d == 1.0;
+    }
+
+    pub fn list(self) -> [f64; 6] {
+        return [self.a, self.b, self.c, self.d, self.e, self.f];
+    }
+}
+
+// Left, top, right, bottom. Empty when right <= left or bottom <= top.
+pub type Box = [f64; 4];
+
+pub fn meet(a: Box, b: Box) -> Box {
+    return [a[0].max(b[0]), a[1].max(b[1]), a[2].min(b[2]), a[3].min(b[3])];
+}
+
+pub fn is_empty(b: Box) -> bool {
+    return !(b[2] > b[0] && b[3] > b[1]);
+}
+
+pub fn grow(b: Box, by: f64) -> Box {
+    return [b[0] - by, b[1] - by, b[2] + by, b[3] + by];
+}
+
+// The box around a transformed box.
+pub fn map_box(m: Matrix, b: Box) -> Box {
+    let (x0, y0) = m.apply(b[0], b[1]);
+    let (x1, y1) = m.apply(b[2], b[1]);
+    let (x2, y2) = m.apply(b[0], b[3]);
+    let (x3, y3) = m.apply(b[2], b[3]);
+    return [x0.min(x1).min(x2).min(x3), y0.min(y1).min(y2).min(y3), x0.max(x1).max(x2).max(x3), y0.max(y1).max(y2).max(y3)];
+}
+
+pub struct Path {
+    pub verbs: vec.Vec<u8>,
+    // x and y of all points, in the order of the verbs.
+    pub pts: vec.Vec<f64>,
+}
+
+impl Path {
+    pub fn new() -> Path {
+        return Path.{ verbs: vec.Vec::<u8>.new(), pts: vec.Vec::<f64>.new() };
+    }
+
+    // From a record that passed the check.
+    pub fn read(b: &[u8], at: usize, verbs: usize, numbers: usize) -> Path {
+        let mut p = Path.{ verbs: vec.Vec.from_slice(&b[at..at + verbs]), pts: vec.Vec::<f64>.with_capacity(numbers) };
+        let first = at + ((verbs + 3) & (~3usize));
+        for i in 0..numbers {
+            p.pts.push(num.read_f32(b, first + 4 * i));
+        }
+        return p;
+    }
+
+    pub fn move_to(&mut self, x: f64, y: f64) {
+        self.verbs.push(MOVE);
+        self.pts.push(x);
+        self.pts.push(y);
+    }
+
+    pub fn line_to(&mut self, x: f64, y: f64) {
+        self.verbs.push(LINE);
+        self.pts.push(x);
+        self.pts.push(y);
+    }
+
+    pub fn cubic_to(&mut self, p: [f64; 6]) {
+        self.verbs.push(CUBIC);
+        self.pts.extend_from_slice(&p);
+    }
+
+    pub fn close(&mut self) {
+        self.verbs.push(CLOSE);
+    }
+
+    pub fn map(&mut self, m: Matrix) {
+        let p = self.pts.as_mut_slice();
+        for i in 0..p.len() / 2 {
+            let (x, y) = m.apply(p[2 * i], p[2 * i + 1]);
+            p[2 * i] = x;
+            p[2 * i + 1] = y;
+        }
+    }
+
+    // Around all points, control points included.
+    pub fn bounds(&self) -> Box {
+        let p = self.pts.as_slice();
+        if p.len() == 0 {
+            return [0.0, 0.0, 0.0, 0.0];
+        }
+        let mut b: Box = [p[0], p[1], p[0], p[1]];
+        for i in 1..p.len() / 2 {
+            let x = p[2 * i];
+            let y = p[2 * i + 1];
+            b = [b[0].min(x), b[1].min(y), b[2].max(x), b[3].max(y)];
+        }
+        return b;
+    }
+
+    // The box, if the path is one rectangle with sides along the axes.
+    pub fn as_box(&self) -> Option<Box> {
+        let v = self.verbs.as_slice();
+        let p = self.pts.as_slice();
+        if v.len() < 4 || v.len() > 6 || v[0] != MOVE || v[1] != LINE || v[2] != LINE || v[3] != LINE {
+            return Option.None;
+        }
+        let back = v.len() > 4 && v[4] == LINE;
+        if (v.len() == 5 && !back && v[4] != CLOSE) || (v.len() == 6 && (!back || v[5] != CLOSE)) {
+            return Option.None;
+        }
+        if back && (p[8] != p[0] || p[9] != p[1]) {
+            return Option.None;
+        }
+        let flat = p[1] == p[3] && p[2] == p[4] && p[5] == p[7] && p[6] == p[0];
+        let upright = p[0] == p[2] && p[3] == p[5] && p[4] == p[6] && p[7] == p[1];
+        if !flat && !upright {
+            return Option.None;
+        }
+        return Option.Some([p[0].min(p[4]), p[1].min(p[5]), p[0].max(p[4]), p[1].max(p[5])]);
+    }
+
+    // The path operators, with (ox, oy) added to each point.
+    pub fn write(&self, out: &mut vec.Vec<u8>, ox: f64, oy: f64, decimals: usize) {
+        let p = self.pts.as_slice();
+        let mut at: usize = 0;
+        for v in &self.verbs {
+            let n: usize = if *v == CUBIC then 3 else if *v == CLOSE then 0 else 1;
+            for i in 0..n {
+                num.push_point(out, p[at + 2 * i] + ox, p[at + 2 * i + 1] + oy, decimals);
+            }
+            at = at + 2 * n;
+            num.push_str(out, if *v == MOVE then "m\n" else if *v == LINE then "l\n" else if *v == CUBIC then "c\n" else "h\n");
+        }
+    }
+}

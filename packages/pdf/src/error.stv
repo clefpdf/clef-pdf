@@ -1,0 +1,57 @@
+// Shared PDF library error enum.
+
+import std.cmp;
+
+pub enum PdfError {
+    UnexpectedEof,
+    InvalidSyntax,
+    InvalidHeader,
+    InvalidXref,
+    InvalidStream,
+    UnsupportedEncryption,
+    UnsupportedFilter,
+    ObjectNotFound,
+    RecursionLimit,
+    FilterFailed,
+    InvalidPassword,
+}
+
+impl Copy for PdfError {}
+
+fn rank(e: PdfError) -> u8 {
+    return match e {
+        PdfError.UnexpectedEof => 0,
+        PdfError.InvalidSyntax => 1,
+        PdfError.InvalidHeader => 2,
+        PdfError.InvalidXref => 3,
+        PdfError.InvalidStream => 4,
+        PdfError.UnsupportedEncryption => 5,
+        PdfError.UnsupportedFilter => 6,
+        PdfError.ObjectNotFound => 7,
+        PdfError.RecursionLimit => 8,
+        PdfError.FilterFailed => 9,
+        PdfError.InvalidPassword => 10,
+    };
+}
+
+impl cmp.Eq for PdfError {
+    fn eq(&self, other: &Self) -> bool {
+        return rank(*self) == rank(*other);
+    }
+}
+
+pub fn name(e: PdfError) -> &str {
+    return match e {
+        PdfError.UnexpectedEof => "UnexpectedEof",
+        PdfError.InvalidSyntax => "InvalidSyntax",
+        PdfError.InvalidHeader => "InvalidHeader",
+        PdfError.InvalidXref => "InvalidXref",
+        PdfError.InvalidStream => "InvalidStream",
+        PdfError.UnsupportedEncryption => "UnsupportedEncryption",
+        PdfError.UnsupportedFilter => "UnsupportedFilter",
+        PdfError.ObjectNotFound => "ObjectNotFound",
+        PdfError.RecursionLimit => "RecursionLimit",
+        PdfError.FilterFailed => "FilterFailed",
+        PdfError.InvalidPassword => "InvalidPassword",
+    };
+}

@@ -1,0 +1,13 @@
+# stave dup baseline: one class per line, `<form> <fn path>...` (contracts/cli.md `dup-gate`)
+exact font.make_maxp_cff pdf.text.embed_font.make_maxp_cff
+exact font.make_maxp_v1 font.subset.test_make_maxp pdf.text.embed_font.make_maxp_v1
+exact font.make_name_utf16be_ps font.subset.test_make_name_ps pdf.text.embed_font.make_name_ps
+exact font.make_post pdf.text.embed_font.make_post
+exact font.make_simple_cmap4 pdf.text.embed_font.make_simple_cmap4
+exact font.sfnt.push_u16 jbig2.write_u16_be
+exact font.sfnt.push_u32 jbig2.write_u32_be
+exact jpeg.dct.push_u16_be jpx.push_u16_be pdf.cos.writer.push_be_u16
+exact jpx.push_u32_be pdf.cos.writer.push_be_u32 png.push_u32_be
+self font.outline_types.PathSegKind.eq pdf.doc.image.PdfColorSpace.eq
+self pdf.content.stream.ContentBuilder.finish std.string.String.into_bytes
+self pdf.render.display_list.BlendMode.is_normal std.io.Kind.is_file

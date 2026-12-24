@@ -1,0 +1,649 @@
+// Lossless WebP (RFC 9649, section 3), also the form without header that holds the alpha of lossy images.
+
+import image;
+import std.endian;
+import std.vec;
+
+const MAX_BITS: usize = 15;
+const ROOT_BITS: u32 = 8;
+const LENGTHS: usize = 24;
+const DISTANCES: usize = 40;
+// Green, red, blue, alpha and distance.
+const CODES: usize = 5;
+const BLACK: u32 = 0xFF00_0000;
+
+// The nearest pixels: columns to the left, rows up. Copied from RFC 9649, section 3.6.2.2.1.
+static NEAR: [(i32, i32); 120] = [
+    (0, 1), (1, 0), (1, 1), (-1, 1), (0, 2), (2, 0), (1, 2), (-1, 2), (2, 1), (-2, 1),
+    (2, 2), (-2, 2), (0, 3), (3, 0), (1, 3), (-1, 3), (3, 1), (-3, 1), (2, 3), (-2, 3),
+    (3, 2), (-3, 2), (0, 4), (4, 0), (1, 4), (-1, 4), (4, 1), (-4, 1), (3, 3), (-3, 3),
+    (2, 4), (-2, 4), (4, 2), (-4, 2), (0, 5), (3, 4), (-3, 4), (4, 3), (-4, 3), (5, 0),
+    (1, 5), (-1, 5), (5, 1), (-5, 1), (2, 5), (-2, 5), (5, 2), (-5, 2), (4, 4), (-4, 4),
+    (3, 5), (-3, 5), (5, 3), (-5, 3), (0, 6), (6, 0), (1, 6), (-1, 6), (6, 1), (-6, 1),
+    (2, 6), (-2, 6), (6, 2), (-6, 2), (4, 5), (-4, 5), (5, 4), (-5, 4), (3, 6), (-3, 6),
+    (6, 3), (-6, 3), (0, 7), (7, 0), (1, 7), (-1, 7), (5, 5), (-5, 5), (7, 1), (-7, 1),
+    (4, 6), (-4, 6), (6, 4), (-6, 4), (2, 7), (-2, 7), (7, 2), (-7, 2), (3, 7), (-3, 7),
+    (7, 3), (-7, 3), (5, 6), (-5, 6), (6, 5), (-6, 5), (8, 0), (4, 7), (-4, 7), (7, 4),
+    (-7, 4), (8, 1), (8, 2), (6, 6), (-6, 6), (8, 3), (5, 7), (-5, 7), (7, 5), (-7, 5),
+    (8, 4), (6, 7), (-6, 7), (7, 6), (-7, 6), (8, 5), (7, 7), (-7, 7), (8, 6), (8, 7),
+];
+
+static LENGTH_ORDER: [u8; 19] = [17, 18, 0, 1, 2, 3, 4, 5, 16, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
+
+// Bits from the lowest up. Behind the end of the data they are 0, and `cut` is set.
+struct Bits {
+    at: usize,
+    bits: u64,
+    have: u32,
+    cut: bool,
+}
+
+impl Bits {
+    fn need(&mut self, data: &[u8]) {
+        if self.have >= 32 {
+            return;
+        }
+        if data.len() - self.at >= 4 {
+            self.bits = self.bits | ((endian.load_u32_le(data, self.at) as u64) <<% (self.have as u64));
+            self.at += 4;
+            self.have += 32;
+            return;
+        }
+        while self.at < data.len() {
+            self.bits = self.bits | ((data[self.at] as u64) <<% (self.have as u64));
+            self.at += 1;
+            self.have += 8;
+        }
+    }
+
+    fn drop_bits(&mut self, n: u32) {
+        if n > self.have {
+            self.cut = true;
+            self.bits = 0;
+            self.have = 0;
+            return;
+        }
+        self.bits >>%= n as u64;
+        self.have -= n;
+    }
+
+    fn take(&mut self, data: &[u8], n: u32) -> usize {
+        self.need(data);
+        let v = (self.bits as% usize) & ((1usize <<% (n as usize)) - 1);
+        self.drop_bits(n);
+        return v;
+    }
+}
+
+// Place of the lookup table of a code in the pool. Entries: symbol | length << 16, or for codes of more than 8 bits the
+// place of a second table | its number of bits << 16 | MORE.
+struct Code {
+    start: usize,
+    mask: usize,
+}
+
+impl Copy for Code {}
+
+const MORE: u32 = 0x8000_0000;
+
+fn symbol(b: &mut Bits, data: &[u8], pool: &[u32], c: Code) -> usize {
+    b.need(data);
+    let mut e = pool[c.start + ((b.bits as% usize) & c.mask)];
+    if (e & MORE) != 0 {
+        let bits = (e >> 16) & 15;
+        b.drop_bits(ROOT_BITS);
+        e = pool[c.start + ((e & 0xFFFF) as usize) + ((b.bits as% usize) & ((1usize <<% (bits as usize)) - 1))];
+    }
+    b.drop_bits(e >> 16);
+    return (e & 0xFFFF) as usize;
+}
+
+// Adds a table for the lengths. None unless they form a complete code; a single symbol takes no bits.
+fn add_code(lengths: &[u8], pool: &mut vec.Vec<u32>) -> Option<Code> {
+    let mut count: [usize; 16] = [0; 16];
+    for l in lengths {
+        count[*l as usize] += 1;
+    }
+    let used = lengths.len() - count[0];
+    let start = pool.len();
+    if used == 0 {
+        return Option.None;
+    }
+    if used == 1 {
+        let mut only: usize = 0;
+        while lengths[only] == 0 {
+            only += 1;
+        }
+        pool.push(only as% u32);
+        return Option.Some(Code.{ start: start, mask: 0 });
+    }
+    let mut next: [u32; 17] = [0; 17];
+    let mut code: u32 = 0;
+    let mut longest: u32 = 0;
+    for n in 1..=MAX_BITS {
+        code = (code + (if n == 1 then 0 else count[n - 1] as% u32)) << 1;
+        next[n] = code;
+        if code + (count[n] as% u32) > (1 << (n as% u32)) {
+            return Option.None;
+        }
+        if count[n] != 0 {
+            longest = n as% u32;
+        }
+    }
+    if next[longest as usize] + (count[longest as usize] as% u32) != (1 << longest) {
+        return Option.None;
+    }
+    let root = longest.min(ROOT_BITS);
+    let size = 1usize << (root as usize);
+    pool.resize(start + size, 0);
+    // The longest code behind each start of 8 bits.
+    let mut most: [u32; 256] = [0; 256];
+    if longest > ROOT_BITS {
+        let mut n2 = next;
+        for l in lengths {
+            let n = *l as u32;
+            if n > ROOT_BITS {
+                let c = n2[n as usize];
+                n2[n as usize] += 1;
+                let first = (c.reverse_bits() >>% (32 - n)) & 255;
+                most[first as usize] = most[first as usize].max(n - ROOT_BITS);
+            }
+        }
+        for i in 0..256usize {
+            if most[i] != 0 {
+                pool[start + i] = ((pool.len() - start) as% u32) | (most[i] << 16) | MORE;
+                pool.resize(pool.len() + (1usize <<% (most[i] as usize)), 0);
+            }
+        }
+    }
+    for s in 0..lengths.len() {
+        let n = lengths[s] as u32;
+        if n == 0 {
+            continue;
+        }
+        let c = next[n as usize].reverse_bits() >>% (32 - n);
+        next[n as usize] += 1;
+        let mut first = start;
+        let mut end = start + size;
+        let mut at = c as usize;
+        let mut length = n;
+        if n > ROOT_BITS {
+            let e = pool[start + ((c & 255) as usize)];
+            first = start + ((e & 0xFFFF) as usize);
+            end = first + (1usize <<% (((e >> 16) & 15) as usize));
+            at = (c >> ROOT_BITS) as usize;
+            length = n - ROOT_BITS;
+        }
+        at += first;
+        while at < end {
+            pool[at] = (s as% u32) | (length << 16);
+            at += 1usize <<% (length as usize);
+        }
+    }
+    return Option.Some(Code.{ start: start, mask: size - 1 });
+}
+
+// Reads a code for `n` symbols.
+fn read_code(b: &mut Bits, data: &[u8], n: usize, pool: &mut vec.Vec<u32>) -> Option<Code> {
+    let mut lengths: [u8; 2328] = [0; 2328];
+    if b.take(data, 1) == 1 {
+        let two = b.take(data, 1) == 1;
+        let wide = b.take(data, 1) == 1;
+        let s0 = b.take(data, if wide then 8 else 1);
+        if s0 >= n {
+            return Option.None;
+        }
+        lengths[s0] = 1;
+        if two {
+            let s1 = b.take(data, 8);
+            if s1 >= n {
+                return Option.None;
+            }
+            lengths[s1] = 1;
+        }
+        return if b.cut then Option.None else add_code(&lengths[0..n], pool);
+    }
+    let mut own: [u8; 19] = [0; 19];
+    for i in 0..b.take(data, 4) + 4 {
+        own[LENGTH_ORDER[i] as usize] = b.take(data, 3) as% u8;
+    }
+    let before = pool.len();
+    let c = add_code(&own, pool)?;
+    let mut left = n;
+    if b.take(data, 1) == 1 {
+        let bits = 2 + 2 * (b.take(data, 3) as% u32);
+        left = 2 + b.take(data, bits);
+        if left > n {
+            return Option.None;
+        }
+    }
+    let mut last: u8 = 8;
+    let mut i: usize = 0;
+    while i < n && left != 0 && !b.cut {
+        left -= 1;
+        let s = symbol(b, data, pool.as_slice(), c);
+        if s < 16 {
+            lengths[i] = s as% u8;
+            i += 1;
+            if s != 0 {
+                last = s as% u8;
+            }
+            continue;
+        }
+        let repeat = if s == 16 then 3 + b.take(data, 2) else if s == 17 then 3 + b.take(data, 3) else 11 + b.take(data, 7);
+        if repeat > n - i {
+            return Option.None;
+        }
+        lengths[i..i + repeat].fill(if s == 16 then last else 0);
+        i += repeat;
+    }
+    pool.truncate(before);
+    return if b.cut then Option.None else add_code(&lengths[0..n], pool);
+}
+
+type Group = [Code; 5];
+
+struct Codes {
+    pool: vec.Vec<u32>,
+    groups: vec.Vec<Group>,
+    // Squares of 1 << bits pixels and the group of each. Without them, everything is in group 0.
+    bits: usize,
+    squares: vec.Vec<u32>,
+    cache_bits: usize,
+}
+
+fn read_group(b: &mut Bits, data: &[u8], cache_bits: usize, pool: &mut vec.Vec<u32>) -> Option<Group> {
+    let mut g: Group = [Code.{ start: 0, mask: 0 }; 5];
+    let extra: usize = if cache_bits == 0 then 0 else 1 << cache_bits;
+    for i in 0..CODES {
+        g[i] = read_code(b, data, if i == 0 then 256 + LENGTHS + extra else if i == 4 then DISTANCES else 256, pool)?;
+    }
+    return Option.Some(g);
+}
+
+fn read_cache_bits(b: &mut Bits, data: &[u8]) -> Option<usize> {
+    if b.take(data, 1) == 0 {
+        return Option.Some(0);
+    }
+    let n = b.take(data, 4);
+    return if n >= 1 && n <= 11 then Option.Some(n) else Option.None;
+}
+
+fn squares(size: usize, bits: usize) -> usize {
+    return (size + (1 << bits) - 1) >> bits;
+}
+
+// A small image inside the stream: it has one group of codes only.
+fn read_part(b: &mut Bits, data: &[u8], width: usize, height: usize) -> Result<vec.Vec<u32>, image.Fail> {
+    let cache_bits = read_cache_bits(b, data).ok_or(image.Fail.Format)?;
+    let mut codes = Codes.{
+        pool: vec.Vec::<u32>.new(),
+        groups: vec.Vec::<Group>.new(),
+        bits: 0,
+        squares: vec.Vec::<u32>.new(),
+        cache_bits: cache_bits,
+    };
+    codes.groups.push(read_group(b, data, cache_bits, &mut codes.pool).ok_or(image.Fail.Format)?);
+    let mut out = image.zeroed_words(width * height)?;
+    if read_pixels(b, data, &codes, width, height, out.as_mut_slice()) != width * height {
+        return Result.Err(image.Fail.Format);
+    }
+    return Result.Ok(out);
+}
+
+// The codes of the main image.
+fn read_codes(b: &mut Bits, data: &[u8], width: usize, height: usize) -> Result<Codes, image.Fail> {
+    let cache_bits = read_cache_bits(b, data).ok_or(image.Fail.Format)?;
+    let mut codes = Codes.{
+        pool: vec.Vec::<u32>.new(),
+        groups: vec.Vec::<Group>.new(),
+        bits: 0,
+        squares: vec.Vec::<u32>.new(),
+        cache_bits: cache_bits,
+    };
+    let mut count: usize = 1;
+    // New numbers of the groups, so that only those in use take memory; plus 1, 0 for unused.
+    let mut number = vec.Vec::<u32>.new();
+    if b.take(data, 1) == 1 {
+        codes.bits = b.take(data, 3) + 2;
+        codes.squares = read_part(b, data, squares(width, codes.bits), squares(height, codes.bits))?;
+        number = image.zeroed_words(65536)?;
+        for s in &mut codes.squares {
+            *s = (*s >> 8) & 0xFFFF;
+            number[*s as usize] = 1;
+            count = count.max(*s as usize + 1);
+        }
+        let mut n: u32 = 0;
+        for i in 0..count {
+            if number[i] != 0 {
+                n += 1;
+                number[i] = n;
+            }
+        }
+        for s in &mut codes.squares {
+            *s = number[*s as usize] - 1;
+        }
+    }
+    for i in 0..count {
+        let before = codes.pool.len();
+        let Option.Some(g) = read_group(b, data, cache_bits, &mut codes.pool) else {
+            return Result.Err(image.Fail.Format);
+        };
+        if !number.is_empty() && number[i] == 0 {
+            codes.pool.truncate(before);
+        } else {
+            codes.groups.push(g);
+        }
+    }
+    return Result.Ok(codes);
+}
+
+// Lengths and distances: a code for the size, and bits.
+fn read_number(b: &mut Bits, data: &[u8], code: usize) -> usize {
+    if code < 4 {
+        return code + 1;
+    }
+    let bits = (code - 2) >> 1;
+    return ((2 + (code & 1)) <<% bits) + b.take(data, bits as% u32) + 1;
+}
+
+fn cache_place(color: u32, bits: usize) -> usize {
+    return ((color *% 0x1E35_A7BD) >>% ((32 - bits) as% u32)) as usize;
+}
+
+// Returns how many pixels could be read before the data ended or was wrong. `out` has words 0xAARRGGBB.
+fn read_pixels(b: &mut Bits, data: &[u8], codes: &Codes, width: usize, height: usize, out: &mut [u32]) -> usize {
+    let mut cache: [u32; 2048] = [0; 2048];
+    let cache_bits = codes.cache_bits;
+    let pool = codes.pool.as_slice();
+    let total = width * height;
+    let mask = if codes.squares.is_empty() then 0xFFFF_FFFF else (1usize << codes.bits) - 1;
+    let across = squares(width, codes.bits);
+    let mut g = codes.groups[0];
+    let mut i: usize = 0;
+    let mut x: usize = 0;
+    let mut y: usize = 0;
+    let mut stale = !codes.squares.is_empty();
+    while i < total {
+        if stale || (x & mask) == 0 {
+            if !codes.squares.is_empty() {
+                g = codes.groups[codes.squares[(y >> codes.bits) * across + (x >> codes.bits)] as usize];
+            }
+            stale = false;
+        }
+        let green = symbol(b, data, pool, g[0]);
+        if green < 256 {
+            let red = symbol(b, data, pool, g[1]);
+            let blue = symbol(b, data, pool, g[2]);
+            let alpha = symbol(b, data, pool, g[3]);
+            if b.cut {
+                return i;
+            }
+            let color = ((alpha << 24) | (red << 16) | (green << 8) | blue) as% u32;
+            out[i] = color;
+            if cache_bits != 0 {
+                cache[cache_place(color, cache_bits)] = color;
+            }
+        } else if green >= 256 + LENGTHS {
+            if b.cut {
+                return i;
+            }
+            let color = cache[green - 256 - LENGTHS];
+            out[i] = color;
+            cache[cache_place(color, cache_bits)] = color;
+        } else {
+            let n = read_number(b, data, green - 256);
+            let prefix = symbol(b, data, pool, g[4]);
+            let code = read_number(b, data, prefix);
+            let mut distance = code -| 120;
+            if code <= 120 {
+                let (left, up) = NEAR[code - 1];
+                distance = ((left as i64) + (up as i64) * (width as% i64)).max(1) as% usize;
+            }
+            if b.cut || distance > i || n > total - i {
+                return i;
+            }
+            for k in i..i + n {
+                out[k] = out[k - distance];
+            }
+            if cache_bits != 0 {
+                for k in i..i + n {
+                    cache[cache_place(out[k], cache_bits)] = out[k];
+                }
+            }
+            i += n;
+            x += n;
+            if x >= width {
+                y += x / width;
+                x = x % width;
+            }
+            stale = true;
+            continue;
+        }
+        i += 1;
+        x += 1;
+        if x == width {
+            x = 0;
+            y += 1;
+        }
+    }
+    return total;
+}
+
+// ---- Transforms ----
+
+enum Kind {
+    Predict,
+    Cross,
+    Green,
+    Palette,
+}
+
+impl Copy for Kind {}
+
+struct Transform {
+    kind: Kind,
+    // Size of the squares, or for a palette how many times 2 pixels share a word.
+    bits: usize,
+    width: usize,
+    data: vec.Vec<u32>,
+}
+
+// Adds each of the four bytes.
+fn add(a: u32, b: u32) -> u32 {
+    return (((a & 0xFF00_FF00) +% (b & 0xFF00_FF00)) & 0xFF00_FF00) | (((a & 0x00FF_00FF) + (b & 0x00FF_00FF)) & 0x00FF_00FF);
+}
+
+fn average(a: u32, b: u32) -> u32 {
+    return (((a ^ b) & 0xFEFE_FEFE) >> 1) + (a & b);
+}
+
+fn byte(v: u32, i: u32) -> i32 {
+    return ((v >>% (i * 8)) & 255) as% i32;
+}
+
+fn select(left: u32, top: u32, corner: u32) -> u32 {
+    let mut d: i32 = 0;
+    for i in 0..4u32 {
+        d += (byte(top, i) - byte(corner, i)).abs() - (byte(left, i) - byte(corner, i)).abs();
+    }
+    return if d < 0 then left else top;
+}
+
+// Each byte a + b - c, or with `half` a + (a - c) / 2.
+fn add_difference(a: u32, b: u32, c: u32, half: bool) -> u32 {
+    let mut v: u32 = 0;
+    for i in 0..4u32 {
+        let p = byte(a, i);
+        let q = if half then p + (p - byte(c, i)) / 2 else p + byte(b, i) - byte(c, i);
+        v = v | ((q.max(0).min(255) as% u32) <<% (i * 8));
+    }
+    return v;
+}
+
+fn predict(mode: u32, left: u32, corner: u32, top: u32, right: u32) -> u32 {
+    return match mode {
+        1 => left,
+        2 => top,
+        3 => right,
+        4 => corner,
+        5 => average(average(left, right), top),
+        6 => average(left, corner),
+        7 => average(left, top),
+        8 => average(corner, top),
+        9 => average(top, right),
+        10 => average(average(left, corner), average(top, right)),
+        11 => select(left, top, corner),
+        12 => add_difference(left, top, corner, false),
+        13 => add_difference(average(left, top), 0, corner, true),
+        _ => BLACK,
+    };
+}
+
+fn undo_predict(t: &Transform, rows: usize, p: &mut [u32]) {
+    let w = t.width;
+    let across = squares(w, t.bits);
+    for y in 0..rows {
+        let row = y * w;
+        p[row] = add(p[row], if y == 0 then BLACK else p[row - w]);
+        for x in 1..w {
+            let i = row + x;
+            let v = if y == 0 then p[i - 1]
+                else predict((t.data[(y >> t.bits) * across + (x >> t.bits)] >> 8) & 15, p[i - 1], p[i - w - 1], p[i - w], p[i - w + 1]);
+            p[i] = add(p[i], v);
+        }
+    }
+}
+
+fn scaled(factor: u32, color: u32) -> u32 {
+    return ((((factor as% i8) as i32) * ((color as% i8) as i32)) >> 5) as% u32;
+}
+
+fn undo_cross(t: &Transform, rows: usize, p: &mut [u32]) {
+    let across = squares(t.width, t.bits);
+    for y in 0..rows {
+        for x in 0..t.width {
+            let m = t.data[(y >> t.bits) * across + (x >> t.bits)];
+            let v = p[y * t.width + x];
+            let green = v >> 8;
+            let red = ((v >> 16) +% scaled(m, green)) & 255;
+            let blue = (v +% scaled(m >> 8, green) +% scaled(m >> 16, red)) & 255;
+            p[y * t.width + x] = (v & 0xFF00_FF00) | (red << 16) | blue;
+        }
+    }
+}
+
+fn undo_green(count: usize, p: &mut [u32]) {
+    let mut i: usize = 0;
+    let ag_mask = u32x4.splat(0xFF00_FF00);
+    let rb_mask = u32x4.splat(0x00FF_00FF);
+    let g_mask = u32x4.splat(255);
+    let shift8 = u32x4.splat(8);
+    let shift16 = u32x4.splat(16);
+    while i + 4 <= count {
+        let v = u32x4.load(p, i);
+        let g = (v >>% shift8) & g_mask;
+        let rb = ((v & rb_mask) +% (g <<% shift16) +% g) & rb_mask;
+        ((v & ag_mask) | rb).store(p, i);
+        i += 4;
+    }
+    while i < count {
+        let v = p[i];
+        let green = (v >> 8) & 255;
+        p[i] = (v & 0xFF00_FF00) | (((v & 0x00FF_00FF) + (green << 16) + green) & 0x00FF_00FF);
+        i += 1;
+    }
+}
+
+// The rows get longer, so the last pixel goes first.
+fn undo_palette(t: &Transform, rows: usize, p: &mut [u32]) {
+    let packed = squares(t.width, t.bits);
+    let bits = 8usize >>% t.bits;
+    let mask = (1usize <<% bits) - 1;
+    for r in 0..rows {
+        let y = rows - 1 - r;
+        for c in 0..t.width {
+            let x = t.width - 1 - c;
+            let word = (p[y * packed + (x >>% t.bits)] >> 8) as usize;
+            let v = (word >>% ((x & ((1usize <<% t.bits) - 1)) * bits)) & mask;
+            p[y * t.width + x] = if v < t.data.len() then t.data[v] else 0;
+        }
+    }
+}
+
+pub struct Head {
+    pub width: usize,
+    pub height: usize,
+    pub alpha: bool,
+}
+
+pub const HEADER: usize = 5;
+
+pub fn read_head(data: &[u8]) -> Option<Head> {
+    if data.len() < HEADER || data[0] != 0x2F {
+        return Option.None;
+    }
+    let v = endian.load_u32_le(data, 1);
+    if (v >> 29) != 0 {
+        return Option.None;
+    }
+    return Option.Some(Head.{
+        width: (v & 0x3FFF) as usize + 1,
+        height: ((v >> 14) & 0x3FFF) as usize + 1,
+        alpha: ((v >> 28) & 1) == 1,
+    });
+}
+
+// Decodes an image without its header. Returns the number of rows, less than `height` when the data ends or is wrong there.
+// `out` gets words 0xAARRGGBB; rows behind the result are undefined.
+pub fn decode(data: &[u8], width: usize, height: usize, out: &mut [u32]) -> Result<usize, image.Fail> {
+    let mut b = Bits.{ at: 0, bits: 0, have: 0, cut: false };
+    let mut list = vec.Vec::<Transform>.new();
+    let mut seen: usize = 0;
+    let mut w = width;
+    while b.take(data, 1) == 1 {
+        let kind = b.take(data, 2);
+        if (seen & (1 << kind)) != 0 {
+            return Result.Err(image.Fail.Format);
+        }
+        seen = seen | (1 << kind);
+        let mut t = Transform.{ kind: Kind.Green, bits: 0, width: w, data: vec.Vec::<u32>.new() };
+        if kind == 3 {
+            let n = b.take(data, 8) + 1;
+            t.kind = Kind.Palette;
+            t.bits = if n > 16 then 0 else if n > 4 then 1 else if n > 2 then 2 else 3;
+            t.data = read_part(&mut b, data, n, 1)?;
+            for i in 1..n {
+                t.data[i] = add(t.data[i], t.data[i - 1]);
+            }
+            w = squares(w, t.bits);
+        } else if kind != 2 {
+            t.kind = if kind == 0 then Kind.Predict else Kind.Cross;
+            t.bits = b.take(data, 3) + 2;
+            t.data = read_part(&mut b, data, squares(w, t.bits), squares(height, t.bits))?;
+        }
+        list.push(t);
+    }
+    let codes = read_codes(&mut b, data, w, height)?;
+    let rows = read_pixels(&mut b, data, &codes, w, height, out) / w;
+    while !list.is_empty() {
+        let Option.Some(t) = list.pop() else {
+            break;
+        };
+        match t.kind {
+            Kind.Predict => {
+                undo_predict(&t, rows, out);
+            }
+            Kind.Cross => {
+                undo_cross(&t, rows, out);
+            }
+            Kind.Green => {
+                undo_green(rows * t.width, out);
+            }
+            Kind.Palette => {
+                undo_palette(&t, rows, out);
+            }
+        }
+    }
+    return Result.Ok(rows);
+}

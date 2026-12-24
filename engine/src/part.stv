@@ -1,0 +1,309 @@
+// A part: one page or template as finished pieces of a PDF, made without the document (page.stv) and later added to it (join.stv).
+// Its bytes may go from one engine instance to another. The format is in docs/ABI.md, "Parts".
+
+import crypto.sha256;
+import file;
+import flate.deflate;
+import num;
+import std.map;
+import std.mem;
+import std.string;
+import std.vec;
+
+pub const MAGIC: u32 = 0x5046_4C43; // "CLFP"
+pub const VERSION: u32 = 1;
+pub const HEAD: usize = 48;
+// Where the bytes that the checksum covers begin.
+pub const CHECKED: usize = 20;
+
+pub const BLENDS: u32 = 1;
+
+// Entries.
+pub const FONT_NUMBER: u32 = 1;
+pub const MARK_IMAGE: u32 = 2;
+pub const PLAIN: u32 = 3;
+pub const STREAM: u32 = 4;
+
+// Placements.
+pub const LINK_URI: u32 = 1;
+pub const LINK_DEST: u32 = 2;
+pub const DEST: u32 = 3;
+pub const FORM: u32 = 4;
+
+// What a reference points to: an earlier entry of the part, counted from 1, or something of the document by its id.
+pub const OBJECT: u32 = 0;
+pub const FONT: u32 = 0x4000_0000;
+pub const IMAGE: u32 = 0x8000_0000;
+pub const TEMPLATE: u32 = 0xC000_0000;
+pub const INDEX: u32 = 0x3FFF_FFFF;
+
+// Larger objects are not compared with others.
+const MAX_HASHED: usize = 4 * 1024 * 1024;
+
+// What pages need to know of an image id. Size 0 for real images.
+pub struct Image {
+    pub is_form: bool,
+    // An imported page with links or destinations.
+    pub linked: bool,
+    pub w: f64,
+    pub h: f64,
+}
+
+impl Copy for Image {}
+
+// A piece of PDF with the places where object numbers belong.
+pub struct Body {
+    pub text: vec.Vec<u8>,
+    // Position in the text and target, by turns.
+    refs: vec.Vec<u32>,
+}
+
+impl Body {
+    pub fn new() -> Body {
+        return Body.{ text: vec.Vec::<u8>.new(), refs: vec.Vec::<u32>.new() };
+    }
+
+    pub fn str(&mut self, s: &str) {
+        num.push_str(&mut self.text, s);
+    }
+
+    pub fn reference(&mut self, target: u32) {
+        self.refs.push(self.text.len() as% u32);
+        self.refs.push(target);
+    }
+
+    pub fn write(&self, out: &mut vec.Vec<u8>, more: &str) {
+        put_u32(out, (self.text.len() + more.len()) as% u32);
+        out.extend_from_slice(self.text.as_slice());
+        num.push_str(out, more);
+        pad(out);
+        put_u32(out, (self.refs.len() / 2) as% u32);
+        for r in &self.refs {
+            put_u32(out, *r);
+        }
+    }
+
+    fn targets(&self) -> vec.Vec<u32> {
+        let mut out = vec.Vec::<u32>.new();
+        for i in 0..self.refs.len() / 2 {
+            out.push(self.refs[2 * i + 1]);
+        }
+        return out;
+    }
+}
+
+pub fn put_u32(out: &mut vec.Vec<u8>, v: u32) {
+    out.extend_from_slice(&[v as% u8, (v >> 8) as% u8, (v >> 16) as% u8, (v >> 24) as% u8]);
+}
+
+pub fn put_f64(out: &mut vec.Vec<u8>, v: f64) {
+    let b = mem.f64_bits(v);
+    put_u32(out, b as% u32);
+    put_u32(out, (b >> 32) as% u32);
+}
+
+pub fn put_bytes(out: &mut vec.Vec<u8>, b: &[u8]) {
+    put_u32(out, b.len() as% u32);
+    out.extend_from_slice(b);
+    pad(out);
+}
+
+fn pad(out: &mut vec.Vec<u8>) {
+    while (out.len() & 3) != 0 {
+        out.push(0);
+    }
+}
+
+// `n` is a multiple of 4, `b` starts anywhere.
+pub fn checksum(b: &[u8]) -> u64 {
+    let mut h: u64 = 0xCBF2_9CE4_8422_2325;
+    let mut at: usize = 0;
+    while at + 8 <= b.len() {
+        let w = (num.read_u32(b, at) as u64) | ((num.read_u32(b, at + 4) as u64) << 32);
+        h = (h ^ w) *% 0x9E37_79B9_7F4A_7C15;
+        h = h ^ (h >> 32);
+        at = at + 8;
+    }
+    if at + 4 <= b.len() {
+        h = (h ^ (num.read_u32(b, at) as u64)) *% 0x9E37_79B9_7F4A_7C15;
+        h = h ^ (h >> 32);
+    }
+    return h;
+}
+
+// By what an object is found again: its own hash and the numbers of what it refers to. Never like a key of `File.intern`.
+pub fn key(hash: &[u8], numbers: &[u32]) -> string.String {
+    let mut out = file.hex_digits(hash);
+    for n in numbers {
+        out.push(32);
+        num.push_uint(&mut out, *n as u64);
+    }
+    out.push(46);
+    return string.String.from_utf8(out).unwrap_or(string.String.new());
+}
+
+// The objects of a part, in the order in which they get their numbers.
+pub struct Parts {
+    // Streams are not compressed, because the file is only made to be drawn.
+    plain: bool,
+    out: vec.Vec<u8>,
+    count: u32,
+    known: map.BTreeMap<string.String, u32>,
+}
+
+impl Parts {
+    pub fn new(plain: bool) -> Parts {
+        return Parts.{ plain: plain, out: vec.Vec::<u8>.new(), count: 0, known: map.BTreeMap::<string.String, u32>.new() };
+    }
+
+    pub fn size(&self) -> usize {
+        return self.out.len();
+    }
+
+    pub fn write(&self, out: &mut vec.Vec<u8>) {
+        put_u32(out, self.count);
+        out.extend_from_slice(self.out.as_slice());
+    }
+
+    fn entry(&mut self, kind: u32) -> u32 {
+        put_u32(&mut self.out, kind);
+        self.count = self.count + 1;
+        return self.count;
+    }
+
+    // The place where the font gets its number, if no page used it before.
+    pub fn font(&mut self, id: u32) {
+        let _ = self.entry(FONT_NUMBER);
+        put_u32(&mut self.out, id);
+    }
+
+    // A small image that stands for the gradient with this index in the part.
+    pub fn mark(&mut self, index: usize) -> u32 {
+        let n = self.entry(MARK_IMAGE);
+        put_u32(&mut self.out, index as% u32);
+        return n;
+    }
+
+    // An object, or an earlier equal one.
+    pub fn intern(&mut self, body: &Body) -> u32 {
+        return self.add(body, Option.None);
+    }
+
+    // The same for a stream. `dict` has no outer brackets and no /Length.
+    pub fn intern_stream(&mut self, dict: &Body, raw: &[u8]) -> u32 {
+        return self.add(dict, Option.Some(raw));
+    }
+
+    fn add(&mut self, body: &Body, data: Option<&[u8]>) -> u32 {
+        let size = match data { Option.Some(raw) => raw.len(), Option.None => body.text.len() };
+        let compared = size <= MAX_HASHED;
+        let mut hash: [u8; 32] = [0; 32];
+        let mut name = string.String.new();
+        if compared {
+            hash = hash_of(body, data);
+            name = key(&hash, body.targets().as_slice());
+            match self.known.get(&name) {
+                Option.Some(n) => { return *n; }
+                Option.None => {}
+            }
+        }
+        let n = self.entry(if data.is_some() then STREAM else PLAIN);
+        put_u32(&mut self.out, if compared then 1 else 0);
+        self.out.extend_from_slice(&hash);
+        match data {
+            Option.Some(raw) => {
+                body.write(&mut self.out, if self.plain then "" else file.FLATE);
+                write_stream(&mut self.out, raw, self.plain);
+            }
+            Option.None => { body.write(&mut self.out, ""); }
+        }
+        if compared {
+            let _ = self.known.insert(name, n);
+        }
+        return n;
+    }
+}
+
+pub fn write_stream(out: &mut vec.Vec<u8>, raw: &[u8], plain: bool) {
+    if plain {
+        put_bytes(out, raw);
+    } else {
+        put_bytes(out, deflate.zlib_compress(raw).as_slice());
+    }
+}
+
+// Of everything but the targets of the references.
+fn hash_of(body: &Body, data: Option<&[u8]>) -> [u8; 32] {
+    let mut head = vec.Vec::<u8>.new();
+    put_u32(&mut head, body.text.len() as% u32);
+    put_u32(&mut head, body.refs.len() as% u32);
+    for i in 0..body.refs.len() / 2 {
+        put_u32(&mut head, body.refs[2 * i]);
+    }
+    put_u32(&mut head, if data.is_some() then 1 else 0);
+    let mut h = sha256.Sha256.new();
+    h.update(head.as_slice());
+    h.update(body.text.as_slice());
+    match data {
+        Option.Some(raw) => { h.update(raw); }
+        Option.None => {}
+    }
+    return h.finalize();
+}
+
+// Reads what the functions above write. After the end, or where a length is wrong, `bad` is set and everything is 0 or empty.
+pub view struct Reader {
+    b: &[u8],
+    pub at: usize,
+    pub bad: bool,
+}
+
+// Bytes of the part.
+pub struct Span {
+    pub at: usize,
+    pub len: usize,
+}
+
+impl Copy for Span {}
+
+impl Reader {
+    pub fn new(b: &[u8], at: usize) -> Reader from b {
+        return Reader.{ b: b, at: at, bad: at > b.len() };
+    }
+
+    pub fn u32(&mut self) -> u32 {
+        if self.bad || self.b.len() - self.at < 4 {
+            self.bad = true;
+            return 0;
+        }
+        let v = num.read_u32(self.b, self.at);
+        self.at = self.at + 4;
+        return v;
+    }
+
+    pub fn f64(&mut self) -> f64 {
+        let lo = self.u32() as u64;
+        return mem.f64_from_bits(lo | ((self.u32() as u64) << 32));
+    }
+
+    // Padded to a multiple of 4.
+    pub fn skip(&mut self, n: usize) -> Span {
+        let padded = (n + 3) & (~3usize);
+        if self.bad || self.b.len() - self.at < padded {
+            self.bad = true;
+            return Span.{ at: 0, len: 0 };
+        }
+        let s = Span.{ at: self.at, len: n };
+        self.at = self.at + padded;
+        return s;
+    }
+
+    pub fn bytes(&mut self) -> Span {
+        let n = self.u32() as usize;
+        return self.skip(n);
+    }
+
+    pub fn is(&mut self, ok: bool) {
+        self.bad = self.bad || !ok;
+    }
+}

@@ -1,0 +1,15 @@
+// Shared DEFLATE / zlib error enum.
+
+pub enum FlateError {
+    UnexpectedEof,
+    InvalidHeader,
+    UnsupportedDict,
+    InvalidBlockType,
+    InvalidStoredLength,
+    InvalidHuffman,
+    InvalidDistance,
+    ChecksumMismatch,
+    OutputLimit,
+}
+
+impl Copy for FlateError {}

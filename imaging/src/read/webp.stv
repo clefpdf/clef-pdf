@@ -1,0 +1,423 @@
+// WebP: lossy, lossless, with alpha; of an animation the first frame on its canvas.
+
+import exif;
+import image;
+import read.vp8;
+import read.vp8l;
+import std.mem;
+
+const MAX_CHUNK: usize = 0xFFFF_FFF6;
+// Skia refuses images with 2 GiB of pixels and more.
+const MAX_AREA: usize = 0x2000_0000;
+
+const ANIMATION: usize = 2;
+const EXIF: usize = 8;
+const ALPHA: usize = 16;
+const FLAGS: usize = 0x3E;
+
+// Part of the file; empty for a chunk that is not there.
+struct Range {
+    start: usize,
+    end: usize,
+}
+
+impl Copy for Range {}
+
+impl Range {
+    fn is_empty(&self) -> bool {
+        return self.end == 0;
+    }
+}
+
+struct Frame {
+    // Place on the canvas.
+    left: usize,
+    top: usize,
+    width: usize,
+    height: usize,
+    alpha: bool,
+    // Content of the chunks.
+    lossy: Range,
+    lossless: Range,
+    mask: Range,
+}
+
+impl Copy for Frame {}
+
+pub struct Head {
+    pub width: usize,
+    pub height: usize,
+    orientation: u32,
+    frame: Frame,
+}
+
+enum State {
+    Good,
+    // The file ends in the middle.
+    Cut,
+    Damaged,
+}
+
+impl Copy for State {}
+
+pub fn is_webp(file: &[u8]) -> bool {
+    return image.has(file, 0, mem.str_bytes("RIFF")) && image.has(file, 8, mem.str_bytes("WEBPVP"));
+}
+
+// The walk over the chunks. It accepts and refuses the same files as libwebp's demuxer, which looks at all frames.
+view struct Walk {
+    file: &[u8],
+    at: usize,
+    // Where the file header says that the file ends.
+    end: usize,
+    // Alpha chunks count.
+    has_alpha: bool,
+}
+
+impl Walk {
+    fn has_tag(&self, tag: &str) -> bool {
+        return image.has(self.file, self.at, mem.str_bytes(tag));
+    }
+
+    fn left(&self) -> usize {
+        return self.file.len() - self.at;
+    }
+
+    // The file is shorter than its header says. Otherwise a missing end is damage.
+    fn is_partial(&self) -> bool {
+        return self.file.len() < self.end;
+    }
+
+    // Whether a chunk header is next.
+    fn look(&self) -> State {
+        return if self.end - self.at < 8 then State.Damaged else if self.left() < 8 then State.Cut else State.Good;
+    }
+
+    // Goes behind the header of a chunk. The result is its size and, with the padding, what is there of it.
+    fn open(&mut self) -> Option<(usize, usize)> {
+        let n = image.le32(self.file, self.at + 4);
+        self.at += 8;
+        if n > MAX_CHUNK || n + n % 2 > self.end - self.at {
+            return Option.None;
+        }
+        return Option.Some((n, (n + n % 2).min(self.left())));
+    }
+
+    // Alpha and image chunks up to the first other one.
+    fn read_frame(&mut self, f: &mut Frame) -> State {
+        loop {
+            let is_mask = self.has_tag("ALPH");
+            let is_lossless = self.has_tag("VP8L");
+            let start = self.at;
+            let Option.Some((n, there)) = self.open() else {
+                return State.Damaged;
+            };
+            let part = Range.{ start: self.at, end: self.at + there };
+            let state = if there < n + n % 2 then State.Cut else State.Good;
+            let has_image = !f.lossy.is_empty() || !f.lossless.is_empty();
+            if is_mask && f.mask.is_empty() {
+                // An image in front of its alpha is wrong, but only where alpha counts.
+                if has_image && self.has_alpha {
+                    return State.Damaged;
+                }
+                if !has_image {
+                    f.mask = part;
+                    f.alpha = true;
+                }
+            } else if !has_image && (is_lossless || image.has(self.file, start, mem.str_bytes("VP8 "))) {
+                if is_lossless && !f.mask.is_empty() {
+                    return State.Damaged;
+                }
+                let data = &self.file[part.start..part.end];
+                if data.len() < (if is_lossless then vp8l.HEADER else vp8.HEADER) {
+                    return if state == State.Cut then State.Cut else State.Damaged;
+                }
+                if is_lossless {
+                    let Option.Some(h) = vp8l.read_head(data) else {
+                        return State.Damaged;
+                    };
+                    f.width = h.width;
+                    f.height = h.height;
+                    f.alpha = h.alpha;
+                    f.lossless = part;
+                } else {
+                    let Option.Some(h) = vp8.read_head(data, n) else {
+                        return State.Damaged;
+                    };
+                    f.width = h.width;
+                    f.height = h.height;
+                    f.lossy = part;
+                }
+            } else {
+                self.at = start;
+                return state;
+            }
+            self.at += there;
+            if self.at == self.end || state != State.Good {
+                return state;
+            }
+            if self.left() < 8 {
+                return State.Cut;
+            }
+        }
+    }
+}
+
+pub fn read_head(file: &[u8]) -> Option<Head> {
+    if !is_webp(file) || file.len() < 20 {
+        return Option.None;
+    }
+    let size = image.le32(file, 4);
+    if size < 12 || size > MAX_CHUNK {
+        return Option.None;
+    }
+    let mut w = Walk.{ file: &file[0..file.len().min(size + 8)], at: 12, end: size + 8, has_alpha: false };
+    let none = Range.{ start: 0, end: 0 };
+    let empty = Frame.{ left: 0, top: 0, width: 0, height: 0, alpha: false, lossy: none, lossless: none, mask: none };
+    let mut h = Head.{ width: 0, height: 0, orientation: 0, frame: empty };
+    if !w.has_tag("VP8X") {
+        if w.look() != State.Good || w.has_tag("ALPH") {
+            return Option.None;
+        }
+        let state = w.read_frame(&mut h.frame);
+        if state != State.Good && !(state == State.Cut && w.is_partial()) {
+            return Option.None;
+        }
+        h.width = h.frame.width;
+        h.height = h.frame.height;
+        return if h.width == 0 || h.width * h.height >= MAX_AREA then Option.None else Option.Some(h);
+    }
+    let (n, there) = w.open()?;
+    if n < 10 || there < n {
+        return Option.None;
+    }
+    let flags = image.at(file, w.at);
+    h.width = image.le24(file, w.at + 4) + 1;
+    h.height = image.le24(file, w.at + 7) + 1;
+    w.at += there;
+    w.has_alpha = (flags & (ALPHA | ANIMATION)) != 0;
+    if h.width * h.height >= MAX_AREA || (flags & (~FLAGS)) != 0 || !h.read_chunks(&mut w, flags) {
+        return Option.None;
+    }
+    return if h.frame.width == 0 then Option.None else Option.Some(h);
+}
+
+impl Head {
+    // The chunks behind the extended header. False when one of them is wrong; the end may be missing.
+    fn read_chunks(&mut self, w: &mut Walk, flags: usize) -> bool {
+        let animated = (flags & ANIMATION) != 0;
+        let mut frames: usize = 0;
+        let mut started = false;
+        while w.at != w.end {
+            match w.look() {
+                State.Good => {}
+                State.Cut => {
+                    return w.is_partial();
+                }
+                State.Damaged => {
+                    return false;
+                }
+            }
+            let start = w.at;
+            let is_image = w.has_tag("ALPH") || w.has_tag("VP8 ") || w.has_tag("VP8L");
+            let is_exif = w.has_tag("EXIF");
+            let is_start = w.has_tag("ANIM");
+            let is_frame = w.has_tag("ANMF");
+            if w.has_tag("VP8X") {
+                return false;
+            }
+            let Option.Some((n, there)) = w.open() else {
+                return false;
+            };
+            let mut f = self.frame;
+            f = Frame.{ left: 0, top: 0, width: 0, height: 0, alpha: false, lossy: f.lossy, lossless: f.lossless, mask: f.mask };
+            if is_image {
+                if animated || started || frames != 0 {
+                    return false;
+                }
+                w.at = start;
+                let state = w.read_frame(&mut f);
+                if !w.has_alpha && !f.mask.is_empty() {
+                    f.mask = Range.{ start: 0, end: 0 };
+                    f.alpha = false;
+                }
+                if state == State.Damaged || (f.width != 0 && (f.width != self.width || f.height != self.height)) {
+                    return false;
+                }
+                self.frame = f;
+                frames = 1;
+                if state == State.Cut {
+                    return w.is_partial();
+                }
+                continue;
+            }
+            let padded = n + n % 2;
+            if is_start && padded < 6 {
+                return false;
+            }
+            if is_frame {
+                if !started || padded < 16 {
+                    return false;
+                }
+                if there < padded {
+                    return w.is_partial();
+                }
+                let first = w.at;
+                f.lossy = Range.{ start: 0, end: 0 };
+                f.lossless = f.lossy;
+                f.mask = f.lossy;
+                f.left = image.le24(w.file, first) * 2;
+                f.top = image.le24(w.file, first + 3) * 2;
+                // The size stands in the frame itself, too, and that one counts.
+                let columns = image.le24(w.file, first + 6) + 1;
+                let rows = image.le24(w.file, first + 9) + 1;
+                if columns * rows >= 0x1_0000_0000 {
+                    return false;
+                }
+                w.at = first + 16;
+                let state = if padded < 24 then State.Cut else w.read_frame(&mut f);
+                let only_alpha = animated && f.width == 0 && !f.mask.is_empty();
+                if state == State.Damaged || w.at > first + there || (only_alpha && state == State.Good) {
+                    // libwebp forgets the damage when the file ends right there, and keeps the frames before.
+                    return w.at != w.end && w.left() < 8 && w.is_partial() && frames != 0;
+                }
+                if only_alpha && (f.left + columns > self.width || f.top + rows > self.height) {
+                    return false;
+                }
+                if animated && f.width != 0 {
+                    if f.left + f.width > self.width || f.top + f.height > self.height {
+                        return false;
+                    }
+                    if frames == 0 {
+                        self.frame = f;
+                    }
+                    frames += 1;
+                }
+                if state == State.Cut {
+                    return w.is_partial();
+                }
+                continue;
+            }
+            if there < padded {
+                return w.is_partial();
+            }
+            started = started || is_start;
+            if is_exif && self.orientation == 0 && (flags & EXIF) != 0 {
+                self.orientation = exif.orientation(&w.file[w.at..w.at + n]).unwrap_or(1);
+            }
+            w.at += there;
+        }
+        return frames != 0;
+    }
+
+    pub fn info(&self) -> image.Info {
+        let mut i = image.info(image.Format.Webp, self.width, self.height);
+        i.orientation = self.orientation.max(1);
+        i.alpha = self.frame.alpha || self.frame.width < self.width || self.frame.height < self.height;
+        return i;
+    }
+}
+
+// The alpha channel of a lossy image: a byte with the way it is stored, then the values or a lossless image that has them
+// in green.
+fn read_mask(data: &[u8], width: usize, height: usize, img: &mut image.Pixels) -> Result<bool, image.Fail> {
+    if data.len() == 0 {
+        return Result.Ok(false);
+    }
+    // Ways to prepare the values that do not exist.
+    if (data[0] & 0x20) != 0 || (data[0] & 0x80) != 0 {
+        return Result.Ok(false);
+    }
+    let packed = data[0] & 3;
+    let kind = (data[0] >> 2) & 3;
+    let n = width * height;
+    let mut a = image.zeroed(n)?;
+    if packed == 0 && data.len() - 1 >= n {
+        a.as_mut_slice().copy_from(&data[1..n + 1]);
+    } else if packed == 1 {
+        let mut words = image.zeroed_words(n)?;
+        if vp8l.decode(&data[1..data.len()], width, height, words.as_mut_slice())? != height {
+            return Result.Ok(false);
+        }
+        for i in 0..n {
+            a[i] = (words[i] >> 8) as% u8;
+        }
+    } else {
+        return Result.Ok(false);
+    }
+    if kind != 0 {
+        undo_filter(a.as_mut_slice(), width, height, kind);
+    }
+    let out = img.bytes();
+    for i in 0..n {
+        out[i * 4 + 3] = a[i];
+    }
+    return Result.Ok(true);
+}
+
+// 1: from the left, 2: from above, 3: from both and the corner. The first row is always from the left, the first column from
+// above.
+fn undo_filter(a: &mut [u8], width: usize, height: usize, kind: u8) {
+    for y in 0..height {
+        for x in 0..width {
+            let i = y * width + x;
+            let v = if x == 0 && y == 0 then 0u8
+                else if y == 0 || (kind == 1 && x != 0) then a[i - 1]
+                else if x == 0 || kind == 2 then a[i - width]
+                else ((a[i - 1] as i32) + (a[i - width] as i32) - (a[i - width - 1] as i32)).max(0).min(255) as% u8;
+            a[i] = a[i] +% v;
+        }
+    }
+}
+
+// Words 0xAARRGGBB to bytes R, G, B, A.
+fn exchange_colors(words: &mut [u32]) {
+    for w in words {
+        let v = *w;
+        *w = (v & 0xFF00_FF00) | ((v >> 16) & 255) | ((v & 255) << 16);
+    }
+}
+
+fn decode_frame(f: &Frame, file: &[u8]) -> Result<image.Pixels, image.Fail> {
+    let mut img = image.blank(f.width, f.height)?;
+    let all = f.width * f.height;
+    if !f.lossless.is_empty() {
+        let data = &file[f.lossless.start + vp8l.HEADER..f.lossless.end];
+        let done = vp8l.decode(data, f.width, f.height, img.words.as_mut_slice())? * f.width;
+        if done == 0 {
+            return Result.Err(image.Fail.Format);
+        }
+        exchange_colors(&mut img.words[0..done]);
+        img.words[done..all].fill(0);
+        return Result.Ok(img);
+    }
+    let done = vp8.decode(&file[f.lossy.start..f.lossy.end], img.bytes())? * f.width;
+    if done == 0 {
+        return Result.Err(image.Fail.Format);
+    }
+    if !f.mask.is_empty() {
+        if !read_mask(&file[f.mask.start..f.mask.end], f.width, f.height, &mut img)? {
+            return Result.Err(image.Fail.Format);
+        }
+        img.words[done..all].fill(0);
+    }
+    return Result.Ok(img);
+}
+
+pub fn decode(file: &[u8]) -> Result<image.Pixels, image.Fail> {
+    let h = read_head(file).ok_or(image.Fail.Format)?;
+    if h.width > image.MAX_PIXELS / h.height {
+        return Result.Err(image.Fail.Limit);
+    }
+    let f = &h.frame;
+    let img = decode_frame(f, file)?;
+    if f.width == h.width && f.height == h.height {
+        return Result.Ok(img);
+    }
+    let mut canvas = image.blank(h.width, h.height)?;
+    for y in 0..f.height {
+        let at = (f.top + y) * h.width + f.left;
+        canvas.words[at..at + f.width].copy_from(&img.words[y * f.width..(y + 1) * f.width]);
+    }
+    return Result.Ok(canvas);
+}

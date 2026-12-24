@@ -1,0 +1,401 @@
+// Exports for imaging/native/clef_imaging.c. A package that depends on this one exports them too, so clef_writer gets them by one
+// line in engine/stave.toml. Stateless wherever possible; encoded output buffers live in a Take-and-Put table until `cwi_buf_free`.
+
+import clean;
+import gradient;
+import image;
+import lib;
+import pixels;
+import std.mem;
+import std.sync;
+import std.vec;
+
+const ERR_ARGUMENT: u32 = 4;
+const ERR_MEMORY: u32 = 5;
+const ERR_FORMAT: u32 = 7;
+const ERR_LIMIT: u32 = 11;
+const ERR_HANDLE: u32 = 12;
+
+struct BufTable {
+    slots: vec.Vec<Option<vec.Vec<u8>>>,
+    free_ids: vec.Vec<u32>,
+}
+
+static BUFS: sync.Once<sync.Mutex<BufTable, 2>, 0> = sync.Once::<sync.Mutex<BufTable, 2>, 0>.new();
+
+fn init_bufs() -> sync.Mutex<BufTable, 2> {
+    return sync.Mutex::<BufTable, 2>.new(BufTable.{
+        slots: vec.Vec::<Option<vec.Vec<u8>>>.new(),
+        free_ids: vec.Vec::<u32>.new(),
+    });
+}
+
+// Invariant: `free_ids.capacity() >= slots.len()` is preserved on every slot push,
+// so `free_ids.push` in `cwi_buf_free` never allocates or panics while holding BUFS.
+fn store_buf(block: vec.Vec<u8>, out_id: *mut u32, out_ptr: *mut *const u8, out_len: *mut u32) -> u32 {
+    if block.len() > 0xFFFF_FFFF {
+        unsafe("the wrapper passes valid out pointers") {
+            out_id.write(0);
+            out_ptr.write(0usize as *const u8);
+            out_len.write(0);
+        }
+        return ERR_LIMIT;
+    }
+    let ptr = if block.is_empty() then 0usize as *const u8 else mem.slice_ptr(block.as_slice());
+    let len = block.len() as% u32;
+    let id: u32;
+    {
+        let mut g = BUFS.get_or_init(init_bufs).lock();
+        let t = g.get_mut();
+        match t.free_ids.pop() {
+            Option.Some(idx) => {
+                t.slots[idx as usize] = Option.Some(block);
+                id = idx + 1;
+            }
+            Option.None => {
+                if t.slots.len() >= 0xFFFF_FFFF {
+                    unsafe("the wrapper passes valid out pointers") {
+                        out_id.write(0);
+                        out_ptr.write(0usize as *const u8);
+                        out_len.write(0);
+                    }
+                    return ERR_MEMORY;
+                }
+                let need = t.slots.len() +% 1;
+                if t.free_ids.capacity() < need {
+                    let cur = t.free_ids.capacity();
+                    let doubled = if cur > 0x7FFF_FFFF then need else if cur < 16 then 16 else cur * 2;
+                    let target = if doubled < need then need else doubled;
+                    if t.free_ids.try_reserve(target -% t.free_ids.len()).is_err() {
+                        unsafe("the wrapper passes valid out pointers") {
+                            out_id.write(0);
+                            out_ptr.write(0usize as *const u8);
+                            out_len.write(0);
+                        }
+                        return ERR_MEMORY;
+                    }
+                }
+                let idx = t.slots.len() as% u32;
+                if t.slots.try_push(Option.Some(block)).is_err() {
+                    unsafe("the wrapper passes valid out pointers") {
+                        out_id.write(0);
+                        out_ptr.write(0usize as *const u8);
+                        out_len.write(0);
+                    }
+                    return ERR_MEMORY;
+                }
+                id = idx + 1;
+            }
+        }
+    }
+    unsafe("the wrapper passes valid out pointers") {
+        out_id.write(id);
+        out_ptr.write(ptr);
+        out_len.write(len);
+    }
+    return 0;
+}
+
+pub extern "C" fn cwi_buf_free(id: u32) -> u32 {
+    if id == 0 {
+        return ERR_HANDLE;
+    }
+    let idx = (id - 1) as usize;
+    let mut taken: Option<vec.Vec<u8>> = Option.None;
+    {
+        let mut g = BUFS.get_or_init(init_bufs).lock();
+        let t = g.get_mut();
+        if idx < t.slots.len() {
+            taken = mem.replace(&mut t.slots[idx], Option.None);
+            match &taken {
+                Option.Some(_) => {
+                    t.free_ids.push(idx as% u32);
+                }
+                Option.None => {}
+            }
+        }
+    }
+    return match taken {
+        Option.Some(_) => 0,
+        Option.None => ERR_HANDLE,
+    };
+}
+
+fn state(r: Result<(), image.Fail>) -> u32 {
+    return match r {
+        Result.Ok(_) => 0,
+        Result.Err(e) => status(e),
+    };
+}
+
+fn status(e: image.Fail) -> u32 {
+    return match e {
+        image.Fail.Format => ERR_FORMAT,
+        image.Fail.Memory => ERR_MEMORY,
+        image.Fail.Limit => ERR_LIMIT,
+    };
+}
+
+fn input(anchor: &u8, ptr: *const u8, len: usize) -> &[u8] from anchor {
+    let p = if len == 0 then mem.dangling::<u8>() as *const u8 else ptr;
+    return unsafe("the wrapper passes len readable bytes that stay unchanged during the call") mem.slice(anchor, p, len);
+}
+
+fn input_mut(anchor: &mut u8, ptr: *mut u8, len: usize) -> &mut [u8] from anchor {
+    let p = if len == 0 then mem.dangling::<u8>() else ptr;
+    return unsafe("the wrapper passes len bytes that nobody else uses during the call") mem.slice_mut(anchor, p, len);
+}
+
+fn put(out: *mut u32, values: &[u32]) {
+    for i in 0..values.len() {
+        unsafe("the wrapper passes an aligned block long enough for the documented outputs") {
+            ((out as usize + i * 4) as *mut u32).write(values[i]);
+        }
+    }
+}
+
+fn write_upright(words: &[u32], width: usize, height: usize, orientation: u32, dst: &mut [u8]) {
+    if orientation < 2 || orientation > 8 {
+        for i in 0..words.len() {
+            let px = words[i];
+            let at = i * 4;
+            dst[at] = px as% u8;
+            dst[at + 1] = (px >> 8) as% u8;
+            dst[at + 2] = (px >> 16) as% u8;
+            dst[at + 3] = (px >> 24) as% u8;
+        }
+        return;
+    }
+    let wi = width as% i64;
+    let hi = height as% i64;
+    let mut first: i64 = 0;
+    let mut dx: i64 = 1;
+    let mut dy: i64 = wi;
+    if orientation == 2 {
+        first = wi - 1;
+        dx = -1;
+    } else if orientation == 3 {
+        first = wi * hi - 1;
+        dx = -1;
+        dy = -wi;
+    } else if orientation == 4 {
+        first = (hi - 1) * wi;
+        dy = -wi;
+    } else if orientation == 5 {
+        dx = hi;
+        dy = 1;
+    } else if orientation == 6 {
+        first = hi - 1;
+        dx = hi;
+        dy = -1;
+    } else if orientation == 7 {
+        first = wi * hi - 1;
+        dx = -hi;
+        dy = -1;
+    } else if orientation == 8 {
+        first = (wi - 1) * hi;
+        dx = -hi;
+        dy = 1;
+    }
+    let mut src: usize = 0;
+    let mut y: i64 = 0;
+    while y < hi {
+        let mut x: i64 = 0;
+        let row_base = first + y * dy;
+        while x < wi {
+            let px = words[src];
+            let at = ((row_base + x * dx) as% usize) * 4;
+            dst[at] = px as% u8;
+            dst[at + 1] = (px >> 8) as% u8;
+            dst[at + 2] = (px >> 16) as% u8;
+            dst[at + 3] = (px >> 24) as% u8;
+            src = src + 1;
+            x = x + 1;
+        }
+        y = y + 1;
+    }
+}
+
+// out: format (0 JPEG, 1 PNG, 2 GIF, 3 BMP, 4 ICO, 5 WebP, 6 WBMP), stored width, stored height, orientation, channels,
+// flags (1 alpha, 2 embeddable, 4 several scans, 8 no end marker). `len`, `length`: see `read_info`.
+pub extern "C" fn cwi_info(ptr: *const u8, len: u32, length: u32, out: *mut u32) -> u32 {
+    let a: u8 = 0;
+    let Option.Some(i) = lib.read_info(input(&a, ptr, len as usize), length as usize) else {
+        return ERR_FORMAT;
+    };
+    let format: u32 = match i.format {
+        image.Format.Jpeg => 0,
+        image.Format.Png => 1,
+        image.Format.Gif => 2,
+        image.Format.Bmp => 3,
+        image.Format.Ico => 4,
+        image.Format.Webp => 5,
+        image.Format.Wbmp => 6,
+    };
+    let flags = (if i.alpha then 1u32 else 0) | (if i.embeddable then 2u32 else 0) | (if i.multiscan then 4u32 else 0)
+        | (if i.cut then 8u32 else 0);
+    put(out, &[format, i.width as% u32, i.height as% u32, i.orientation, i.channels, flags]);
+    return 0;
+}
+
+// Decodes directly into `rgba_out` (with EXIF orientation 1..8 applied unless `as_stored` is nonzero), dropping `words` immediately.
+pub extern "C" fn cwi_decode(ptr: *const u8, len: u32, as_stored: u32, rgba_out: *mut u8, cap: u64, out_w: *mut u32, out_h: *mut u32) -> u32 {
+    unsafe("the wrapper passes valid out pointers") {
+        out_w.write(0);
+        out_h.write(0);
+    }
+    let a: u8 = 0;
+    let file = input(&a, ptr, len as usize);
+    match lib.decode(file) {
+        Result.Ok(img) => {
+            let image.Pixels.{ width, height, words } = img;
+            if width == 0 || height == 0 || (cap / 4) / (width as u64) < (height as u64) {
+                return ERR_ARGUMENT;
+            }
+            let orientation = if as_stored != 0 then 1u32 else match lib.read_info(file, file.len()) {
+                Option.Some(i) => i.orientation,
+                Option.None => 1,
+            };
+            let mut b: u8 = 0;
+            let dst = input_mut(&mut b, rgba_out, width * height * 4);
+            write_upright(words.as_slice(), width, height, orientation, dst);
+            let ow = (if orientation >= 5 then height else width) as% u32;
+            let oh = (if orientation >= 5 then width else height) as% u32;
+            unsafe("the wrapper passes valid out pointers") {
+                out_w.write(ow);
+                out_h.write(oh);
+            }
+            return 0;
+        }
+        Result.Err(e) => {
+            return status(e);
+        }
+    }
+}
+
+// `ptr`: rows of R, G, B, A without gaps. Returns buffer id, pointer, length; caller releases via `cwi_buf_free`.
+pub extern "C" fn cwi_encode_jpeg(ptr: *const u8, width: u32, height: u32, quality: u32, out_id: *mut u32, out_ptr: *mut *const u8, out_len: *mut u32) -> u32 {
+    let a: u8 = 0;
+    let rgba = input(&a, ptr, (width as usize) * (height as usize) * 4);
+    match lib.encode_jpeg(rgba, width as usize, height as usize, quality) {
+        Result.Ok(jpeg) => {
+            return store_buf(jpeg, out_id, out_ptr, out_len);
+        }
+        Result.Err(e) => {
+            return status(e);
+        }
+    }
+}
+
+// Overwrites the temporary pixel buffer supplied by the wrapper.
+pub extern "C" fn cwi_encode_png(ptr: *mut u8, width: u32, height: u32, out_id: *mut u32, out_ptr: *mut *const u8, out_len: *mut u32) -> u32 {
+    let mut a: u8 = 0;
+    let rgba = input_mut(&mut a, ptr, (width as usize) * (height as usize) * 4);
+    return store_buf(lib.encode_png(rgba, width as usize, height as usize), out_id, out_ptr, out_len);
+}
+
+// Fills `to` with the first bytes of the zlib stream; ERR_FORMAT when it has fewer.
+pub extern "C" fn cwi_inflate(ptr: *const u8, len: u32, to: *mut u8, to_len: u32) -> u32 {
+    let a: u8 = 0;
+    let mut b: u8 = 0;
+    return match lib.inflate_table(input(&a, ptr, len as usize), input_mut(&mut b, to, to_len as usize)) {
+        Result.Ok(complete) => if complete then 0 else ERR_FORMAT,
+        Result.Err(e) => status(e),
+    };
+}
+
+// Rows `begin` to `end` of the new image to `out`. `ptr` has `count` rows from row `first` on, of `height`: all that those need.
+// filter: see pixels.stv.
+pub extern "C" fn cwi_resize(ptr: *const u8, width: u32, first: u32, count: u32, height: u32, new_width: u32, new_height: u32, begin: u32, end: u32,
+    filter: u32, out: *mut u8) -> u32 {
+    let a: u8 = 0;
+    let mut b: u8 = 0;
+    let rgba = input(&a, ptr, (width as usize) * (count as usize) * 4);
+    let target = input_mut(&mut b, out, (new_width as usize) * ((end - begin) as usize) * 4);
+    let rows = pixels.Rows.{ first: first as usize, all: height as usize };
+    return state(pixels.resize(rgba, width as usize, rows, new_width as usize, new_height as usize, begin as usize, end as usize, filter, target));
+}
+
+// Returns buffer id, pointer, length of the cleaned file; caller releases via `cwi_buf_free`.
+pub extern "C" fn cwi_clean(ptr: *const u8, len: u32, out_id: *mut u32, out_ptr: *mut *const u8, out_len: *mut u32) -> u32 {
+    let a: u8 = 0;
+    return match clean.clean(input(&a, ptr, len as usize)) {
+        Option.Some(v) => store_buf(v, out_id, out_ptr, out_len),
+        Option.None => ERR_FORMAT,
+    };
+}
+
+// Rows from `top` on of a gradient with `count` stops. numbers: 12 f64, the matrix and the geometry of gradient.stv; stops: pairs of an
+// f64 and a color in 8 bytes.
+pub extern "C" fn cwi_gradient(kind: u32, mode: u32, numbers: *const f64, stops: *const f64, count: u32, width: u32, top: u32, rows: u32,
+    out: *mut u8) -> u32 {
+    let mut g = gradient.Gradient.{ kind: kind, mode: mode, m: [0.0; 6], g: [0.0; 6], offsets: vec.Vec::<f64>.new(), colors: vec.Vec::<u32>.new() };
+    for i in 0..12usize {
+        let v = unsafe("the wrapper passes 12 aligned numbers") ((numbers as usize + i * 8) as *const f64).read();
+        if i < 6 {
+            g.m[i] = v;
+        } else {
+            g.g[i - 6] = v;
+        }
+    }
+    for i in 0..count as usize {
+        let at = stops as usize + i * 16;
+        g.offsets.push(unsafe("the wrapper passes count aligned pairs") (at as *const f64).read());
+        g.colors.push(unsafe("the wrapper passes count aligned pairs") ((at + 8) as *const u32).read());
+    }
+    let mut a: u8 = 0;
+    g.paint(width as usize, top as usize, input_mut(&mut a, out, (width as usize) * (rows as usize) * 4));
+    return 0;
+}
+
+pub extern "C" fn cwi_keep_changes(before: *const u8, after: *mut u8, count: u32, background: u32) -> u32 {
+    let a: u8 = 0;
+    let mut b: u8 = 0;
+    pixels.keep_changes(input(&a, before, (count as usize) * 4), input_mut(&mut b, after, (count as usize) * 4), background);
+    return 0;
+}
+
+pub extern "C" fn cwi_light_to_alpha(ptr: *mut u8, count: u32) -> u32 {
+    let mut a: u8 = 0;
+    pixels.light_to_alpha(input_mut(&mut a, ptr, (count as usize) * 4));
+    return 0;
+}
+
+// These four change the pixels where they are.
+
+pub extern "C" fn cwi_blur(ptr: *mut u8, width: u32, height: u32, sigma_x: f64, sigma_y: f64) -> u32 {
+    let mut a: u8 = 0;
+    let rgba = input_mut(&mut a, ptr, (width as usize) * (height as usize) * 4);
+    return state(pixels.blur(rgba, width as usize, height as usize, sigma_x, sigma_y));
+}
+
+pub extern "C" fn cwi_shadow(ptr: *mut u8, width: u32, height: u32, sigma_x: f64, sigma_y: f64, style: u32, color: u32) -> u32 {
+    let mut a: u8 = 0;
+    let rgba = input_mut(&mut a, ptr, (width as usize) * (height as usize) * 4);
+    return state(pixels.shadow(rgba, width as usize, height as usize, sigma_x, sigma_y, style, color));
+}
+
+// fill: give transparent pixels the color of their neighbors as well.
+pub extern "C" fn cwi_convert(ptr: *mut u8, width: u32, height: u32, kind: u32, wanted: u32, fill: u32) -> u32 {
+    let mut a: u8 = 0;
+    let rgba = input_mut(&mut a, ptr, (width as usize) * (height as usize) * 4);
+    pixels.convert(rgba, kind, wanted);
+    if fill != 0 {
+        pixels.fill_transparent(rgba, width as usize, height as usize);
+    }
+    return 0;
+}
+
+// mask: 0, or as many pixels as there are at `ptr`.
+pub extern "C" fn cwi_cover(ptr: *mut u8, count: u32, pixel: u32, mask: *const u8) -> u32 {
+    let mut a: u8 = 0;
+    let b: u8 = 0;
+    let len = (count as usize) * 4;
+    let rgba = input_mut(&mut a, ptr, len);
+    if (mask as usize) == 0 {
+        pixels.cover(rgba, pixel, Option.None);
+    } else {
+        pixels.cover(rgba, pixel, Option.Some(input(&b, mask, len)));
+    }
+    return 0;
+}

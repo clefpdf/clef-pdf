@@ -1,0 +1,243 @@
+// PDF number output, little-endian input readers.
+
+import std.math;
+import std.mem;
+import std.vec;
+
+// Far beyond any page. A whole number stays below the 2^31 that PDF/A allows, and times 10^8 fits i64.
+const MAX_ABS: f64 = 2.0e9;
+const POW10: [f64; 9] = [1.0, 10.0, 100.0, 1000.0, 1.0e4, 1.0e5, 1.0e6, 1.0e7, 1.0e8];
+// 10^(8 - decimals).
+const TO_8: [u64; 9] = [100_000_000, 10_000_000, 1_000_000, 100_000, 10_000, 1000, 100, 10, 1];
+const E8: u64 = 100_000_000;
+
+// Below this, a number has at most 8 digits before the point, and times 10^8 it is below 2^51.
+const USUAL: f64 = 1.0e7;
+// 1.5 * 2^52. Added to a number below 2^51 it leaves that number, rounded half to even, in the low bits of the sum.
+pub const ROUNDER: f64 = 6755399441055744.0;
+const ROUNDER_BITS: i64 = 0x4338_0000_0000_0000;
+
+// The spare capacity that writing one number may touch, with a byte on each side.
+const ROOM: usize = 32;
+const ASCII: u64 = 0x3030_3030_3030_3030;
+
+pub fn push_str(out: &mut vec.Vec<u8>, s: &str) {
+    out.extend_from_slice(mem.str_bytes(s));
+}
+
+pub fn push_uint(out: &mut vec.Vec<u8>, v: u64) {
+    if v < 10 {
+        out.push((48 + v) as% u8);
+        return;
+    }
+    let mut digits: [u8; 20] = [0; 20];
+    let mut i: usize = 20;
+    let mut rest = v;
+    loop {
+        i = i - 1;
+        digits[i] = (48 + (rest % 10)) as% u8;
+        rest = rest / 10;
+        if rest == 0 {
+            break;
+        }
+    }
+    out.extend_from_slice(&digits[i..20]);
+}
+
+unsafe("the byte at p is spare capacity") fn put(p: usize, b: u8) {
+    unsafe("the caller's promise") {
+        (p as *mut u8).write(b);
+    }
+}
+
+unsafe("the 8 bytes at p are spare capacity") fn put_8(p: usize, v: u64) {
+    let b = unsafe("a u64 has 8 bytes, and bytes have no alignment") *(&v as *const u64 as *const [u8; 8]);
+    unsafe("the caller's promise") {
+        (p as *mut [u8; 8]).write(b);
+    }
+}
+
+// The 8 digits of a number below 10^8, the first one in the lowest byte.
+fn digits_8(v: u64) -> u64 {
+    let hi = v / 10000;
+    let a = hi | ((v -% hi *% 10000) << 32);
+    let h = ((a *% 10486) >> 20) & 0x0000_007F_0000_007F; // each half / 100
+    let b = (a << 16) -% h *% 0x63_FFFF;
+    let t = ((b *% 103) >> 10) & 0x000F_000F_000F_000F; // each quarter / 10
+    return (b << 8) -% t *% 0x9FF;
+}
+
+// Writes n / 10^decimals like `push_num`, and returns where it ends. |n| is below 10^(decimals + 8).
+unsafe("ROOM bytes at p are spare capacity") fn write_fixed(p: usize, n: i64, decimals: usize) -> usize {
+    let mag = n.abs() as% u64 *% TO_8[decimals];
+    let whole = mag / E8;
+    let rest = mag -% whole *% E8;
+    let w = digits_8(whole);
+    let zeros = (w | (1u64 << 56)).ctz() / 8;
+    let f = digits_8(rest);
+    let start = p +% ((n < 0) as usize);
+    // No 0 before the point.
+    let point = start +% ((whole == 0) & (rest != 0)).select(0, (8 -% zeros) as usize);
+    unsafe("a sign, 8 digits, the point and 8 digits fit into ROOM") {
+        put(p, 45);
+        put_8(start, (w | ASCII) >>% (zeros *% 8));
+        put(point, 46);
+        put_8(point +% 1, f | ASCII);
+    }
+    return point +% (rest != 0).select((9 -% f.clz() / 8) as usize, 0);
+}
+
+// The same for any number, slowly.
+unsafe("ROOM bytes at p are spare capacity") fn write_far(p: usize, x: f64, decimals: usize) -> usize {
+    let scaled = math.round(x.clamp(-MAX_ABS, MAX_ABS) * POW10[decimals]) as| i64;
+    let mag = (if scaled < 0 then -scaled else scaled) as% u64;
+    let unit = POW10[decimals] as| u64;
+    let mut text: [u8; 32] = [0; 32];
+    let mut i: usize = 32;
+    let mut frac = mag % unit;
+    if frac != 0 {
+        let mut left = decimals;
+        while frac % 10 == 0 {
+            frac = frac / 10;
+            left = left - 1;
+        }
+        while left > 0 {
+            i = i - 1;
+            text[i] = (48 + frac % 10) as% u8;
+            frac = frac / 10;
+            left = left - 1;
+        }
+        i = i - 1;
+        text[i] = 46;
+    }
+    let mut whole = mag / unit;
+    if whole != 0 || i == 32 {
+        loop {
+            i = i - 1;
+            text[i] = (48 + whole % 10) as% u8;
+            whole = whole / 10;
+            if whole == 0 {
+                break;
+            }
+        }
+    }
+    if scaled < 0 {
+        i = i - 1;
+        text[i] = 45;
+    }
+    for k in i..32 {
+        unsafe("at most a sign, 10 digits, the point and 8 digits") {
+            put(p +% (k - i), text[k]);
+        }
+    }
+    return p +% (32 - i);
+}
+
+unsafe("ROOM bytes at p are spare capacity") fn write_num(p: usize, x: f64, decimals: usize) -> usize {
+    if !(x.abs() < USUAL) {
+        return unsafe("the caller's promise") write_far(p, x, decimals);
+    }
+    let n = (mem.f64_bits(x * POW10[decimals] + ROUNDER) as% i64) -% ROUNDER_BITS;
+    return unsafe("the caller's promise") write_fixed(p, n, decimals);
+}
+
+// Fixed point with up to `decimals` (0 to 8) digits and no trailing zeros. PDF allows no exponent.
+pub fn push_num(out: &mut vec.Vec<u8>, x: f64, decimals: usize) {
+    out.reserve(ROOM);
+    let p = out.spare_ptr() as usize;
+    unsafe("ROOM bytes are reserved, and all up to the end are written") {
+        let end = write_num(p, x, decimals);
+        out.set_len(out.len() +% (end -% p));
+    }
+}
+
+// Numbers with a space after each.
+pub fn push_list(out: &mut vec.Vec<u8>, xs: &[f64], decimals: usize) {
+    out.reserve(xs.len() * ROOM);
+    let start = out.spare_ptr() as usize;
+    let mut p = start;
+    for x in xs {
+        unsafe("ROOM bytes are reserved for each number") {
+            p = write_num(p, *x, decimals);
+            put(p, 32);
+        }
+        p = p +% 1;
+    }
+    unsafe("all bytes from start to p are written") {
+        out.set_len(out.len() +% (p -% start));
+    }
+}
+
+pub fn push_point(out: &mut vec.Vec<u8>, x: f64, y: f64, decimals: usize) {
+    push_list(out, &[x, y], decimals);
+}
+
+// Goes on with a string of a TJ array: a correction of n / 10^decimals between two parts of the string, unless n is 0, and then the
+// two bytes of `code`. |n| is below 10^(decimals + 8).
+pub fn push_shown(out: &mut vec.Vec<u8>, n: i64, decimals: usize, code: u16) {
+    out.reserve(2 * ROOM);
+    let start = out.spare_ptr() as usize;
+    let mut p = start;
+    unsafe("two brackets, a number and two bytes with their escapes fit into 2 * ROOM, and all up to p are written") {
+        if n != 0 {
+            put(p, 41);
+            p = write_fixed(p +% 1, n, decimals);
+            put(p, 40);
+            p = p +% 1;
+        }
+        p = put_escaped(p, (code >> 8) as% u8);
+        p = put_escaped(p, (code & 255) as% u8);
+        out.set_len(out.len() +% (p -% start));
+    }
+}
+
+// A byte of a literal string. Half the size of hex.
+unsafe("the 2 bytes at p are spare capacity") fn put_escaped(p: usize, b: u8) -> usize {
+    let special = (b == 13) | (b == 40) | (b == 41) | (b == 92);
+    unsafe("the caller's promise") {
+        if special {
+            put(p, 92);
+            put(p +% 1, if b == 13 then 114u8 else b);
+        } else {
+            put(p, b);
+        }
+    }
+    return p +% 1 +% (special as usize);
+}
+
+pub fn push_nums(out: &mut vec.Vec<u8>, xs: &[f64], decimals: usize, op: &str) {
+    push_list(out, xs, decimals);
+    push_str(out, op);
+    out.push(10);
+}
+
+fn hex(n: u32) -> u8 {
+    let d = (n & 15) as% u8;
+    return if d < 10 then 48 + d else 55 + d;
+}
+
+pub fn push_hex16(out: &mut vec.Vec<u8>, v: u32) {
+    out.extend_from_slice(&[hex(v >> 12), hex(v >> 8), hex(v >> 4), hex(v)]);
+}
+
+pub fn read_u16(b: &[u8], off: usize) -> u32 {
+    return (b[off] as u32) | ((b[off + 1] as u32) << 8);
+}
+
+pub fn read_u32(b: &[u8], off: usize) -> u32 {
+    let w = &b[off..off + 4];
+    let p = mem.slice_ptr(w) as usize;
+    if (p & 3) == 0 {
+        return unsafe("4 bytes of the slice, aligned") *(p as *const u32);
+    }
+    return read_u16(w, 0) | (read_u16(w, 2) << 16);
+}
+
+// Four of them, such as a clefw_glyph.
+pub fn read_4(b: &[u8], off: usize) -> u32x4 {
+    return u8x16.load(b, off).bitcast::<u32x4>();
+}
+
+pub fn read_f32(b: &[u8], off: usize) -> f64 {
+    return mem.f32_from_bits(read_u32(b, off)) as f64;
+}

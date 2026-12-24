@@ -1,0 +1,7 @@
+{
+  global:
+    clefw_*;
+    clefi_*;
+  local:
+    *;
+};

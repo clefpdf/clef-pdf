@@ -1,0 +1,13 @@
+name = "clef_pdf"
+kind = "bin"
+version = "0.1.55"
+
+[dependencies]
+crypto = { path = "../packages/crypto" }
+fax = { path = "../packages/fax" }
+flate = { path = "../packages/flate" }
+jbig2 = { path = "../packages/jbig2" }
+jpeg = { path = "../packages/jpeg" }
+jpx = { path = "../packages/jpx" }
+pdf = { path = "../packages/pdf" }
+png = { path = "../packages/png" }

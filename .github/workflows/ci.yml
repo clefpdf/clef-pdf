@@ -1,0 +1,81 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        rid: [linux-x64, linux-musl-x64]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: |
+            8.0.x
+            10.0.x
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: actions/cache@v4
+        with:
+          path: |
+            .tools
+            .tmp/stave-*
+          key: tools-${{ runner.os }}-${{ hashFiles('engine/stave.lock', 'scripts/native/fetch-tools.sh', 'scripts/harfbuzz/fetch.sh') }}
+      - name: Install mupdf-tools and NativeAOT prerequisites
+        if: matrix.rid == 'linux-x64'
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends mupdf-tools clang zlib1g-dev
+      - name: Build native library
+        run: scripts/ci/native.sh ${{ matrix.rid }}
+      - name: Check x64 instructions and exported symbols
+        run: scripts/native/check-x64.sh ${{ matrix.rid }}
+      - name: Run Stave checks and tests (linux-x64)
+        if: matrix.rid == 'linux-x64'
+        run: scripts/test-stave.sh
+      - name: Run .NET tests (linux-x64)
+        if: matrix.rid == 'linux-x64'
+        run: MUTOOL="$PWD/scripts/ci/mutool.sh" scripts/ci/test.sh
+      - name: Build samples and NativeAOT Report (linux-x64)
+        if: matrix.rid == 'linux-x64'
+        run: |
+          dotnet build samples/Hello -c Release -v q -nologo
+          dotnet publish samples/Report -c Release -r linux-x64 -v q -nologo
+      - name: Run .NET tests (linux-musl-x64)
+        if: matrix.rid == 'linux-musl-x64'
+        run: |
+          docker run --rm -v "$PWD:/src" -w /src mcr.microsoft.com/dotnet/sdk:10.0-alpine \
+            sh -c 'apk add --no-cache bash && dotnet test tests/Clef.Pdf.Tests -c Release -f net10.0 -p:ClefTargetRuntime=linux-musl-x64'
+
+  package:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: |
+            8.0.x
+            10.0.x
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: actions/cache@v4
+        with:
+          path: |
+            .tools
+            .tmp/stave-*
+          key: tools-${{ runner.os }}-${{ hashFiles('engine/stave.lock', 'scripts/native/fetch-tools.sh', 'scripts/harfbuzz/fetch.sh') }}
+      - name: Check for personal data
+        run: python3 scripts/check-personal-data.py
+      - name: Build shipped native libraries
+        run: scripts/ci/native.sh linux-x64 linux-musl-x64
+      - name: Pack and verify Clef.Pdf
+        run: packaging/test.sh

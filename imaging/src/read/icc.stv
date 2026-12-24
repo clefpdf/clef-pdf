@@ -1,0 +1,426 @@
+// ICC profiles of CMYK images: from ink to sRGB, as skcms does it for Skia. The profile's own table for the perceptual intent,
+// linear between the points of its grid, then CIE XYZ under D50, then sRGB. Profiles of gray and RGB images are not read, because
+// Skia does not convert those for a target without a color space.
+
+import image;
+import std.math;
+import std.mem;
+import std.vec;
+
+const CHANNELS: usize = 4;
+
+struct Curve {
+    // Values at even distances; or none, and `y = (a x + b) ^ g + e` from d on, `y = c x + f` before.
+    table: vec.Vec<f32>,
+    // g, a, b, c, d, e, f
+    p: [f32; 7],
+}
+
+impl Curve {
+    // Like skcms: a table that is within half a step of a straight line from 0 to 1 is that line.
+    fn straighten(&mut self) {
+        let n = self.table.len();
+        if n < 2 || self.table[0] != 0.0 || self.table[n - 1] != 1.0 {
+            return;
+        }
+        for i in 0..n {
+            if (self.table[i] - (i as~ f32) / ((n - 1) as~ f32)).abs() > 0.5 / (n as~ f32) {
+                return;
+            }
+        }
+        self.table = vec.Vec::<f32>.new();
+        self.p = [1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+    }
+
+    fn at(&self, x: f32) -> f32 {
+        let n = self.table.len();
+        if n == 0 {
+            let p = &self.p;
+            if x < p[4] {
+                return p[3] * x + p[6];
+            }
+            let v = p[1] * x + p[2];
+            return (if p[0] == 1.0 then v else math.pow(v.max(0.0) as f64, p[0] as f64) as~ f32) + p[5];
+        }
+        let place = x.max(0.0).min(1.0) * ((n - 1) as~ f32);
+        let low = (place as| usize).min(n - 1);
+        let high = (low + 1).min(n - 1);
+        return self.table[low] + (self.table[high] - self.table[low]) * (place - (low as~ f32));
+    }
+}
+
+// Where a stored value lies along one side of the grid.
+struct Place {
+    low: u32,
+    high: u32,
+    share: f32,
+}
+
+impl Copy for Place {}
+
+pub struct Profile {
+    // For each of the four channels and each value that the file can have.
+    places: vec.Vec<Place>,
+    // Four numbers for each point of the grid; the fourth is not used.
+    grid: vec.Vec<f32>,
+    // Of a `mAB ` table only: curves and a matrix, 3 x 4 in rows.
+    middle: Option<[Curve; 3]>,
+    matrix: [f32; 12],
+    last: [Curve; 3],
+    is_lab: bool,
+    // The smallest linear value of each sRGB byte, and the byte to start the search from for 1024 even steps.
+    limits: [f32; 257],
+    starts: [u8; 1025],
+}
+
+fn u16_at(b: &[u8], i: usize) -> f32 {
+    return (image.be16(b, i) as~ f32) / 65535.0;
+}
+
+fn push_be16_floats(out: &mut vec.Vec<f32>, b: &[u8], at: usize, n: usize) {
+    let start = out.len();
+    out.resize(start + n, 0.0);
+    let dst = &mut out[start..start + n];
+    let scale = f32x4.splat(65535.0);
+    let mut i: usize = 0;
+    while i + 8 <= n {
+        let w = u8x16.load(b, at + i * 2).bitcast::<u16x8>().bswap();
+        let lo = f32x4.load(&[
+            w.extract::<0>() as~ f32,
+            w.extract::<1>() as~ f32,
+            w.extract::<2>() as~ f32,
+            w.extract::<3>() as~ f32,
+        ], 0);
+        let hi = f32x4.load(&[
+            w.extract::<4>() as~ f32,
+            w.extract::<5>() as~ f32,
+            w.extract::<6>() as~ f32,
+            w.extract::<7>() as~ f32,
+        ], 0);
+        (lo / scale).store(dst, i);
+        (hi / scale).store(dst, i + 4);
+        i += 8;
+    }
+    while i < n {
+        dst[i] = u16_at(b, at + i * 2);
+        i += 1;
+    }
+}
+
+fn fixed(b: &[u8], i: usize) -> f32 {
+    return ((image.be32(b, i) as% i32) as~ f32) / 65536.0;
+}
+
+// A `curv` or `para` element, and its length.
+fn read_curve(b: &[u8], at: usize) -> Option<(Curve, usize)> {
+    let mut c = Curve.{ table: vec.Vec::<f32>.new(), p: [1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0] };
+    let n = image.be32(b, at + 8);
+    if image.has(b, at, mem.str_bytes("curv")) {
+        if n > 65536 || at + 12 + n * 2 > b.len() {
+            return Option.None;
+        }
+        if n == 1 {
+            c.p[0] = (image.be16(b, at + 12) as~ f32) / 256.0;
+        }
+        if n > 1 {
+            push_be16_floats(&mut c.table, b, at + 12, n);
+            c.straighten();
+        }
+        return Option.Some((c, 12 + n * 2));
+    }
+    let kind = image.be16(b, at + 8);
+    if !image.has(b, at, mem.str_bytes("para")) || kind > 4 {
+        return Option.None;
+    }
+    let counts: [usize; 5] = [1, 3, 4, 5, 7];
+    if at + 12 + counts[kind] * 4 > b.len() {
+        return Option.None;
+    }
+    for i in 0..counts[kind] {
+        c.p[i] = fixed(b, at + 12 + i * 4);
+    }
+    if kind == 1 || kind == 2 {
+        // Constant before -b / a.
+        if c.p[1] == 0.0 {
+            return Option.None;
+        }
+        let e = if kind == 2 then c.p[3] else 0.0;
+        c.p = [c.p[0], c.p[1], c.p[2], 0.0, -c.p[2] / c.p[1], e, e];
+    }
+    return Option.Some((c, 12 + counts[kind] * 4));
+}
+
+// Three curves one after the other, each filled up to a multiple of 4 bytes.
+fn read_three(b: &[u8], at: usize) -> Option<[Curve; 3]> {
+    let (x, n) = read_curve(b, at)?;
+    let second = at + n.div_ceil(4) * 4;
+    let (y, m) = read_curve(b, second)?;
+    let (z, _) = read_curve(b, second + m.div_ceil(4) * 4)?;
+    return Option.Some([x, y, z]);
+}
+
+fn read_table(b: &[u8], at: usize, n: usize, wide: bool) -> Curve {
+    let mut c = Curve.{ table: vec.Vec::<f32>.new(), p: [0.0; 7] };
+    if wide {
+        push_be16_floats(&mut c.table, b, at, n);
+    } else {
+        for i in 0..n {
+            c.table.push((image.at(b, at + i) as~ f32) / 255.0);
+        }
+    }
+    c.straighten();
+    return c;
+}
+
+fn new_profile(is_lab: bool, last: [Curve; 3]) -> Profile {
+    let mut p = Profile.{
+        places: vec.Vec::<Place>.new(),
+        grid: vec.Vec::<f32>.new(),
+        middle: Option.None,
+        matrix: [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+        last: last,
+        is_lab: is_lab,
+        limits: [0.0; 257],
+        starts: [0; 1025],
+    };
+    for i in 1..256usize {
+        let v = ((i as~ f64) - 0.5) / 255.0;
+        p.limits[i] = (if v <= 0.04045 then v / 12.92 else math.pow((v + 0.055) / 1.055, 2.4)) as~ f32;
+    }
+    p.limits[256] = 1.0e30;
+    let mut k: usize = 0;
+    for i in 0..1025usize {
+        while p.limits[k + 1] <= (i as~ f32) / 1024.0 {
+            k += 1;
+        }
+        p.starts[i] = k as% u8;
+    }
+    return p;
+}
+
+impl Profile {
+    // `sides`: points of the grid along each channel; `curves`: what to do with a channel before.
+    fn set_grid(&mut self, b: &[u8], at: usize, wide: bool, sides: [usize; 4], curves: &[Curve; 4]) -> bool {
+        let mut points: usize = 1;
+        for s in &sides {
+            if *s < 2 {
+                return false;
+            }
+            points = points * *s;
+        }
+        let size: usize = if wide then 2 else 1;
+        if at > b.len() || points > (b.len() - at) / (3 * size) {
+            return false;
+        }
+        let Result.Ok(grid) = vec.Vec::<f32>.try_with_capacity(points * 4) else {
+            return false;
+        };
+        self.grid = grid;
+        for i in 0..points {
+            for c in 0..3usize {
+                let place = at + (i * 3 + c) * size;
+                self.grid.push(if wide then u16_at(b, place) else (b[place] as f32) / 255.0);
+            }
+            self.grid.push(0.0);
+        }
+        let mut step: usize = points;
+        for c in 0..CHANNELS {
+            step = step / sides[c];
+            for stored in 0..256usize {
+                // Adobe stores CMYK inverted, and skcms takes that for granted.
+                let v = curves[c].at(((255 - stored) as~ f32) / 255.0).max(0.0).min(1.0) * ((sides[c] - 1) as~ f32);
+                let low = (v as| usize).min(sides[c] - 1);
+                let high = (low + 1).min(sides[c] - 1);
+                self.places.push(Place.{ low: (low * step * 4) as% u32, high: (high * step * 4) as% u32, share: v - (low as~ f32) });
+            }
+        }
+        return true;
+    }
+
+    // One color; the values are those of the file.
+    fn convert(&self, cmyk: [u8; 4]) -> [u8; 4] {
+        let p = self.places.as_slice();
+        let c = p[cmyk[0] as usize];
+        let m = p[256 + (cmyk[1] as usize)];
+        let y = p[512 + (cmyk[2] as usize)];
+        let k = p[768 + (cmyk[3] as usize)];
+        let grid = self.grid.as_slice();
+        let mut sum = f32x4.splat(0.0);
+        for corner in 0..8usize {
+            let (a, wa) = if (corner & 1) == 0 then (c.low, 1.0 - c.share) else (c.high, c.share);
+            let (d, wd) = if (corner & 2) == 0 then (m.low, 1.0 - m.share) else (m.high, m.share);
+            let (e, we) = if (corner & 4) == 0 then (y.low, 1.0 - y.share) else (y.high, y.share);
+            let at = (a + d + e) as usize;
+            let near = f32x4.load(grid, at + (k.low as usize));
+            let far = f32x4.load(grid, at + (k.high as usize));
+            sum = sum + (near + (far - near) * f32x4.splat(k.share)) * f32x4.splat(wa * wd * we);
+        }
+        let mut v: [f32; 3] = [sum.extract::<0>(), sum.extract::<1>(), sum.extract::<2>()];
+        match &self.middle {
+            Option.Some(curves) => {
+                let q = &self.matrix;
+                let w: [f32; 3] = [curves[0].at(v[0]), curves[1].at(v[1]), curves[2].at(v[2])];
+                for i in 0..3usize {
+                    v[i] = q[i * 4] * w[0] + q[i * 4 + 1] * w[1] + q[i * 4 + 2] * w[2] + q[i * 4 + 3];
+                }
+            }
+            Option.None => {}
+        }
+        for i in 0..3usize {
+            v[i] = self.last[i].at(v[i]);
+        }
+        if self.is_lab {
+            let l = (v[0] * 100.0 + 16.0) / 116.0;
+            v = [
+                from_lab(l + (v[1] * 255.0 - 128.0) / 500.0) * 0.9642,
+                from_lab(l),
+                from_lab(l - (v[2] * 255.0 - 128.0) / 200.0) * 0.8249,
+            ];
+        }
+        return [
+            self.to_byte(3.13411215 * v[0] - 1.61739246 * v[1] - 0.49063340 * v[2]),
+            self.to_byte(-0.97878729 * v[0] + 1.91627959 * v[1] + 0.03345471 * v[2]),
+            self.to_byte(0.07198304 * v[0] - 0.22898585 * v[1] + 1.40538513 * v[2]),
+            255,
+        ];
+    }
+
+    fn to_byte(&self, v: f32) -> u8 {
+        if !(v > 0.0) {
+            return 0;
+        }
+        if !(v < self.limits[255]) {
+            return 255;
+        }
+        let mut k = self.starts[((v * 1024.0) as| usize).min(1024)] as usize;
+        while k < 255 && self.limits[k + 1] <= v {
+            k += 1;
+        }
+        return k as% u8;
+    }
+
+    // The first three inks of each pixel are in `out`, as stored; the color replaces them.
+    pub fn convert_row(&self, out: &mut [u8], black: &[u8]) {
+        let mut last: usize = 0;
+        let mut color = self.convert([0; 4]);
+        for x in 0..out.len() / 4 {
+            out[x * 4 + 3] = black[x];
+            let v = image.le32(out, x * 4);
+            if v != last {
+                last = v;
+                color = self.convert([out[x * 4], out[x * 4 + 1], out[x * 4 + 2], black[x]]);
+            }
+            out[x * 4..x * 4 + 4].copy_from(&color);
+        }
+    }
+}
+
+fn from_lab(v: f32) -> f32 {
+    let cube = v * v * v;
+    return if cube > 0.008856 then cube else (v - 16.0 / 116.0) / 7.787;
+}
+
+// None when it is no profile for CMYK, or one that Skia does not use either.
+pub fn read(b: &[u8]) -> Option<Profile> {
+    if !image.has(b, 36, mem.str_bytes("acsp")) || !image.has(b, 16, mem.str_bytes("CMYK")) {
+        return Option.None;
+    }
+    let is_lab = image.has(b, 20, mem.str_bytes("Lab "));
+    if !is_lab && !image.has(b, 20, mem.str_bytes("XYZ ")) {
+        return Option.None;
+    }
+    let count = image.be32(b, 128).min(b.len() / 12);
+    for name in &["A2B0", "A2B1", "A2B2"] {
+        for i in 0..count {
+            let entry = 132 + i * 12;
+            if !image.has(b, entry, mem.str_bytes(*name)) {
+                continue;
+            }
+            let start = image.be32(b, entry + 4);
+            let size = image.be32(b, entry + 8);
+            if start > b.len() || size > b.len() - start {
+                return Option.None;
+            }
+            return read_a2b(&b[start..start + size], is_lab);
+        }
+    }
+    return Option.None;
+}
+
+fn read_a2b(t: &[u8], is_lab: bool) -> Option<Profile> {
+    if t.len() < 32 || t[8] != 4 || t[9] != 3 {
+        return Option.None;
+    }
+    if image.has(t, 0, mem.str_bytes("mAB ")) {
+        return read_mab(t, is_lab);
+    }
+    let wide = image.has(t, 0, mem.str_bytes("mft2"));
+    if !wide && !image.has(t, 0, mem.str_bytes("mft1")) {
+        return Option.None;
+    }
+    let entries = if wide then image.be16(t, 48) else 256;
+    let after = if wide then image.be16(t, 50) else 256;
+    if entries < 2 || entries > 4096 || after < 2 || after > 4096 {
+        return Option.None;
+    }
+    let size: usize = if wide then 2 else 1;
+    let first: usize = if wide then 52 else 48;
+    let side = t[10] as usize;
+    let grid = first + CHANNELS * entries * size;
+    let last = grid + side * side * side * side * 3 * size;
+    if last > t.len() || t.len() - last < 3 * after * size {
+        return Option.None;
+    }
+    let curves = [
+        read_table(t, first, entries, wide),
+        read_table(t, first + entries * size, entries, wide),
+        read_table(t, first + 2 * entries * size, entries, wide),
+        read_table(t, first + 3 * entries * size, entries, wide),
+    ];
+    let mut p = new_profile(is_lab, [
+        read_table(t, last, after, wide),
+        read_table(t, last + after * size, after, wide),
+        read_table(t, last + 2 * after * size, after, wide),
+    ]);
+    return if p.set_grid(t, grid, wide, [side; 4], &curves) then Option.Some(p) else Option.None;
+}
+
+fn read_mab(t: &[u8], is_lab: bool) -> Option<Profile> {
+    let last = image.be32(t, 12);
+    let matrix = image.be32(t, 16);
+    let middle = image.be32(t, 20);
+    let grid = image.be32(t, 24);
+    let first = image.be32(t, 28);
+    // Without a grid there is no way from four channels to three.
+    if last == 0 || grid == 0 || first == 0 || grid > t.len() || t.len() - grid < 20 || first > t.len() || last > t.len()
+        || (middle == 0) != (matrix == 0) || middle > t.len() || matrix > t.len() {
+        return Option.None;
+    }
+    let mut p = new_profile(is_lab, read_three(t, last)?);
+    if middle != 0 {
+        if t.len() - matrix < 48 {
+            return Option.None;
+        }
+        p.middle = Option.Some(read_three(t, middle)?);
+        // XYZ is stored with 1 as 0x8000.
+        let scale: f32 = if is_lab then 1.0 else 65535.0 / 32768.0;
+        for i in 0..3usize {
+            for k in 0..3usize {
+                p.matrix[i * 4 + k] = fixed(t, matrix + (i * 3 + k) * 4) * scale;
+            }
+            p.matrix[i * 4 + 3] = fixed(t, matrix + 36 + i * 4) * scale;
+        }
+    }
+    let (c, n) = read_curve(t, first)?;
+    let second = first + n.div_ceil(4) * 4;
+    let (m, n) = read_curve(t, second)?;
+    let third = second + n.div_ceil(4) * 4;
+    let (y, n) = read_curve(t, third)?;
+    let (k, _) = read_curve(t, third + n.div_ceil(4) * 4)?;
+    let wide = t[grid + 16] == 2;
+    if !wide && t[grid + 16] != 1 {
+        return Option.None;
+    }
+    let sides = [t[grid] as usize, t[grid + 1] as usize, t[grid + 2] as usize, t[grid + 3] as usize];
+    return if p.set_grid(t, grid + 20, wide, sides, &[c, m, y, k]) then Option.Some(p) else Option.None;
+}

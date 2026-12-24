@@ -1,0 +1,308 @@
+// GIF87a and GIF89a, the first frame on its canvas.
+
+import image;
+import std.mem;
+import std.vec;
+
+const MAX_CODES: usize = 4096;
+const NONE: usize = 256;
+
+pub struct Head {
+    pub width: usize,
+    pub height: usize,
+    // Place of the first frame on the canvas.
+    left: usize,
+    top: usize,
+    columns: usize,
+    rows: usize,
+    interlaced: bool,
+    // Position and number of the colors of the canvas; the frame can have its own.
+    palette: usize,
+    colors: usize,
+    // The transparent color, NONE without one.
+    clear: usize,
+    // Position behind the image descriptor.
+    data: usize,
+}
+
+pub fn is_gif(file: &[u8]) -> bool {
+    return image.has(file, 0, mem.str_bytes("GIF87a")) || image.has(file, 0, mem.str_bytes("GIF89a"));
+}
+
+fn color_count(flags: usize) -> usize {
+    return if (flags & 128) != 0 then 2 << (flags & 7) else 0;
+}
+
+// Behind the data blocks at `at`; None when the file ends inside of them.
+fn skip_blocks(file: &[u8], start: usize) -> Option<usize> {
+    let mut at = start;
+    while at < file.len() {
+        let n = file[at] as usize;
+        at += n + 1;
+        if n == 0 {
+            return Option.Some(at);
+        }
+    }
+    return Option.None;
+}
+
+pub fn read_head(file: &[u8]) -> Option<Head> {
+    if !is_gif(file) || file.len() < 13 {
+        return Option.None;
+    }
+    let colors = color_count(file[10] as usize);
+    let mut at = 13 + colors * 3;
+    let mut clear = NONE;
+    while at < file.len() {
+        let kind = file[at];
+        if kind == 0x2C {
+            if file.len() - at < 10 {
+                return Option.None;
+            }
+            let left = image.le16(file, at + 1);
+            let top = image.le16(file, at + 3);
+            let columns = image.le16(file, at + 5);
+            let rows = image.le16(file, at + 7);
+            let flags = file[at + 9] as usize;
+            let own = color_count(flags);
+            let width = image.le16(file, 6).max(left + columns);
+            let height = image.le16(file, 8).max(top + rows);
+            // A frame without a side has the size of the canvas, which cuts off what does not fit.
+            let whole = columns == 0 || rows == 0;
+            let h = Head.{
+                width: width,
+                height: height,
+                left: left,
+                top: top,
+                columns: if whole then width else columns,
+                rows: if whole then height else rows,
+                interlaced: (flags & 64) != 0,
+                palette: if own != 0 then at + 10 else 13,
+                colors: if own != 0 then own else colors,
+                clear: clear,
+                data: at + 10 + own * 3,
+            };
+            return if h.width == 0 || h.height == 0 then Option.None else Option.Some(h);
+        }
+        if kind != 0x21 || file.len() - at < 2 {
+            return Option.None;
+        }
+        at += 2;
+        if file[at - 1] == 0xF9 {
+            // The block always has 4 bytes, even if it says that it has less.
+            if file.len() - at < 6 || file[at] > 4 {
+                return Option.None;
+            }
+            clear = if (file[at + 1] & 1) != 0 then file[at + 4] as usize else NONE;
+            at += 5;
+        }
+        at = skip_blocks(file, at)?;
+    }
+    return Option.None;
+}
+
+impl Head {
+    pub fn info(&self) -> image.Info {
+        let mut i = image.info(image.Format.Gif, self.width, self.height);
+        i.alpha = self.clear != NONE || self.colors == 0
+            || self.left != 0 || self.top != 0 || self.columns < self.width || self.rows < self.height;
+        return i;
+    }
+}
+
+// Writes color indexes row by row into the canvas.
+view struct Painter {
+    head: &Head,
+    colors: &[u8],
+    rgba: &mut [u8],
+    x: usize,
+    // Row of the frame, and the pass when interlaced.
+    y: usize,
+    pass: usize,
+}
+
+const FIRST_ROW: [usize; 4] = [0, 4, 2, 1];
+const ROW_STEP: [usize; 4] = [8, 8, 4, 2];
+
+impl Painter {
+    // False when the frame is full.
+    fn put(&mut self, index: u8) -> bool {
+        let h = self.head;
+        if self.y >= h.rows {
+            return false;
+        }
+        let i = index as usize;
+        let is_inside = h.left + self.x < h.width && h.top + self.y < h.height;
+        if i < h.colors && i != h.clear && is_inside {
+            let at = ((h.top + self.y) * h.width + h.left + self.x) * 4;
+            self.rgba[at] = self.colors[i * 3];
+            self.rgba[at + 1] = self.colors[i * 3 + 1];
+            self.rgba[at + 2] = self.colors[i * 3 + 2];
+            self.rgba[at + 3] = 255;
+        }
+        self.x += 1;
+        if self.x == h.columns {
+            self.x = 0;
+            if h.interlaced {
+                self.y += ROW_STEP[self.pass];
+                while self.y >= h.rows && self.pass < 3 {
+                    self.pass += 1;
+                    self.y = FIRST_ROW[self.pass];
+                }
+            } else {
+                self.y += 1;
+            }
+        }
+        return true;
+    }
+}
+
+// Rows that an interlaced frame shows above and below a row of each pass until later passes arrive, as in Skia.
+const ABOVE: [usize; 3] = [3, 1, 0];
+const BELOW: [usize; 3] = [4, 2, 1];
+
+// Shows the rows of a frame that ended early in place of the missing ones.
+fn fill_holes(h: &Head, rgba: &mut [u8], pass: usize, y: usize, x: usize) {
+    let visible_rows = h.rows.min(h.height -| h.top);
+    for row in 0..visible_rows {
+        // The pass that this row belongs to.
+        let own: usize = if row % 8 == 0 then 0 else if row % 8 == 4 then 1 else if row % 4 == 2 then 2 else 3;
+        if own < pass || (own == pass && row < y) {
+            continue;
+        }
+        let first = if own == pass && row == y then x else 0;
+        for back in 0..(pass + 1).min(own) {
+            let p = pass.min(own - 1) - back;
+            let source = FIRST_ROW[p] + (row + ABOVE[p] -| FIRST_ROW[p]) / ROW_STEP[p] * ROW_STEP[p];
+            if row + ABOVE[p] < FIRST_ROW[p] || source >= visible_rows || row > source + BELOW[p] || (p == pass && source >= y) {
+                continue;
+            }
+            for i in first * 4..h.columns.min(h.width -| h.left) * 4 {
+                let left = h.left * 4 + i;
+                rgba[(h.top + row) * h.width * 4 + left] = rgba[(h.top + source) * h.width * 4 + left];
+            }
+            break;
+        }
+    }
+}
+
+// The content of the data blocks as one piece.
+fn join_blocks(file: &[u8], start: usize) -> Result<vec.Vec<u8>, image.Fail> {
+    let mut size: usize = 0;
+    let mut at = start;
+    while at < file.len() && file[at] != 0 {
+        size += (file[at] as usize).min(file.len() - at - 1);
+        at += (file[at] as usize) + 1;
+    }
+    let mut data = image.zeroed(size)?;
+    let mut done: usize = 0;
+    at = start;
+    while done < size {
+        let n = (file[at] as usize).min(file.len() - at - 1);
+        data[done..done + n].copy_from(&file[at + 1..at + 1 + n]);
+        done += n;
+        at += n + 1;
+    }
+    return Result.Ok(data);
+}
+
+// LZW. Stops at the first code that has no meaning yet, and keeps what was decoded before.
+fn unpack(data: &[u8], literal_bits: usize, out: &mut Painter) {
+    let clear = 1usize << literal_bits;
+    let mut prefix: [u16; 4096] = [0; 4096];
+    let mut suffix: [u8; 4096] = [0; 4096];
+    let mut text: [u8; 4097] = [0; 4097];
+    for i in 0..clear {
+        suffix[i] = i as% u8;
+    }
+    let mut next = clear + 2;
+    let mut width = literal_bits + 1;
+    // The code before, and the first value it stands for.
+    let mut last: usize = MAX_CODES;
+    let mut first: u8 = 0;
+    let mut bits: usize = 0;
+    let mut have: usize = 0;
+    let mut at: usize = 0;
+    loop {
+        while have < width {
+            if at == data.len() {
+                return;
+            }
+            bits = bits | ((data[at] as usize) << have);
+            have += 8;
+            at += 1;
+        }
+        let code = bits & ((1 << width) - 1);
+        bits = bits >> width;
+        have -= width;
+        if code == clear {
+            next = clear + 2;
+            width = literal_bits + 1;
+            last = MAX_CODES;
+            continue;
+        }
+        if code == clear + 1 || code > next || (code == next && last == MAX_CODES) {
+            return;
+        }
+        // A code that is defined by itself is the text before plus its own first value.
+        let mut c = code;
+        let mut n = text.len();
+        if code == next {
+            if next == MAX_CODES {
+                return;
+            }
+            n -= 1;
+            text[n] = first;
+            c = last;
+        }
+        while c >= clear {
+            n -= 1;
+            text[n] = suffix[c];
+            c = prefix[c] as usize;
+        }
+        n -= 1;
+        text[n] = c as% u8;
+        first = c as% u8;
+        for i in n..text.len() {
+            if !out.put(text[i]) {
+                return;
+            }
+        }
+        if last != MAX_CODES && next < MAX_CODES {
+            prefix[next] = last as% u16;
+            suffix[next] = first;
+            next += 1;
+            if next == (1 << width) && width < 12 {
+                width += 1;
+            }
+        }
+        last = code;
+    }
+}
+
+pub fn decode(file: &[u8]) -> Result<image.Pixels, image.Fail> {
+    let h = read_head(file).ok_or(image.Fail.Format)?;
+    let mut img = image.blank(h.width, h.height)?;
+    if h.data > file.len() {
+        return Result.Err(image.Fail.Format);
+    }
+    let literal_bits = image.at(file, h.data);
+    if literal_bits > 8 || h.columns == 0 || h.rows == 0 {
+        return Result.Ok(img);
+    }
+    let data = join_blocks(file, h.data + 1)?;
+    let mut out = Painter.{
+        head: &h,
+        colors: &file[h.palette..h.palette + h.colors * 3],
+        rgba: img.bytes(),
+        x: 0,
+        y: 0,
+        pass: 0,
+    };
+    unpack(data.as_slice(), literal_bits, &mut out);
+    let (pass, y, x) = (out.pass, out.y, out.x);
+    if h.interlaced && y < h.rows {
+        fill_holes(&h, img.bytes(), pass, y, x);
+    }
+    return Result.Ok(img);
+}

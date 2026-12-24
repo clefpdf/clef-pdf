@@ -1,0 +1,1169 @@
+// PDF 1.7 COS object serializer and classic-xref PDF writer.
+
+import chars;
+import cos.lexer;
+import cos.parser;
+import cos.types;
+import cos.xref;
+import std.debug;
+import std.fmt;
+import std.idx;
+import std.mem;
+import std.slice;
+import std.vec;
+
+// PDF 1.7 header + 4-byte high-bit binary comment line.
+static PDF17_HEADER: [u8; 15] = [
+    0x25, 0x50, 0x44, 0x46, 0x2D, 0x31, 0x2E, 0x37, 0x0A,
+    0x25, 0xE2, 0xE3, 0xCF, 0xD3, 0x0A,
+];
+
+pub fn push_bytes(out: &mut vec.Vec<u8>, s: &str) {
+    out.extend_from_slice(mem.str_bytes(s));
+}
+
+pub fn push_u64(out: &mut vec.Vec<u8>, v: u64) {
+    let mut buf: [u8; 20] = [0; 20];
+    let mut i: usize = 20;
+    let mut x = v;
+    loop {
+        i = i - 1;
+        buf[i] = chars.ZERO + ((x % 10) as% u8);
+        x = x / 10;
+        if x == 0 {
+            break;
+        }
+    }
+    out.extend_from_slice(&buf[i..20]);
+}
+
+pub fn push_i64(out: &mut vec.Vec<u8>, v: i64) {
+    if v < 0 {
+        out.push(chars.MINUS);
+        push_u64(out, (~(v as% u64)) +% 1);
+    } else {
+        push_u64(out, v as% u64);
+    }
+}
+
+fn push_u64_padded(out: &mut vec.Vec<u8>, v: u64, width: usize) {
+    let mut buf: [u8; 20] = [chars.ZERO; 20];
+    let mut i: usize = 20;
+    let mut x = v;
+    loop {
+        i = i - 1;
+        buf[i] = chars.ZERO + ((x % 10) as% u8);
+        x = x / 10;
+        if x == 0 {
+            break;
+        }
+    }
+    let digits_len = 20 - i;
+    if width > 20 {
+        out.resize(out.len() + (width - 20), chars.ZERO);
+        out.extend_from_slice(&buf[0..20usize]);
+    } else {
+        let start = if digits_len >= width then i else 20 - width;
+        out.extend_from_slice(&buf[start..20usize]);
+    }
+}
+
+fn push_xref_row_in_use(out: &mut vec.Vec<u8>, off: u64, gen: u16) {
+    if off >= 10_000_000_000 {
+        push_u64_padded(out, off, 10);
+        out.push(0x20);
+        push_u64_padded(out, gen as u64, 5);
+        push_bytes(out, " n \n");
+        return;
+    }
+    let mut row: [u8; 20] = [chars.ZERO; 20];
+    let mut x = off;
+    let mut pos: usize = 10;
+    while pos > 0 {
+        pos = pos - 1;
+        row[pos] = chars.ZERO + ((x % 10) as% u8);
+        x = x / 10;
+    }
+    row[10] = 0x20;
+    let mut g = gen as u32;
+    let mut gp: usize = 16;
+    while gp > 11 {
+        gp = gp - 1;
+        row[gp] = chars.ZERO + ((g % 10) as% u8);
+        g = g / 10;
+    }
+    row[16] = 0x20;
+    row[17] = 0x6E;
+    row[18] = 0x20;
+    row[19] = 0x0A;
+    out.extend_from_slice(&row[0..20usize]);
+}
+
+pub fn write_pdf_name(name: &str, out: &mut vec.Vec<u8>) {
+    out.push(chars.SLASH);
+    let bytes = mem.str_bytes(name);
+    let mut needs_escape = false;
+    for b_ref in bytes {
+        let b = *b_ref;
+        if b < chars.BANG || b > chars.TILDE || chars.is_delimiter(b) || b == chars.HASH {
+            needs_escape = true;
+            break;
+        }
+    }
+    if !needs_escape {
+        out.extend_from_slice(bytes);
+        return;
+    }
+    for b_ref in bytes {
+        let b = *b_ref;
+        if b < chars.BANG || b > chars.TILDE || chars.is_delimiter(b) || b == chars.HASH {
+            out.extend_from_slice(&[chars.HASH, chars.hex_upper(b >> 4), chars.hex_upper(b & 0x0F)]);
+        } else {
+            out.push(b);
+        }
+    }
+}
+
+pub fn write_pdf_str(bytes: &[u8], out: &mut vec.Vec<u8>) {
+    out.push(chars.LPAREN);
+    let mut run_start: usize = 0;
+    for i in 0..bytes.len() {
+        let b = bytes[i];
+        if b == chars.BACKSLASH
+            || b == chars.LPAREN
+            || b == chars.RPAREN
+            || b == chars.CR
+            || b == chars.LF
+            || b == chars.TAB
+            || b == chars.BS
+            || b == chars.FF
+            || b < chars.SPACE
+            || b == 0x7F {
+            if i > run_start {
+                out.extend_from_slice(&bytes[run_start..i]);
+            }
+            if b == chars.BACKSLASH {
+                push_bytes(out, "\\\\");
+            } else if b == chars.LPAREN {
+                push_bytes(out, "\\(");
+            } else if b == chars.RPAREN {
+                push_bytes(out, "\\)");
+            } else if b == chars.CR {
+                push_bytes(out, "\\r");
+            } else if b == chars.LF {
+                push_bytes(out, "\\n");
+            } else if b == chars.TAB {
+                push_bytes(out, "\\t");
+            } else if b == chars.BS {
+                push_bytes(out, "\\b");
+            } else if b == chars.FF {
+                push_bytes(out, "\\f");
+            } else {
+                out.extend_from_slice(&[
+                    chars.BACKSLASH,
+                    chars.ZERO + ((b >> 6) & 0x07),
+                    chars.ZERO + ((b >> 3) & 0x07),
+                    chars.ZERO + (b & 0x07),
+                ]);
+            }
+            run_start = i + 1;
+        }
+    }
+    if bytes.len() > run_start {
+        out.extend_from_slice(&bytes[run_start..bytes.len()]);
+    }
+    out.push(chars.RPAREN);
+}
+
+pub fn write_pdf_real(r: f64, out: &mut vec.Vec<u8>) {
+    if !r.is_finite() {
+        push_bytes(out, "0.0");
+        return;
+    }
+
+    let t = fmt.f64_text(r);
+    let s = mem.str_bytes(t.as_str());
+    let e_pos = s.find_any_byte(&[0x65u8, 0x45]).unwrap_or(s.len());
+    if e_pos == s.len() {
+        out.extend_from_slice(s);
+        return;
+    }
+
+    // Expand `[-]d[.ddd]e[-]exp` to plain decimal because PDF 1.7 forbids scientific notation.
+    let mut idx: usize = 0;
+    if s[idx] == 0x2D {
+        out.push(0x2D);
+        idx = idx + 1;
+    }
+
+    let mut digits: [u8; 32] = [0; 32];
+    let mut dlen: usize = 0;
+    for k in idx..e_pos {
+        let c = s[k];
+        if c >= 0x30 && c <= 0x39 && dlen < 32 {
+            digits[dlen] = c;
+            dlen = dlen + 1;
+        }
+    }
+
+    idx = e_pos + 1;
+    let mut exp_neg = false;
+    if idx < s.len() && s[idx] == 0x2D {
+        exp_neg = true;
+        idx = idx + 1;
+    } else if idx < s.len() && s[idx] == 0x2B {
+        idx = idx + 1;
+    }
+    let mut exp_abs: i32 = 0;
+    for k in idx..s.len() {
+        exp_abs = exp_abs * 10 + ((s[k] - 0x30) as i32);
+    }
+    let exp = if exp_neg then -exp_abs else exp_abs;
+    let point_pos = 1 + exp;
+
+    if point_pos <= 0 {
+        push_bytes(out, "0.");
+        let zeros = (-point_pos) as% usize;
+        out.resize(out.len() + zeros, 0x30);
+        out.extend_from_slice(&digits[0..dlen]);
+    } else {
+        let p = point_pos as% usize;
+        if p < dlen {
+            out.extend_from_slice(&digits[0..p]);
+            out.push(0x2E);
+            out.extend_from_slice(&digits[p..dlen]);
+        } else {
+            out.extend_from_slice(&digits[0..dlen]);
+            let zeros = p - dlen;
+            out.resize(out.len() + zeros, 0x30);
+            push_bytes(out, ".0");
+        }
+    }
+}
+
+rec fn write_obj_depth(store: &types.CosStore, id: idx.Id<types.ObjSlot>, out: &mut vec.Vec<u8>, depth: u32) {
+    if depth > 128 {
+        push_bytes(out, "null");
+        return;
+    }
+    match store.get(id) {
+        types.CosObj.Null => {
+            push_bytes(out, "null");
+        }
+        types.CosObj.Bool(b) => {
+            if *b {
+                push_bytes(out, "true");
+            } else {
+                push_bytes(out, "false");
+            }
+        }
+        types.CosObj.Int(n) => {
+            push_i64(out, *n);
+        }
+        types.CosObj.Real(r) => {
+            write_pdf_real(*r, out);
+        }
+        types.CosObj.Name(s) => {
+            write_pdf_name(s.as_str(), out);
+        }
+        types.CosObj.Str(bytes) => {
+            write_pdf_str(bytes.as_slice(), out);
+        }
+        types.CosObj.Array(items) => {
+            out.push(0x5B);
+            for i in 0..items.len() {
+                if i > 0 {
+                    out.push(0x20);
+                }
+                write_obj_depth(store, items[i], out, depth + 1);
+            }
+            out.push(0x5D);
+        }
+        types.CosObj.Dict(entries) => {
+            push_bytes(out, "<<");
+            for entry in entries {
+                out.push(0x20);
+                write_pdf_name(entry.key.as_str(), out);
+                out.push(0x20);
+                write_obj_depth(store, entry.val, out, depth + 1);
+            }
+            push_bytes(out, " >>");
+        }
+        types.CosObj.Stream(st) => {
+            push_bytes(out, "<<");
+            let len_key = mem.str_bytes("Length");
+            for entry in &st.dict {
+                if !mem.str_bytes(entry.key.as_str()).eq(len_key) {
+                    out.push(0x20);
+                    write_pdf_name(entry.key.as_str(), out);
+                    out.push(0x20);
+                    write_obj_depth(store, entry.val, out, depth + 1);
+                }
+            }
+            push_bytes(out, " /Length ");
+            push_u64(out, st.data.len() as u64);
+            push_bytes(out, " >>\nstream\n");
+            out.extend_from_slice(st.data.as_slice());
+            push_bytes(out, "\nendstream");
+        }
+        types.CosObj.Ref(r) => {
+            push_ref(out, *r);
+        }
+    }
+}
+
+// `num gen R`.
+pub fn push_ref(out: &mut vec.Vec<u8>, r: types.ObjRef) {
+    if r.gen == 0 {
+        let mut rbuf: [u8; 24] = [0; 24];
+        rbuf[23] = 0x52;
+        rbuf[22] = 0x20;
+        rbuf[21] = chars.ZERO;
+        rbuf[20] = 0x20;
+        let mut pos: usize = 20;
+        let mut x = r.num;
+        loop {
+            pos = pos - 1;
+            rbuf[pos] = chars.ZERO + ((x % 10) as% u8);
+            x = x / 10;
+            if x == 0 {
+                break;
+            }
+        }
+        out.extend_from_slice(&rbuf[pos..24usize]);
+    } else {
+        push_u64(out, r.num as u64);
+        out.push(0x20);
+        push_u64(out, r.gen as u64);
+        push_bytes(out, " R");
+    }
+}
+
+pub fn write_obj(store: &types.CosStore, id: idx.Id<types.ObjSlot>, out: &mut vec.Vec<u8>) {
+    write_obj_depth(store, id, out, 0);
+}
+
+pub struct IndirectObj {
+    pub obj_ref: types.ObjRef,
+    pub id: idx.Id<types.ObjSlot>,
+}
+
+impl Copy for IndirectObj {}
+
+fn write_hex_bytes(bytes: &[u8], out: &mut vec.Vec<u8>) {
+    out.push(chars.LT);
+    for b_ref in bytes {
+        let b = *b_ref;
+        out.push(chars.hex_upper(b >> 4));
+        out.push(chars.hex_upper(b & 0x0F));
+    }
+    out.push(chars.GT);
+}
+
+fn push_be_u32(out: &mut vec.Vec<u8>, v: u32) {
+    out.extend_from_slice(&[((v >> 24) & 0xFF) as% u8, ((v >> 16) & 0xFF) as% u8, ((v >> 8) & 0xFF) as% u8, (v & 0xFF) as% u8]);
+}
+
+fn push_be_u16(out: &mut vec.Vec<u8>, v: u16) {
+    out.push(((v >> 8) & 0xFF) as% u8);
+    out.push((v & 0xFF) as% u8);
+}
+
+pub fn alloc_indirect(
+    objs: &mut vec.Vec<IndirectObj>,
+    next_num: &mut u32,
+    id: idx.Id<types.ObjSlot>,
+) -> types.ObjRef {
+    let r = types.ObjRef.{ num: *next_num, gen: 0 };
+    *next_num = *next_num + 1;
+    objs.push(IndirectObj.{ obj_ref: r, id: id });
+    return r;
+}
+
+fn push_trailer_entries(
+    out: &mut vec.Vec<u8>,
+    xref_size: u64,
+    root: types.ObjRef,
+    info: Option<types.ObjRef>,
+    encrypt_ref: Option<types.ObjRef>,
+    file_id: Option<([u8; 16], [u8; 16])>,
+    prev_xref: Option<usize>,
+) {
+    push_bytes(out, " /Size ");
+    push_u64(out, xref_size);
+    push_bytes(out, " /Root ");
+    push_u64(out, root.num as u64);
+    out.push(0x20);
+    push_u64(out, root.gen as u64);
+    push_bytes(out, " R");
+    match info {
+        Option.Some(info_ref) => {
+            push_bytes(out, " /Info ");
+            push_u64(out, info_ref.num as u64);
+            out.push(0x20);
+            push_u64(out, info_ref.gen as u64);
+            push_bytes(out, " R");
+        }
+        Option.None => {}
+    }
+    match encrypt_ref {
+        Option.Some(enc_ref) => {
+            push_bytes(out, " /Encrypt ");
+            push_u64(out, enc_ref.num as u64);
+            out.push(0x20);
+            push_u64(out, enc_ref.gen as u64);
+            push_bytes(out, " R");
+        }
+        Option.None => {}
+    }
+    match file_id {
+        Option.Some((id0, id1)) => {
+            push_bytes(out, " /ID [");
+            write_hex_bytes(&id0, out);
+            out.push(0x20);
+            write_hex_bytes(&id1, out);
+            out.push(0x5D);
+        }
+        Option.None => {}
+    }
+    match prev_xref {
+        Option.Some(prev_off) => {
+            push_bytes(out, " /Prev ");
+            push_u64(out, prev_off as u64);
+        }
+        Option.None => {}
+    }
+}
+
+fn write_trailer_dict(
+    out: &mut vec.Vec<u8>,
+    xref_size: u64,
+    root: types.ObjRef,
+    info: Option<types.ObjRef>,
+    encrypt_ref: Option<types.ObjRef>,
+    file_id: Option<([u8; 16], [u8; 16])>,
+    prev_xref: Option<usize>,
+) {
+    push_bytes(out, "trailer\n<<");
+    push_trailer_entries(out, xref_size, root, info, encrypt_ref, file_id, prev_xref);
+    push_bytes(out, " >>\n");
+}
+
+pub fn write_pdf_with_trailer(
+    store: &types.CosStore,
+    objs: &[IndirectObj],
+    root: types.ObjRef,
+    info: Option<types.ObjRef>,
+    encrypt_ref: Option<types.ObjRef>,
+    file_id: Option<([u8; 16], [u8; 16])>,
+) -> vec.Vec<u8> {
+    let mut stream_bytes: usize = 0;
+    for obj in objs {
+        match store.get(obj.id) {
+            types.CosObj.Stream(st) => {
+                stream_bytes = stream_bytes + st.data.len() + 64;
+            }
+            _ => {}
+        }
+    }
+    let mut out = vec.Vec::<u8>.with_capacity(256 + objs.len() * 116 + stream_bytes);
+    write_header(&mut out);
+    let mut entries = vec.Vec::<(u32, u16, u64)>.with_capacity(objs.len());
+    for obj_ref in objs {
+        let obj = *obj_ref;
+        entries.push((obj.obj_ref.num, obj.obj_ref.gen, out.len() as u64));
+        begin_indirect(&mut out, obj.obj_ref);
+        write_obj(store, obj.id, &mut out);
+        end_indirect(&mut out);
+    }
+    write_xref_and_trailer(&mut out, &mut entries, root, info, encrypt_ref, file_id);
+    return out;
+}
+
+/// Ends a PDF whose objects are all written: the classic xref of `entries` (object number, generation,
+/// offset, in the order written; sorted here when the numbers are sparse), the trailer and `startxref`.
+pub fn write_xref_and_trailer(
+    out: &mut vec.Vec<u8>,
+    entries: &mut vec.Vec<(u32, u16, u64)>,
+    root: types.ObjRef,
+    info: Option<types.ObjRef>,
+    encrypt_ref: Option<types.ObjRef>,
+    file_id: Option<([u8; 16], [u8; 16])>,
+) {
+    let mut max_num: u32 = 0;
+    for e in entries.as_slice() {
+        if e.0 > max_num {
+            max_num = e.0;
+        }
+    }
+    let xref_size_u64: u64 = (max_num as u64) + 1;
+    let sparse_xref = max_num > 4096 && ((entries.len() as u64) * 4 < xref_size_u64);
+    let xref_offset = out.len();
+    if sparse_xref {
+        slice.sort_by(
+            entries.as_mut_slice(),
+            fn(a: &(u32, u16, u64), b: &(u32, u16, u64)) -> bool { return a.0 < b.0; },
+        );
+        push_bytes(out, "xref\n");
+        if entries.is_empty() || entries[0].0 != 0 {
+            push_bytes(out, "0 1\n0000000000 65535 f \n");
+        }
+        let mut idx: usize = 0;
+        while idx < entries.len() {
+            let start_num = entries[idx].0;
+            let mut end = idx + 1;
+            while end < entries.len() && entries[end].0 == entries[end - 1].0 + 1 {
+                end = end + 1;
+            }
+            push_u64(out, start_num as u64);
+            out.push(0x20);
+            push_u64(out, (end - idx) as u64);
+            out.push(0x0A);
+            for k in idx..end {
+                push_xref_row_in_use(out, entries[k].2, entries[k].1);
+            }
+            idx = end;
+        }
+    } else {
+        // Offset and generation by object number (no object starts at offset 0, the header is there).
+        let mut rows = vec.Vec::<(u64, u16)>.filled(xref_size_u64 as% usize, (0, 65535));
+        for e in entries.as_slice() {
+            rows[e.0 as usize] = (e.2, e.1);
+        }
+        push_bytes(out, "xref\n0 ");
+        push_u64(out, xref_size_u64);
+        out.push(0x0A);
+        out.reserve(rows.len() * 20 + 512);
+        for row in &rows {
+            if row.0 != 0 {
+                push_xref_row_in_use(out, row.0, row.1);
+            } else {
+                push_bytes(out, "0000000000 65535 f \n");
+            }
+        }
+    }
+    write_trailer_dict(out, xref_size_u64, root, info, encrypt_ref, file_id, Option.None);
+    push_bytes(out, "startxref\n");
+    push_u64(out, xref_offset as u64);
+    push_bytes(out, "\n%%EOF\n");
+}
+
+// The pieces of `write_pdf` for a caller that serializes objects 1..=n itself, in order and with
+// generation 0: the header, each object between `begin_indirect` and `end_indirect`, then
+// `write_dense_xref_trailer` with each object's offset. Together they give the bytes `write_pdf`
+// gives for the same objects.
+pub fn write_header(out: &mut vec.Vec<u8>) {
+    out.extend_from_slice(&PDF17_HEADER);
+}
+
+pub fn begin_indirect(out: &mut vec.Vec<u8>, r: types.ObjRef) {
+    push_u64(out, r.num as u64);
+    out.push(0x20);
+    push_u64(out, r.gen as u64);
+    push_bytes(out, " obj\n");
+}
+
+pub fn end_indirect(out: &mut vec.Vec<u8>) {
+    push_bytes(out, "\nendobj\n");
+}
+
+// `offsets[k]` is where object k + 1 starts.
+pub fn write_dense_xref_trailer(
+    out: &mut vec.Vec<u8>,
+    offsets: &[usize],
+    root: types.ObjRef,
+    info: Option<types.ObjRef>,
+    encrypt_ref: Option<types.ObjRef>,
+    file_id: Option<([u8; 16], [u8; 16])>,
+) {
+    let xref_size_u64 = (offsets.len() as u64) + 1;
+    let xref_offset = out.len();
+    push_bytes(out, "xref\n0 ");
+    push_u64(out, xref_size_u64);
+    out.push(0x0A);
+    push_bytes(out, "0000000000 65535 f \n");
+    out.reserve(offsets.len() * 20 + 512);
+    for off in offsets {
+        push_xref_row_in_use(out, *off as u64, 0);
+    }
+    write_trailer_dict(out, xref_size_u64, root, info, encrypt_ref, file_id, Option.None);
+    push_bytes(out, "startxref\n");
+    push_u64(out, xref_offset as u64);
+    push_bytes(out, "\n%%EOF\n");
+}
+
+pub fn write_pdf(
+    store: &types.CosStore,
+    objs: &[IndirectObj],
+    root: types.ObjRef,
+    info: Option<types.ObjRef>,
+) -> vec.Vec<u8> {
+    return write_pdf_with_trailer(store, objs, root, info, Option.None, Option.None);
+}
+
+fn orig_uses_classic_xref(orig_bytes: &[u8], orig_xref_offset: usize) -> bool {
+    let mut p = orig_xref_offset;
+    while p < orig_bytes.len() && chars.is_whitespace(orig_bytes[p]) {
+        p = p + 1;
+    }
+    if p + 4 > orig_bytes.len() {
+        return true;
+    }
+    return orig_bytes[p..(p + 4)].eq(mem.str_bytes("xref"));
+}
+
+/// Serialize an incremental PDF update suffix without cloning `orig_bytes`.
+/// Supports both classic `xref` trailers and PDF 1.5+ `/Type /XRef` stream bases.
+/// Returns `(suffix_bytes, written_entries, new_size)`.
+pub fn build_incremental_suffix_with_trailer(
+    orig_bytes: &[u8],
+    orig_xref_offset: usize,
+    prev_size: u32,
+    store: &types.CosStore,
+    updated_objs: &[IndirectObj],
+    root: types.ObjRef,
+    info: Option<types.ObjRef>,
+    encrypt_ref: Option<types.ObjRef>,
+    file_id: Option<([u8; 16], [u8; 16])>,
+) -> (vec.Vec<u8>, vec.Vec<(u32, u16, usize)>, u32) {
+    let base_len = orig_bytes.len();
+    let mut suffix = vec.Vec::<u8>.with_capacity(1024);
+    if base_len > 0 && orig_bytes[base_len - 1] != 0x0A && orig_bytes[base_len - 1] != 0x0D {
+        suffix.push(0x0A);
+    }
+
+    let mut new_size: u32 = prev_size;
+    let mut written = vec.Vec::<(u32, u16, usize)>.with_capacity(updated_objs.len() + 1);
+    for obj_ref in updated_objs {
+        let obj = *obj_ref;
+        let off = base_len + suffix.len();
+        if obj.obj_ref.num >= new_size && obj.obj_ref.num < 0xFFFF_FFFF {
+            new_size = obj.obj_ref.num + 1;
+        }
+        push_u64(&mut suffix, obj.obj_ref.num as u64);
+        suffix.push(0x20);
+        push_u64(&mut suffix, obj.obj_ref.gen as u64);
+        push_bytes(&mut suffix, " obj\n");
+        write_obj(store, obj.id, &mut suffix);
+        push_bytes(&mut suffix, "\nendobj\n");
+
+        // Replace existing entry if duplicate object number, else push.
+        let mut replaced = false;
+        for entry in &mut written {
+            if entry.0 == obj.obj_ref.num {
+                *entry = (obj.obj_ref.num, obj.obj_ref.gen, off);
+                replaced = true;
+                break;
+            }
+        }
+        if !replaced {
+            written.push((obj.obj_ref.num, obj.obj_ref.gen, off));
+        }
+    }
+
+    if orig_uses_classic_xref(orig_bytes, orig_xref_offset) {
+        slice.sort_by(
+            written.as_mut_slice(),
+            fn(a: &(u32, u16, usize), b: &(u32, u16, usize)) -> bool { return a.0 < b.0; },
+        );
+        let xref_offset = base_len + suffix.len();
+        push_bytes(&mut suffix, "xref\n");
+        if written.len() == 0 {
+            push_bytes(&mut suffix, "0 1\n0000000000 65535 f \n");
+        } else {
+            let mut idx: usize = 0;
+            while idx < written.len() {
+                let start_num = written[idx].0;
+                let mut end = idx + 1;
+                while end < written.len() && written[end].0 == written[end - 1].0 + 1 {
+                    end = end + 1;
+                }
+                let count = end - idx;
+                push_u64(&mut suffix, start_num as u64);
+                suffix.push(0x20);
+                push_u64(&mut suffix, count as u64);
+                suffix.push(0x0A);
+                for k in idx..end {
+                    push_u64_padded(&mut suffix, written[k].2 as u64, 10);
+                    suffix.push(0x20);
+                    push_u64_padded(&mut suffix, written[k].1 as u64, 5);
+                    push_bytes(&mut suffix, " n \n");
+                }
+                idx = end;
+            }
+        }
+
+        write_trailer_dict(
+            &mut suffix,
+            new_size as u64,
+            root,
+            info,
+            encrypt_ref,
+            file_id,
+            Option.Some(orig_xref_offset),
+        );
+        push_bytes(&mut suffix, "startxref\n");
+        push_u64(&mut suffix, xref_offset as u64);
+        push_bytes(&mut suffix, "\n%%EOF\n");
+    } else {
+        // PDF 1.5+ XRef stream incremental update (trailer dicts cannot follow an XRef stream).
+        let xref_obj_num = if new_size > 1 then new_size else 2;
+        if xref_obj_num < 0xFFFF_FFFF {
+            new_size = xref_obj_num + 1;
+        }
+        let xref_offset = base_len + suffix.len();
+        written.push((xref_obj_num, 0, xref_offset));
+        slice.sort_by(
+            written.as_mut_slice(),
+            fn(a: &(u32, u16, usize), b: &(u32, u16, usize)) -> bool { return a.0 < b.0; },
+        );
+
+        let mut max_off: u64 = 0;
+        for entry in &written {
+            if (entry.2 as u64) > max_off {
+                max_off = entry.2 as u64;
+            }
+        }
+        let wide_off = max_off > 0xFFFF_FFFF;
+        let off_w: usize = if wide_off then 8 else 4;
+
+        let mut stm_data = vec.Vec::<u8>.with_capacity(written.len() * (3 + off_w));
+        let mut ranges = vec.Vec::<(u32, usize)>.new();
+        let mut idx: usize = 0;
+        while idx < written.len() {
+            let start_num = written[idx].0;
+            let mut end = idx + 1;
+            while end < written.len() && written[end].0 == written[end - 1].0 + 1 {
+                end = end + 1;
+            }
+            ranges.push((start_num, end - idx));
+            for k in idx..end {
+                stm_data.push(1);
+                let off_u64 = written[k].2 as u64;
+                if wide_off {
+                    push_be_u32(&mut stm_data, (off_u64 >> 32) as% u32);
+                }
+                push_be_u32(&mut stm_data, off_u64 as% u32);
+                push_be_u16(&mut stm_data, written[k].1);
+            }
+            idx = end;
+        }
+
+        push_u64(&mut suffix, xref_obj_num as u64);
+        push_bytes(&mut suffix, if wide_off then " 0 obj\n<< /Type /XRef /W [1 8 2] /Index [" else " 0 obj\n<< /Type /XRef /W [1 4 2] /Index [");
+        for ri in 0..ranges.len() {
+            if ri > 0 {
+                suffix.push(0x20);
+            }
+            push_u64(&mut suffix, ranges[ri].0 as u64);
+            suffix.push(0x20);
+            push_u64(&mut suffix, ranges[ri].1 as u64);
+        }
+        push_bytes(&mut suffix, "]");
+        push_trailer_entries(
+            &mut suffix,
+            new_size as u64,
+            root,
+            info,
+            encrypt_ref,
+            file_id,
+            Option.Some(orig_xref_offset),
+        );
+        push_bytes(&mut suffix, " /Length ");
+        push_u64(&mut suffix, stm_data.len() as u64);
+        push_bytes(&mut suffix, " >>\nstream\n");
+        suffix.extend_from_slice(stm_data.as_slice());
+        push_bytes(&mut suffix, "\nendstream\nendobj\nstartxref\n");
+        push_u64(&mut suffix, xref_offset as u64);
+        push_bytes(&mut suffix, "\n%%EOF\n");
+    }
+
+    return (suffix, written, new_size);
+}
+
+pub fn write_incremental_update_with_trailer(
+    orig_bytes: &[u8],
+    orig_xref_offset: usize,
+    prev_size: u32,
+    store: &types.CosStore,
+    updated_objs: &[IndirectObj],
+    root: types.ObjRef,
+    info: Option<types.ObjRef>,
+    encrypt_ref: Option<types.ObjRef>,
+    file_id: Option<([u8; 16], [u8; 16])>,
+) -> vec.Vec<u8> {
+    let (suffix, _, _) = build_incremental_suffix_with_trailer(
+        orig_bytes,
+        orig_xref_offset,
+        prev_size,
+        store,
+        updated_objs,
+        root,
+        info,
+        encrypt_ref,
+        file_id,
+    );
+    let mut out = vec.Vec::<u8>.with_capacity(orig_bytes.len() + suffix.len());
+    out.extend_from_slice(orig_bytes);
+    out.extend_from_slice(suffix.as_slice());
+    return out;
+}
+
+pub fn write_incremental_update(
+    orig_bytes: &[u8],
+    orig_xref_offset: usize,
+    prev_size: u32,
+    store: &types.CosStore,
+    updated_objs: &[IndirectObj],
+    root: types.ObjRef,
+    info: Option<types.ObjRef>,
+) -> vec.Vec<u8> {
+    return write_incremental_update_with_trailer(
+        orig_bytes,
+        orig_xref_offset,
+        prev_size,
+        store,
+        updated_objs,
+        root,
+        info,
+        Option.None,
+        Option.None,
+    );
+}
+
+test fn write_obj_escaping_and_reals() {
+    let mut store = types.CosStore.new();
+    let nm_id = store.add_name("A B#C/D");
+    let mut out_nm = vec.Vec::<u8>.new();
+    write_obj(&store, nm_id, &mut out_nm);
+    debug.assert(out_nm.as_slice().eq(mem.str_bytes("/A#20B#23C#2FD")), "escaped name");
+
+    let mut lex_nm = lexer.new(out_nm.as_slice());
+    let parsed_nm = parser.parse_object(&mut lex_nm, &mut store, 0).unwrap();
+    match store.get(parsed_nm) {
+        types.CosObj.Name(s) => {
+            debug.assert(mem.str_bytes(s.as_str()).eq(mem.str_bytes("A B#C/D")), "roundtrip name");
+        }
+        _ => { debug.assert(false, "expected Name"); }
+    }
+
+    let raw_str = mem.str_bytes("a(b)\\c\r\n\t");
+    let s_id = store.add_str(raw_str);
+    let mut out_s = vec.Vec::<u8>.new();
+    write_obj(&store, s_id, &mut out_s);
+    debug.assert(out_s.as_slice().eq(mem.str_bytes("(a\\(b\\)\\\\c\\r\\n\\t)")), "escaped string");
+
+    let mut lex_s = lexer.new(out_s.as_slice());
+    let parsed_s = parser.parse_object(&mut lex_s, &mut store, 0).unwrap();
+    match store.get(parsed_s) {
+        types.CosObj.Str(b) => {
+            debug.assert(b.as_slice().eq(raw_str), "roundtrip str");
+        }
+        _ => { debug.assert(false, "expected Str"); }
+    }
+
+    // Small scientific-notation float expands to plain decimal and round-trips.
+    let real_id = store.add_real(1.5e-7);
+    let mut out_r = vec.Vec::<u8>.new();
+    write_obj(&store, real_id, &mut out_r);
+    debug.assert(out_r.as_slice().eq(mem.str_bytes("0.00000015")), "expanded real");
+    let mut lex_r = lexer.new(out_r.as_slice());
+    let parsed_r = parser.parse_object(&mut lex_r, &mut store, 0).unwrap();
+    match store.get(parsed_r) {
+        types.CosObj.Real(v) => { debug.assert(*v == 1.5e-7, "roundtrip real"); }
+        _ => { debug.assert(false, "expected Real"); }
+    }
+}
+
+test fn roundtrip_write_pdf_through_lexer_and_parser() {
+    let mut store = types.CosStore.new();
+
+    // 1 0 obj: Catalog
+    let cat_type = store.add_name("Catalog");
+    let pages_ref_id = store.add_ref(types.ObjRef.{ num: 2, gen: 0 });
+    let mut cat_dict = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut cat_dict, "Type", cat_type);
+    types.entries_set(&mut cat_dict, "Pages", pages_ref_id);
+    let cat_id = store.add_dict(cat_dict);
+
+    // 2 0 obj: Pages
+    let pages_type = store.add_name("Pages");
+    let count_id = store.add_int(1);
+    let kid_ref_id = store.add_ref(types.ObjRef.{ num: 3, gen: 0 });
+    let mut kids = vec.Vec::<idx.Id<types.ObjSlot>>.new();
+    kids.push(kid_ref_id);
+    let kids_id = store.add_array(kids);
+    let mut pages_dict = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut pages_dict, "Type", pages_type);
+    types.entries_set(&mut pages_dict, "Count", count_id);
+    types.entries_set(&mut pages_dict, "Kids", kids_id);
+    let pages_id = store.add_dict(pages_dict);
+
+    // 3 0 obj: Stream with stale /Length (writer must fix /Length to actual bytes len)
+    let stale_len = store.add_int(999);
+    let mut st_dict = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut st_dict, "Length", stale_len);
+    let mut st_data = vec.Vec::<u8>.new();
+    st_data.extend_from_slice(mem.str_bytes("BT /F1 12 Tf ET"));
+    let st_id = store.add_stream(st_dict, st_data);
+
+    // 4 0 obj: Info
+    let title_id = store.add_str(mem.str_bytes("Test (PDF)"));
+    let mut info_dict = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut info_dict, "Title", title_id);
+    let info_id = store.add_dict(info_dict);
+
+    let root_ref = types.ObjRef.{ num: 1, gen: 0 };
+    let pages_ref = types.ObjRef.{ num: 2, gen: 0 };
+    let st_ref = types.ObjRef.{ num: 3, gen: 0 };
+    let info_ref = types.ObjRef.{ num: 4, gen: 0 };
+
+    let objs: [IndirectObj; 4] = [
+        IndirectObj.{ obj_ref: root_ref, id: cat_id },
+        IndirectObj.{ obj_ref: pages_ref, id: pages_id },
+        IndirectObj.{ obj_ref: st_ref, id: st_id },
+        IndirectObj.{ obj_ref: info_ref, id: info_id },
+    ];
+
+    let pdf_bytes = write_pdf(&store, &objs, root_ref, Option.Some(info_ref));
+    let raw = pdf_bytes.as_slice();
+
+    // Verify header.
+    debug.assert(raw[0..9].eq(mem.str_bytes("%PDF-1.7\n")), "PDF 1.7 header");
+
+    // Locate xref and verify 20-byte entries + startxref offset + trailer.
+    let xref_pos = raw.find_slice(mem.str_bytes("xref\n")).unwrap();
+    let startxref_pos = raw.find_slice(mem.str_bytes("startxref\n")).unwrap();
+    let mut slex = lexer.at(raw, startxref_pos + 10);
+    match slex.next_token().unwrap() {
+        lexer.Token.Int(off) => { debug.assert((off as% usize) == xref_pos, "startxref matches xref pos"); }
+        _ => { debug.assert(false, "expected startxref int"); }
+    }
+
+    // Parse back each indirect object from its 20-byte xref entry!
+    let mut xlex = lexer.at(raw, xref_pos + 5);
+    match xlex.next_token().unwrap() {
+        lexer.Token.Int(start_num) => { debug.assert(start_num == 0, "xref start 0"); }
+        _ => { debug.assert(false, "xref start"); }
+    }
+    match xlex.next_token().unwrap() {
+        lexer.Token.Int(cnt) => { debug.assert(cnt == 5, "xref count 5"); }
+        _ => { debug.assert(false, "xref count"); }
+    }
+    xlex.skip_ws_and_comments();
+    let entries_start = xlex.pos;
+    // Entry 0 (free), plus entries 1..4 (each exactly 20 bytes).
+    debug.assert(raw[entries_start..(entries_start + 20)].eq(mem.str_bytes("0000000000 65535 f \n")), "xref entry 0");
+
+    let mut rstore = types.CosStore.new();
+    for obj_i in 1..5usize {
+        let e_off = entries_start + obj_i * 20;
+        let entry = &raw[e_off..(e_off + 20)];
+        debug.assert(entry[10] == 0x20 && entry[16] == 0x20 && entry[17] == 0x6E && entry[18] == 0x20 && entry[19] == 0x0A, "20-byte xref n entry format");
+        let mut olex = lexer.new(&entry[0..10]);
+        let mut obj_offset: usize = 0;
+        match olex.next_token().unwrap() {
+            lexer.Token.Int(v) => { obj_offset = v as% usize; }
+            _ => { debug.assert(false, "xref offset int"); }
+        }
+        let (parsed_ref, parsed_id) = parser.parse_indirect_object(raw, obj_offset, &mut rstore).unwrap();
+        debug.assert((parsed_ref.num as usize) == obj_i, "parsed obj num matches xref");
+        if obj_i == 1 {
+            debug.assert(mem.str_bytes(rstore.dict_get_name(parsed_id, "Type").unwrap()).eq(mem.str_bytes("Catalog")), "roundtrip Catalog");
+        } else if obj_i == 3 {
+            debug.assert(rstore.dict_get_int(parsed_id, "Length").unwrap() == 15, "writer fixed stream /Length");
+            match rstore.get(parsed_id) {
+                types.CosObj.Stream(st) => {
+                    debug.assert(st.data.as_slice().eq(mem.str_bytes("BT /F1 12 Tf ET")), "roundtrip stream data");
+                }
+                _ => { debug.assert(false, "expected Stream"); }
+            }
+        } else if obj_i == 4 {
+            let tid = rstore.dict_get(parsed_id, "Title").unwrap();
+            match rstore.get(tid) {
+                types.CosObj.Str(tb) => {
+                    debug.assert(tb.as_slice().eq(mem.str_bytes("Test (PDF)")), "roundtrip Info Title");
+                }
+                _ => { debug.assert(false, "expected Title Str"); }
+            }
+        }
+    }
+}
+
+test fn incremental_update_preserves_bytes_and_updates_objects() {
+    let mut store = types.CosStore.new();
+    let root_ref = types.ObjRef.{ num: 1, gen: 0 };
+    let pages_ref = types.ObjRef.{ num: 2, gen: 0 };
+    let info_ref = types.ObjRef.{ num: 3, gen: 0 };
+
+    let mut cat = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut cat, "Type", store.add_name("Catalog"));
+    types.entries_set(&mut cat, "Pages", store.add_ref(pages_ref));
+    let id1 = store.add_dict(cat);
+
+    let mut pages = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut pages, "Type", store.add_name("Pages"));
+    types.entries_set(&mut pages, "Kids", store.add_array(vec.Vec::<idx.Id<types.ObjSlot>>.new()));
+    types.entries_set(&mut pages, "Count", store.add_int(0));
+    let id2 = store.add_dict(pages);
+
+    let mut info = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut info, "Title", store.add_str(mem.str_bytes("Original")));
+    let id3 = store.add_dict(info);
+
+    let id_bytes: [u8; 16] = [
+        0x01, 0x23, 0x45, 0x67, 0x89, 0xAB, 0xCD, 0xEF,
+        0x10, 0x20, 0x30, 0x40, 0x50, 0x60, 0x70, 0x80,
+    ];
+    let orig_objs: [IndirectObj; 3] = [
+        IndirectObj.{ obj_ref: root_ref, id: id1 },
+        IndirectObj.{ obj_ref: pages_ref, id: id2 },
+        IndirectObj.{ obj_ref: info_ref, id: id3 },
+    ];
+    let orig_pdf = write_pdf_with_trailer(
+        &store,
+        &orig_objs,
+        root_ref,
+        Option.Some(info_ref),
+        Option.None,
+        Option.Some((id_bytes, id_bytes)),
+    );
+    let orig_xref_off = xref.find_last_startxref(orig_pdf.as_slice()).unwrap();
+
+    // Update Info (obj 3) and add a new obj 5 (leaving gap at 4 to test multi-subsection xref)
+    let mut info_new = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut info_new, "Title", store.add_str(mem.str_bytes("Updated")));
+    let id3_new = store.add_dict(info_new);
+
+    let extra_ref = types.ObjRef.{ num: 5, gen: 0 };
+    let mut extra = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut extra, "Custom", store.add_int(42));
+    let id5 = store.add_dict(extra);
+
+    let updates: [IndirectObj; 2] = [
+        IndirectObj.{ obj_ref: extra_ref, id: id5 },
+        IndirectObj.{ obj_ref: info_ref, id: id3_new },
+    ];
+    let inc_pdf = write_incremental_update(
+        orig_pdf.as_slice(),
+        orig_xref_off,
+        4,
+        &store,
+        &updates,
+        root_ref,
+        Option.Some(info_ref),
+    );
+    debug.assert(inc_pdf.len() > orig_pdf.len(), "incremental grew");
+    debug.assert(inc_pdf.as_slice()[0..orig_pdf.len()].eq(orig_pdf.as_slice()), "orig bytes preserved byte-for-byte");
+
+    let mut rstore = types.CosStore.new();
+    let tbl = xref.load_xref(inc_pdf.as_slice(), &mut rstore).unwrap();
+    debug.assert(tbl.size == 6, "updated Size is 6");
+
+    let mut off3: usize = 0;
+    match tbl.get(3).unwrap() {
+        xref.XrefEntry.Uncompressed.{ offset, gen: _ } => { off3 = offset; }
+        _ => { debug.assert(false, "obj 3 uncompressed"); }
+    }
+    debug.assert(off3 >= orig_pdf.len(), "obj 3 points into appended update");
+    let (_, parsed3) = parser.parse_indirect_object(inc_pdf.as_slice(), off3, &mut rstore).unwrap();
+    match rstore.get(rstore.dict_get(parsed3, "Title").unwrap()) {
+        types.CosObj.Str(s) => { debug.assert(s.as_slice().eq(mem.str_bytes("Updated")), "updated Title"); }
+        _ => { debug.assert(false, "Title str"); }
+    }
+
+    let mut off5: usize = 0;
+    match tbl.get(5).unwrap() {
+        xref.XrefEntry.Uncompressed.{ offset, gen: _ } => { off5 = offset; }
+        _ => { debug.assert(false, "obj 5 uncompressed"); }
+    }
+    let (_, parsed5) = parser.parse_indirect_object(inc_pdf.as_slice(), off5, &mut rstore).unwrap();
+    debug.assert(rstore.dict_get_int(parsed5, "Custom").unwrap() == 42, "new obj 5 Custom=42");
+
+    // XRef stream base -> build_incremental_suffix_with_trailer emits an XRef stream update
+    let mut xbuf = vec.Vec::<u8>.new();
+    push_bytes(&mut xbuf, "%PDF-1.7\n");
+    let x_off1 = xbuf.len();
+    push_bytes(&mut xbuf, "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n");
+    let x_off2 = xbuf.len();
+    push_bytes(&mut xbuf, "2 0 obj\n<< /Type /Pages /Count 0 /Kids [] >>\nendobj\n");
+    let x_off3 = xbuf.len();
+    let mut x_stm = vec.Vec::<u8>.new();
+    let x_offs: [usize; 4] = [0, x_off1, x_off2, x_off3];
+    for xi in 0..4usize {
+        if xi == 0 {
+            x_stm.push(0);
+            push_be_u32(&mut x_stm, 0);
+            push_be_u16(&mut x_stm, 65535);
+        } else {
+            x_stm.push(1);
+            push_be_u32(&mut x_stm, x_offs[xi] as% u32);
+            push_be_u16(&mut x_stm, 0);
+        }
+    }
+    push_bytes(&mut xbuf, "3 0 obj\n<< /Type /XRef /Size 4 /W [1 4 2] /Root 1 0 R /Length ");
+    push_u64(&mut xbuf, x_stm.len() as u64);
+    push_bytes(&mut xbuf, " >>\nstream\n");
+    xbuf.extend_from_slice(x_stm.as_slice());
+    push_bytes(&mut xbuf, "\nendstream\nendobj\nstartxref\n");
+    push_u64(&mut xbuf, x_off3 as u64);
+    push_bytes(&mut xbuf, "\n%%EOF\n");
+
+    let x_prev = xref.find_last_startxref(xbuf.as_slice()).unwrap();
+    let mut xstore = types.CosStore.new();
+    let mut xdict = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut xdict, "Tag", xstore.add_int(99));
+    let x4_id = xstore.add_dict(xdict);
+    let xupd: [IndirectObj; 1] = [IndirectObj.{ obj_ref: types.ObjRef.{ num: 4, gen: 0 }, id: x4_id }];
+    let (xsuf, xwritten, xnew_size) = build_incremental_suffix_with_trailer(
+        xbuf.as_slice(),
+        x_prev,
+        4,
+        &xstore,
+        &xupd,
+        root_ref,
+        Option.None,
+        Option.None,
+        Option.None,
+    );
+    debug.assert(xwritten.len() == 2 && xnew_size == 6, "xref-stm suffix wrote obj 4 + xref obj 5");
+    let mut xcombined = vec.Vec::<u8>.from_slice(xbuf.as_slice());
+    xcombined.extend_from_slice(xsuf.as_slice());
+    let mut rxstore = types.CosStore.new();
+    let rxtbl = xref.load_xref(xcombined.as_slice(), &mut rxstore).unwrap();
+    debug.assert(rxtbl.size == 6, "reloaded xref-stm Size is 6");
+    let mut xoff4: usize = 0;
+    match rxtbl.get(4).unwrap() {
+        xref.XrefEntry.Uncompressed.{ offset, gen: _ } => { xoff4 = offset; }
+        _ => { debug.assert(false, "obj 4 uncompressed"); }
+    }
+    let (_, parsed4) = parser.parse_indirect_object(xcombined.as_slice(), xoff4, &mut rxstore).unwrap();
+    debug.assert(rxstore.dict_get_int(parsed4, "Tag").unwrap() == 99, "xref-stm updated obj 4 Tag=99");
+}
+
+test fn write_pdf_sparse_high_object_numbers() {
+    let mut store = types.CosStore.new();
+    let r_cat = types.ObjRef.{ num: 1, gen: 0 };
+    let r_high = types.ObjRef.{ num: 5_000_000, gen: 0 };
+    let mut cat = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut cat, "Type", store.add_name("Catalog"));
+    types.entries_set(&mut cat, "Extra", store.add_ref(r_high));
+    let mut hi_d = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut hi_d, "Val", store.add_int(777));
+    let objs: [IndirectObj; 2] = [
+        IndirectObj.{ obj_ref: r_cat, id: store.add_dict(cat) },
+        IndirectObj.{ obj_ref: r_high, id: store.add_dict(hi_d) },
+    ];
+    let pdf = write_pdf(&store, &objs, r_cat, Option.None);
+    debug.assert(pdf.len() < 2048, "sparse high obj num writes compact multi-subsection xref");
+    let mut rstore = types.CosStore.new();
+    let tbl = xref.load_xref(pdf.as_slice(), &mut rstore).unwrap();
+    debug.assert(tbl.size == 5_000_001, "sparse Size matches");
+    match tbl.get(5_000_000).unwrap() {
+        xref.XrefEntry.Uncompressed.{ offset, gen: _ } => {
+            let (_, parsed) = parser.parse_indirect_object(pdf.as_slice(), offset, &mut rstore).unwrap();
+            debug.assert(rstore.dict_get_int(parsed, "Val").unwrap() == 777, "sparse high obj parses cleanly");
+        }
+        _ => { debug.assert(false, "expected uncompressed sparse entry"); }
+    }
+}

@@ -1,0 +1,363 @@
+// Writes a zip file, for native/src/clef_zip.c. Multi-session handle table with Take-and-Put.
+// The formats of the records are those of APPNOTE.TXT.
+
+import flate.checksum;
+import flate.deflate;
+import std.buf;
+import std.mem;
+import std.sync;
+import std.vec;
+
+const ERR_MEMORY: u32 = 5;
+const ERR_LIMIT: u32 = 11;
+const ERR_HANDLE: u32 = 12;
+
+// CLEFW_ZIP_*
+const STORED: u32 = 1;
+const UTF16: u32 = 2;
+const REFER: u32 = 4;
+
+// From these on a field says that the value is in a Zip64 record.
+const MAX_COUNT: u64 = 0xFFFF;
+const MAX_SIZE: u64 = 0xFFFF_FFFF;
+
+// Versions of the format that a reader must know: 2.0 for deflate, 4.5 for Zip64.
+const PLAIN: u16 = 20;
+const ZIP64: u16 = 45;
+
+struct Zip {
+    out: buf.ByteWriter, // what `cwz_output` has not returned
+    lent: vec.Vec<u8>,   // behind its last result
+    position: u64,       // of the next byte in the file
+    directory: buf.ByteWriter,
+    count: u64,
+    crc: u32, // of the data that `cwz_crc` got since the last part
+}
+
+struct Table {
+    slots: vec.Vec<Option<Zip>>,
+    free_ids: vec.Vec<u32>,
+}
+
+static TABLE: sync.Once<sync.Mutex<Table, 1>, 0> = sync.Once::<sync.Mutex<Table, 1>, 0>.new();
+
+fn init_table() -> sync.Mutex<Table, 1> {
+    return sync.Mutex::<Table, 1>.new(Table.{
+        slots: vec.Vec::<Option<Zip>>.new(),
+        free_ids: vec.Vec::<u32>.new(),
+    });
+}
+
+fn new_zip() -> Zip {
+    return Zip.{
+        out: buf.ByteWriter.new(),
+        lent: vec.Vec::<u8>.new(),
+        position: 0,
+        directory: buf.ByteWriter.new(),
+        count: 0,
+        crc: 0,
+    };
+}
+
+// Invariant: `free_ids.capacity() >= slots.len()` is preserved on every slot push,
+// so `free_ids.push` in `cwz_close` never allocates or panics while holding TABLE.
+fn alloc_zip(zip: Zip) -> u32 {
+    let mut g = TABLE.get_or_init(init_table).lock();
+    let t = g.get_mut();
+    match t.free_ids.pop() {
+        Option.Some(idx) => {
+            t.slots[idx as usize] = Option.Some(zip);
+            return idx + 1;
+        }
+        Option.None => {
+            if t.slots.len() >= 0xFFFF_FFFF {
+                return 0;
+            }
+            let need = t.slots.len() +% 1;
+            if t.free_ids.capacity() < need {
+                let cur = t.free_ids.capacity();
+                let doubled = if cur > 0x7FFF_FFFF then need else if cur < 16 then 16 else cur * 2;
+                let target = if doubled < need then need else doubled;
+                if t.free_ids.try_reserve(target -% t.free_ids.len()).is_err() {
+                    return 0;
+                }
+            }
+            let idx = t.slots.len() as% u32;
+            if t.slots.try_push(Option.Some(zip)).is_err() {
+                return 0;
+            }
+            return idx + 1;
+        }
+    }
+}
+
+fn take_zip(id: u32) -> Option<Zip> {
+    if id == 0 {
+        return Option.None;
+    }
+    let idx = (id - 1) as usize;
+    let mut g = TABLE.get_or_init(init_table).lock();
+    let t = g.get_mut();
+    if idx >= t.slots.len() {
+        return Option.None;
+    }
+    return mem.replace(&mut t.slots[idx], Option.None);
+}
+
+fn put_zip(id: u32, zip: Zip) {
+    if id == 0 {
+        return;
+    }
+    let idx = (id - 1) as usize;
+    let mut g = TABLE.get_or_init(init_table).lock();
+    let t = g.get_mut();
+    if idx < t.slots.len() {
+        t.slots[idx] = Option.Some(zip);
+    }
+}
+
+fn to_utf8(text: &[u16]) -> vec.Vec<u8> {
+    let mut out = vec.Vec::<u8>.with_capacity(text.len());
+    let mut i: usize = 0;
+    while i < text.len() {
+        if i + 8 <= text.len() {
+            let v = u16x8.load(text, i);
+            if (v >> u16x8.splat(7)).reduce_or() == 0 {
+                let mut chunk: [u8; 16] = [0; 16];
+                v.narrow_wrap(v).store(&mut chunk, 0);
+                out.extend_from_slice(&chunk[0..8]);
+                i = i + 8;
+                continue;
+            }
+        }
+        let mut c = text[i] as u32;
+        i = i + 1;
+        if c < 0x80 {
+            out.push(c as% u8);
+            continue;
+        }
+        if c >> 10 == 0x36 && i < text.len() && text[i] >> 10 == 0x37 {
+            c = 0x10000 + ((c & 0x3FF) << 10 | (text[i] as u32 & 0x3FF));
+            i = i + 1;
+        } else if c >> 11 == 0x1B {
+            c = 0xFFFD;
+        }
+        if c < 0x800 {
+            out.push((0xC0 | c >> 6) as% u8);
+        } else {
+            if c < 0x10000 {
+                out.push((0xE0 | c >> 12) as% u8);
+            } else {
+                out.push((0xF0 | c >> 18) as% u8);
+                out.push((0x80 | (c >> 12 & 0x3F)) as% u8);
+            }
+            out.push((0x80 | (c >> 6 & 0x3F)) as% u8);
+        }
+        out.push((0x80 | (c & 0x3F)) as% u8);
+    }
+    return out;
+}
+
+// The fields that a part has in its header and in the directory.
+fn write_facts(out: &mut buf.ByteWriter, method: u16, crc: u32, packed: u32, size: u32, name: &[u8], extra: u16) {
+    out.write_u16_le(0x0800); // the name is UTF-8
+    out.write_u16_le(method);
+    out.write_u32_le(0x0021_0000); // 1980-01-01, 0:00
+    out.write_u32_le(crc);
+    out.write_u32_le(packed);
+    out.write_u32_le(size);
+    out.write_u16_le(name.len() as% u16);
+    out.write_u16_le(extra);
+}
+
+// `body` is empty when the caller writes it.
+fn write_part(zip: &mut Zip, name: &[u8], body: &[u8], method: u16, crc: u32, packed: u32, size: u32) {
+    let is_far = zip.position >= MAX_SIZE;
+    let d = &mut zip.directory;
+    d.write_u32_le(0x0201_4B50);
+    d.write_u16_le(ZIP64);
+    d.write_u16_le(if is_far then ZIP64 else PLAIN);
+    write_facts(d, method, crc, packed, size, name, if is_far then 12 else 0);
+    d.write_u64_le(0); // no comment, first disk, no attributes
+    d.write_u16_le(0);
+    d.write_u32_le(zip.position.min(MAX_SIZE) as% u32);
+    d.write_bytes(name);
+    if is_far {
+        d.write_u32_le(0x0008_0001);
+        d.write_u64_le(zip.position);
+    }
+    zip.count = zip.count + 1;
+
+    zip.out.write_u32_le(0x0403_4B50);
+    zip.out.write_u16_le(PLAIN);
+    write_facts(&mut zip.out, method, crc, packed, size, name, 0);
+    zip.out.write_bytes(name);
+    zip.out.write_bytes(body);
+    zip.position = zip.position + 30 + name.len() as u64 + packed as u64;
+}
+
+fn add(zip: &mut Zip, name: &[u8], data: &[u8], flags: u32) {
+    let crc = checksum.crc32(data);
+    let size = data.len() as% u32;
+    if flags & STORED == 0 {
+        let packed = deflate.raw_deflate(data);
+        if packed.len() < data.len() {
+            write_part(zip, name, packed.as_slice(), 8, crc, packed.len() as% u32, size);
+            return;
+        }
+    }
+    write_part(zip, name, data, 0, crc, size, size);
+}
+
+fn finish(zip: &mut Zip) {
+    let start = zip.position;
+    let size = zip.directory.len() as u64;
+    zip.out.write_bytes(zip.directory.as_slice());
+    if zip.count >= MAX_COUNT || start >= MAX_SIZE || size >= MAX_SIZE {
+        zip.out.write_u32_le(0x0606_4B50);
+        zip.out.write_u64_le(44); // the length of the rest
+        zip.out.write_u16_le(ZIP64);
+        zip.out.write_u16_le(ZIP64);
+        zip.out.write_u64_le(0); // the first disk
+        zip.out.write_u64_le(zip.count);
+        zip.out.write_u64_le(zip.count);
+        zip.out.write_u64_le(size);
+        zip.out.write_u64_le(start);
+        zip.out.write_u32_le(0x0706_4B50);
+        zip.out.write_u32_le(0);
+        zip.out.write_u64_le(start + size);
+        zip.out.write_u32_le(1); // disk
+    }
+    zip.out.write_u32_le(0x0605_4B50);
+    zip.out.write_u32_le(0);
+    zip.out.write_u16_le(zip.count.min(MAX_COUNT) as% u16);
+    zip.out.write_u16_le(zip.count.min(MAX_COUNT) as% u16);
+    zip.out.write_u32_le(size.min(MAX_SIZE) as% u32);
+    zip.out.write_u32_le(start.min(MAX_SIZE) as% u32);
+    zip.out.write_u16_le(0); // no comment
+}
+
+// ---- Exports ----
+
+fn input<T>(anchor: &T, ptr: *const T, len: u32) -> &[T] from anchor {
+    let p = if len == 0 then mem.dangling::<T>() as *const T else ptr;
+    return unsafe("the wrapper passes len aligned values that stay unchanged during the call") mem.slice(anchor, p, len as usize);
+}
+
+pub extern "C" fn cwz_open(out_id: *mut u32) -> u32 {
+    unsafe("the wrapper passes a valid out pointer") {
+        out_id.write(0);
+    }
+    let id = alloc_zip(new_zip());
+    if id == 0 {
+        return ERR_MEMORY;
+    }
+    unsafe("the wrapper passes a valid out pointer") {
+        out_id.write(id);
+    }
+    return 0;
+}
+
+pub extern "C" fn cwz_close(id: u32) -> u32 {
+    if id == 0 {
+        return ERR_HANDLE;
+    }
+    let idx = (id - 1) as usize;
+    let mut taken: Option<Zip> = Option.None;
+    {
+        let mut g = TABLE.get_or_init(init_table).lock();
+        let t = g.get_mut();
+        if idx < t.slots.len() {
+            taken = mem.replace(&mut t.slots[idx], Option.None);
+            match &taken {
+                Option.Some(_) => {
+                    t.free_ids.push(idx as% u32);
+                }
+                Option.None => {}
+            }
+        }
+    }
+    return match taken {
+        Option.Some(_) => 0,
+        Option.None => ERR_HANDLE,
+    };
+}
+
+// Goes on with the CRC of data that is not copied. Changes the first bytes of the caller's scratch buffer.
+pub extern "C" fn cwz_crc(id: u32, ptr: *mut u8, len: u32) -> u32 {
+    if len == 0 {
+        return 0;
+    }
+    let mut a: u8 = 0;
+    let data = unsafe("the wrapper passes len bytes that nobody else uses") mem.slice_mut(&mut a, ptr, len as usize);
+    let Option.Some(mut zip) = take_zip(id) else {
+        return ERR_HANDLE;
+    };
+    // `crc32` begins anew each time. The CRC of what was before does the same as if the first four bytes were others.
+    for i in 0..data.len().min(4) {
+        data[i] = data[i] ^ (zip.crc as% u8);
+        zip.crc = zip.crc >> 8;
+    }
+    zip.crc = zip.crc ^ checksum.crc32(data);
+    put_zip(id, zip);
+    return 0;
+}
+
+// `len`: in units of UTF-16 with UTF16. With REFER `cwz_crc` got the data, and `ptr` is not read. The name has at most 65535 bytes.
+pub extern "C" fn cwz_add(id: u32, name: *const u8, name_len: u32, ptr: *const u8, len: u32, flags: u32) -> u32 {
+    if name_len > 65535 {
+        return 4;
+    }
+    let a: u8 = 0;
+    let b: u16 = 0;
+    let name_bytes = input(&a, name, name_len);
+    let Option.Some(mut zip) = take_zip(id) else {
+        return ERR_HANDLE;
+    };
+    zip.lent = vec.Vec::<u8>.new();
+    if flags & REFER != 0 {
+        let none: [u8; 0] = [];
+        let crc = mem.replace(&mut zip.crc, 0);
+        write_part(&mut zip, name_bytes, &none, 0, crc, len, len);
+    } else if flags & UTF16 != 0 {
+        add(&mut zip, name_bytes, to_utf8(input(&b, ptr as *const u16, len)).as_slice(), flags);
+    } else {
+        add(&mut zip, name_bytes, input(&a, ptr, len), flags);
+    }
+    put_zip(id, zip);
+    return 0;
+}
+
+pub extern "C" fn cwz_finish(id: u32) -> u32 {
+    let Option.Some(mut zip) = take_zip(id) else {
+        return ERR_HANDLE;
+    };
+    zip.lent = vec.Vec::<u8>.new();
+    finish(&mut zip);
+    put_zip(id, zip);
+    return 0;
+}
+
+// Returns a pointer/length view into the zip buffer that stays valid until the next call on this zip session.
+pub extern "C" fn cwz_output(id: u32, out_ptr: *mut *const u8, out_len: *mut u32) -> u32 {
+    unsafe("the wrapper passes valid out pointers") {
+        out_ptr.write(0usize as *const u8);
+        out_len.write(0);
+    }
+    let Option.Some(mut zip) = take_zip(id) else {
+        return ERR_HANDLE;
+    };
+    zip.lent = mem.replace(&mut zip.out, buf.ByteWriter.new()).into_vec();
+    if zip.lent.len() > 0xFFFF_FFFF {
+        put_zip(id, zip);
+        return ERR_LIMIT;
+    }
+    let ptr = if zip.lent.is_empty() then 0usize as *const u8 else mem.slice_ptr(zip.lent.as_slice());
+    let len = zip.lent.len() as% u32;
+    put_zip(id, zip);
+    unsafe("the wrapper passes valid out pointers") {
+        out_ptr.write(ptr);
+        out_len.write(len);
+    }
+    return 0;
+}

@@ -1,0 +1,439 @@
+// Gradients: as shadings of a PDF, and as exact pixels for documents that are drawn.
+
+import num;
+import part;
+import path;
+import std.math;
+import std.vec;
+
+pub const LINEAR: u32 = 1;
+pub const RADIAL: u32 = 2;
+pub const SWEEP: u32 = 3;
+
+const OFFSET_DEC: usize = 6;
+const OFFSET_UNIT: f64 = 1.0e6;
+// A mesh triangle has one color at the center and two at the rim, so half of its color step shows as an error.
+const MESH_COLOR_STEP: f64 = 4.0;
+const MESH_ANGLE_STEP: f64 = 5.0;
+const MAX_WEDGES: usize = 1024;
+
+pub struct Stop {
+    pub t: f64,
+    pub color: [f64; 4], // r, g, b, a from 0 to 255
+}
+
+impl Copy for Stop {}
+
+pub struct Gradient {
+    pub kind: u32,
+    pub start: bool,
+    pub end: bool,
+    pub m: path.Matrix,
+    pub g: [f64; 6],
+    pub stops: vec.Vec<Stop>,
+}
+
+// From a record that passed the check.
+pub fn read(b: &[u8]) -> Gradient {
+    let mut stops = vec.Vec::<Stop>.new();
+    for i in 0..num.read_u32(b, 56) as usize {
+        let c = num.read_u32(b, 64 + 8 * i);
+        stops.push(Stop.{
+            t: num.read_f32(b, 60 + 8 * i),
+            color: [(c & 255) as f64, ((c >> 8) & 255) as f64, ((c >> 16) & 255) as f64, (c >> 24) as f64],
+        });
+    }
+    let mut g: [f64; 6] = [0.0; 6];
+    for i in 0..6usize {
+        g[i] = num.read_f32(b, 32 + 4 * i);
+    }
+    let extend = num.read_u32(b, 4);
+    return Gradient.{ kind: num.read_u32(b, 0), start: (extend & 1) != 0, end: (extend & 2) != 0, m: path.Matrix.read(b, 8), g: g, stops: stops };
+}
+
+impl Gradient {
+    // The alpha of all stops when they agree.
+    pub fn even_alpha(&self) -> Option<u32> {
+        let a = self.stops[0].color[3];
+        for s in &self.stops {
+            if s.color[3] != a {
+                return Option.None;
+            }
+        }
+        return Option.Some(a as| u32);
+    }
+
+    // A linear or radial gradient without any distance between start and end. PDF viewers draw nothing or anything.
+    pub fn collapsed(&self) -> bool {
+        let g = &self.g;
+        if self.kind == LINEAR {
+            return g[0] == g[2] && g[1] == g[3];
+        }
+        return self.kind == RADIAL && g[0] == g[3] && g[1] == g[4] && g[2] == g[5];
+    }
+
+    // r, g, b, a at `t`. Of stops with one offset, the last counts, except before the start.
+    fn color_at(&self, t: f64) -> [f64; 4] {
+        let s = self.stops.as_slice();
+        if t < 0.0 {
+            return s[0].color;
+        }
+        let mut lo: usize = 0;
+        let mut hi = s.len();
+        while hi - lo > 1 {
+            let mid = (lo + hi) / 2;
+            if s[mid].t <= t {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        if hi == s.len() {
+            return s[lo].color;
+        }
+        let k = (t - s[lo].t) / (s[hi].t - s[lo].t);
+        let mut c: [f64; 4] = [0.0; 4];
+        for i in 0..4usize {
+            c[i] = s[lo].color[i] + (s[hi].color[i] - s[lo].color[i]) * k;
+        }
+        return c;
+    }
+
+    // Where a point of the gradient's own coordinates lies between start (0) and end (1). None: nothing is painted there.
+    fn offset_at(&self, x: f64, y: f64) -> Option<f64> {
+        let g = &self.g;
+        let mut t: f64 = 0.0;
+        if self.kind == LINEAR {
+            let dx = g[2] - g[0];
+            let dy = g[3] - g[1];
+            t = ((x - g[0]) * dx + (y - g[1]) * dy) / (dx * dx + dy * dy);
+        } else if self.kind == SWEEP {
+            let mut angle = math.atan2(y - g[1], x - g[0]) * 180.0 / math.PI;
+            if angle < 0.0 {
+                angle = angle + 360.0;
+            }
+            t = (angle - g[2]) / (g[3] - g[2]);
+        } else {
+            return self.circle_at(x, y);
+        }
+        if (t < 0.0 && !self.start) || (t > 1.0 && !self.end) || !t.is_finite() {
+            return Option.None;
+        }
+        return Option.Some(t);
+    }
+
+    // The largest t whose circle goes through the point, among circles that are painted and have a radius.
+    fn circle_at(&self, x: f64, y: f64) -> Option<f64> {
+        let g = &self.g;
+        let cdx = g[3] - g[0];
+        let cdy = g[4] - g[1];
+        let dr = g[5] - g[2];
+        let px = x - g[0];
+        let py = y - g[1];
+        let a = cdx * cdx + cdy * cdy - dr * dr;
+        let b = px * cdx + py * cdy + g[2] * dr;
+        let c = px * px + py * py - g[2] * g[2];
+        let mut roots: [f64; 2] = [0.0, 0.0];
+        let mut n: usize = 0;
+        if a.abs() < 1.0e-9 * (cdx * cdx + cdy * cdy + dr * dr) {
+            if b != 0.0 {
+                roots[0] = c / (2.0 * b);
+                n = 1;
+            }
+        } else {
+            let d = b * b - a * c;
+            if d >= 0.0 {
+                let q = d.sqrt();
+                let (t0, t1) = ((b + q) / a, (b - q) / a);
+                roots = [t0.max(t1), t0.min(t1)];
+                n = 2;
+            }
+        }
+        for i in 0..n {
+            let t = roots[i];
+            if g[2] + t * dr >= 0.0 && (t >= 0.0 || self.start) && (t <= 1.0 || self.end) {
+                return Option.Some(t);
+            }
+        }
+        return Option.None;
+    }
+
+    // Straight R, G, B, A of w * h pixels. `to_gradient` maps pixel coordinates to those of the gradient.
+    pub fn pixels(&self, to_gradient: path.Matrix, w: usize, h: usize, out: &mut [u8]) {
+        for y in 0..h {
+            for x in 0..w {
+                let (gx, gy) = to_gradient.apply((x as~ f64) + 0.5, (y as~ f64) + 0.5);
+                match self.offset_at(gx, gy) {
+                    Option.Some(t) => {
+                        let c = self.color_at(t);
+                        let at = (y * w + x) * 4;
+                        for i in 0..4usize {
+                            out[at + i] = (c[i] + 0.5) as| u8;
+                        }
+                    }
+                    Option.None => {}
+                }
+            }
+        }
+    }
+
+    // A PDF function from offset to color, or to alpha as gray.
+    fn write_function(&self, out: &mut vec.Vec<u8>, gray: bool) {
+        // Offsets in millionths, so that intervals which the file would show as empty are found and left out.
+        let mut at = vec.Vec::<i64>.new();
+        for s in &self.stops {
+            at.push(math.round(s.t * OFFSET_UNIT) as| i64);
+        }
+        let n = at.len();
+        let mut lo: usize = 0;
+        let mut hi = n - 1;
+        // An edge at the very start or end: the color outside of it must keep an interval, because it goes on from there.
+        while lo + 1 < n && at[lo + 1] == 0 {
+            lo = lo + 1;
+        }
+        while hi > lo + 1 && at[hi - 1] == at[n - 1] {
+            hi = hi - 1;
+        }
+        let mut spans = vec.Vec::<(i64, i64, usize, usize)>.new();
+        let mut pos: i64 = 0;
+        if lo > 0 && self.start {
+            pos = 10;
+            spans.push((0, pos, 0, 0));
+        }
+        let last: i64 = if hi < n - 1 && self.end then 999_990 else 1_000_000;
+        for i in lo..hi {
+            let to = if i + 1 == hi then last else at[i + 1].min(last);
+            if to > pos {
+                spans.push((pos, to, i, i + 1));
+                pos = to;
+            }
+        }
+        if last != 1_000_000 || pos < 1_000_000 {
+            spans.push((pos, 1_000_000, n - 1, n - 1));
+        }
+        let many = spans.len() > 1;
+        if many {
+            num.push_str(out, "<</FunctionType 3/Domain[0 1]/Functions[");
+        }
+        for s in &spans {
+            let (_, _, a, b) = *s;
+            num.push_str(out, "<</FunctionType 2/N 1/Domain[0 1]/C0[");
+            push_color(out, self.stops[a].color, gray);
+            num.push_str(out, "]/C1[");
+            push_color(out, self.stops[b].color, gray);
+            num.push_str(out, "]>>");
+        }
+        if many {
+            num.push_str(out, "]/Bounds[");
+            for i in 1..spans.len() {
+                let (t, _, _, _) = spans[i];
+                num.push_num(out, (t as~ f64) / OFFSET_UNIT, OFFSET_DEC);
+                out.push(32);
+            }
+            num.push_str(out, "]/Encode[");
+            for _ in 0..spans.len() {
+                num.push_str(out, "0 1 ");
+            }
+            num.push_str(out, "]>>");
+        }
+    }
+
+    // The shading as an object of its own. A sweep covers `area`, a box in the coordinates of the gradient.
+    pub fn shading(&self, f: &mut part.Parts, gray: bool, area: path.Box) -> u32 {
+        if self.kind == SWEEP {
+            return self.mesh(f, gray, area);
+        }
+        let mut body = part.Body.new();
+        let d = &mut body.text;
+        num.push_str(d, if self.kind == LINEAR then "<</ShadingType 2" else "<</ShadingType 3");
+        num.push_str(d, if gray then "/ColorSpace/DeviceGray/Coords[" else "/ColorSpace/DeviceRGB/Coords[");
+        for i in 0..(if self.kind == LINEAR then 4usize else 6usize) {
+            num.push_num(d, self.g[i], 8);
+            d.push(32);
+        }
+        num.push_str(d, "]/Extend[");
+        num.push_str(d, if self.start then "true " else "false ");
+        num.push_str(d, if self.end then "true]/Function" else "false]/Function");
+        self.write_function(d, gray);
+        num.push_str(d, ">>");
+        return f.intern(&body);
+    }
+
+    fn mesh(&self, f: &mut part.Parts, gray: bool, area: path.Box) -> u32 {
+        let g = &self.g;
+        let sweep = g[3] - g[2];
+        // Spokes: angle and color. Two at one angle make a sharp edge.
+        let mut spokes = vec.Vec::<(f64, [f64; 4])>.new();
+        let n = self.stops.len();
+        if self.start && g[2] > 0.0 {
+            spokes.push((0.0, self.stops[0].color));
+        }
+        for s in &self.stops {
+            spokes.push((g[2] + sweep * s.t, s.color));
+        }
+        if self.end && g[3] < 360.0 {
+            spokes.push((360.0, self.stops[n - 1].color));
+        }
+        let mut wedges: f64 = 0.0;
+        let mut coarse: f64 = 1.0;
+        for round in 0..2usize {
+            for i in 0..spokes.len() - 1 {
+                wedges = wedges + steps(spokes[i], spokes[i + 1], coarse);
+            }
+            if round == 0 {
+                coarse = (wedges / (MAX_WEDGES as~ f64)).max(1.0);
+                wedges = 0.0;
+            }
+        }
+        // Far enough that the straight rim of a wedge stays outside of the area.
+        let dx = (area[0] - g[0]).abs().max((area[2] - g[0]).abs());
+        let dy = (area[1] - g[1]).abs().max((area[3] - g[1]).abs());
+        let r = math.hypot(dx, dy).max(1.0e-3) * 1.05;
+        let mut data = vec.Vec::<u8>.new();
+        for i in 0..spokes.len() - 1 {
+            let (a0, c0) = spokes[i];
+            let (a1, c1) = spokes[i + 1];
+            if !(a1 > a0) {
+                continue;
+            }
+            let k = steps(spokes[i], spokes[i + 1], coarse) as| usize;
+            for j in 0..k {
+                let t0 = (j as~ f64) / (k as~ f64);
+                let t1 = ((j + 1) as~ f64) / (k as~ f64);
+                let mut colors: [[f64; 4]; 3] = [c0; 3];
+                for q in 0..4usize {
+                    colors[1][q] = c0[q] + (c1[q] - c0[q]) * t0;
+                    colors[2][q] = c0[q] + (c1[q] - c0[q]) * t1;
+                    colors[0][q] = (colors[1][q] + colors[2][q]) / 2.0;
+                }
+                let angles = [0.0, a0 + (a1 - a0) * t0, a0 + (a1 - a0) * t1];
+                for p in 0..3usize {
+                    let rad = angles[p] * math.PI / 180.0;
+                    data.push(0);
+                    push_coord(&mut data, if p == 0 then 0.0 else math.cos(rad));
+                    push_coord(&mut data, if p == 0 then 0.0 else math.sin(rad));
+                    if gray {
+                        data.push((colors[p][3] + 0.5) as| u8);
+                    } else {
+                        for q in 0..3usize {
+                            data.push((colors[p][q] + 0.5) as| u8);
+                        }
+                    }
+                }
+            }
+        }
+        let mut body = part.Body.new();
+        let d = &mut body.text;
+        num.push_str(d, "/ShadingType 4/BitsPerFlag 8/BitsPerCoordinate 24/BitsPerComponent 8/ColorSpace");
+        num.push_str(d, if gray then "/DeviceGray/Decode[" else "/DeviceRGB/Decode[");
+        // The largest coordinate, 2^24 - 1, stands for a little less than r, so that 2^23 is exactly the center.
+        let top = r * (8388607.0 / 8388608.0);
+        for v in &[g[0] - r, g[0] + top, g[1] - r, g[1] + top] {
+            num.push_num(d, *v, 8);
+            d.push(32);
+        }
+        num.push_str(d, if gray then "0 1]" else "0 1 0 1 0 1]");
+        return f.intern_stream(&body, data.as_slice());
+    }
+}
+
+// A gradient on a page that is only drawn. The page shows a small image in its place, which `Doc.render` replaces by exact pixels.
+pub struct Mark {
+    pub g: Gradient,
+    // From base coordinates of the page or template to those of the gradient.
+    pub to_gradient: path.Matrix,
+    pub bounds: path.Box,
+    // It belongs to a template, so where it lies is known only from the picture.
+    pub moved: bool,
+}
+
+impl Mark {
+    pub fn write(&self, out: &mut vec.Vec<u8>) {
+        let g = &self.g;
+        part.put_u32(out, g.kind);
+        part.put_u32(out, (if g.start then 1u32 else 0u32) | (if g.end then 2u32 else 0u32));
+        for v in &g.g {
+            part.put_f64(out, *v);
+        }
+        for v in &self.to_gradient.list() {
+            part.put_f64(out, *v);
+        }
+        for v in &self.bounds {
+            part.put_f64(out, *v);
+        }
+        part.put_u32(out, g.stops.len() as% u32);
+        for s in &g.stops {
+            part.put_f64(out, s.t);
+            for v in &s.color {
+                part.put_f64(out, *v);
+            }
+        }
+    }
+}
+
+// Takes the place of a mark that was moved away.
+pub fn no_mark() -> Mark {
+    return Mark.{
+        g: Gradient.{ kind: LINEAR, start: false, end: false, m: path.IDENTITY, g: [0.0; 6], stops: vec.Vec::<Stop>.new() },
+        to_gradient: path.IDENTITY,
+        bounds: [0.0; 4],
+        moved: false,
+    };
+}
+
+pub fn read_mark(r: &mut part.Reader, moved: bool) -> Mark {
+    let kind = r.u32();
+    let extend = r.u32();
+    r.is(kind >= LINEAR && kind <= SWEEP && extend <= 3);
+    let mut v: [f64; 16] = [0.0; 16];
+    for i in 0..16usize {
+        v[i] = r.f64();
+    }
+    let n = r.u32();
+    r.is(n >= 2);
+    let mut stops = vec.Vec::<Stop>.new();
+    for _ in 0..n {
+        if r.bad {
+            break;
+        }
+        stops.push(Stop.{ t: r.f64(), color: [r.f64(), r.f64(), r.f64(), r.f64()] });
+    }
+    return Mark.{
+        g: Gradient.{ kind: kind, start: (extend & 1) != 0, end: (extend & 2) != 0, m: path.IDENTITY, g: [v[0], v[1], v[2], v[3], v[4], v[5]], stops: stops },
+        to_gradient: path.Matrix.{ a: v[6], b: v[7], c: v[8], d: v[9], e: v[10], f: v[11] },
+        bounds: [v[12], v[13], v[14], v[15]],
+        moved: moved,
+    };
+}
+
+fn push_color(out: &mut vec.Vec<u8>, c: [f64; 4], gray: bool) {
+    if gray {
+        num.push_num(out, c[3] / 255.0, 4);
+        return;
+    }
+    for i in 0..3usize {
+        num.push_num(out, c[i] / 255.0, 4);
+        out.push(32);
+    }
+}
+
+fn push_coord(out: &mut vec.Vec<u8>, unit: f64) {
+    let v = (math.round(unit * 8388608.0) + 8388608.0).clamp(0.0, 16777215.0) as| u32;
+    out.push((v >> 16) as% u8);
+    out.push((v >> 8) as% u8);
+    out.push(v as% u8);
+}
+
+// The number of wedges between two spokes.
+fn steps(a: (f64, [f64; 4]), b: (f64, [f64; 4]), coarse: f64) -> f64 {
+    let (a0, c0) = a;
+    let (a1, c1) = b;
+    if !(a1 > a0) {
+        return 0.0;
+    }
+    let mut most: f64 = 0.0;
+    for i in 0..4usize {
+        most = most.max((c1[i] - c0[i]).abs());
+    }
+    return math.ceil((most / MESH_COLOR_STEP).max((a1 - a0) / MESH_ANGLE_STEP) / coarse).max(1.0);
+}

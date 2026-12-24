@@ -1,0 +1,2344 @@
+// ISO/IEC 15444-1 Annex F (5/3 reversible & 9/7 irreversible DWT) and Annex G (RCT & ICT color transforms).
+
+import std.debug;
+import std.mem;
+import std.vec;
+
+const ALPHA_97: f32 = -1.5861343f32;
+const BETA_97: f32 = -0.052980118f32;
+const GAMMA_97: f32 = 0.8829111f32;
+const DELTA_97: f32 = 0.44350687f32;
+const K_97: f32 = 1.2301741f32;
+const INV_K_97: f32 = 1.0f32 / 1.2301741f32;
+
+/// 1D forward 5/3 reversible lifting DWT with starting parity `cas` (0 = even, 1 = odd),
+/// reusing caller-provided scratch slices `s` and `d` of length at least `(data.len() + 1) / 2`.
+/// Output places low-pass samples in `data[0..sn]` and high-pass samples in `data[sn..n]`.
+pub fn dwt53_forward_1d_cas_scratch(data: &mut [i32], cas: usize, s: &mut [i32], d: &mut [i32])
+    requires(data.len() <= 1 || (s.len() >= (data.len() + 1) / 2 && d.len() >= (data.len() + 1) / 2)) {
+    let n = data.len();
+    if n == 0 {
+        return;
+    }
+    if n == 1 {
+        if cas == 1 {
+            data[0] = data[0] *% 2;
+        }
+        return;
+    }
+
+    if cas == 0 {
+        let sn = (n + 1) / 2;
+        let dn = n / 2;
+        let ss = &mut s[0..sn];
+        let ds = &mut d[0..dn];
+        for k in 0..sn {
+            ss[k] = data[k * 2];
+        }
+        for k in 0..dn {
+            ds[k] = data[k * 2 + 1];
+        }
+
+        // Predict (high-pass): interior loop has zero boundary branches
+        for k in 0..(dn - 1) {
+            ds[k] = ds[k] -% ((ss[k] +% ss[k + 1]) >> 1);
+        }
+        let p_right = if dn < sn then ss[dn] else ss[sn - 1];
+        ds[dn - 1] = ds[dn - 1] -% ((ss[dn - 1] +% p_right) >> 1);
+
+        // Update (low-pass)
+        ss[0] = ss[0] +% ((ds[0] +% ds[0] +% 2) >> 2);
+        if sn >= 2 {
+            for k in 1..(sn - 1) {
+                ss[k] = ss[k] +% ((ds[k - 1] +% ds[k] +% 2) >> 2);
+            }
+            let u_right = if sn - 1 < dn then ds[sn - 1] else ds[dn - 1];
+            ss[sn - 1] = ss[sn - 1] +% ((ds[sn - 2] +% u_right +% 2) >> 2);
+        }
+
+        data[0..sn].copy_from(ss);
+        data[sn..n].copy_from(ds);
+    } else {
+        let sn = n / 2;
+        let dn = (n + 1) / 2;
+        let ss = &mut s[0..sn];
+        let ds = &mut d[0..dn];
+        for k in 0..dn {
+            ds[k] = data[k * 2];
+        }
+        for k in 0..sn {
+            ss[k] = data[k * 2 + 1];
+        }
+
+        // Predict (high-pass)
+        ds[0] = ds[0] -% ((ss[0] +% ss[0]) >> 1);
+        if dn >= 2 {
+            for k in 1..(dn - 1) {
+                ds[k] = ds[k] -% ((ss[k - 1] +% ss[k]) >> 1);
+            }
+            let p_right = if dn - 1 < sn then ss[dn - 1] else ss[sn - 1];
+            ds[dn - 1] = ds[dn - 1] -% ((ss[dn - 2] +% p_right) >> 1);
+        }
+
+        // Update (low-pass)
+        for k in 0..(sn - 1) {
+            ss[k] = ss[k] +% ((ds[k] +% ds[k + 1] +% 2) >> 2);
+        }
+        let u_right = if sn < dn then ds[sn] else ds[dn - 1];
+        ss[sn - 1] = ss[sn - 1] +% ((ds[sn - 1] +% u_right +% 2) >> 2);
+
+        data[0..sn].copy_from(ss);
+        data[sn..n].copy_from(ds);
+    }
+}
+
+/// 1D forward 5/3 reversible lifting DWT with starting parity `cas` (0 = even, 1 = odd).
+/// Output places low-pass samples in `data[0..sn]` and high-pass samples in `data[sn..n]`.
+pub fn dwt53_forward_1d_cas(data: &mut [i32], cas: usize) {
+    let n = data.len();
+    if n == 0 {
+        return;
+    }
+    if n == 1 {
+        if cas == 1 {
+            data[0] = data[0] *% 2;
+        }
+        return;
+    }
+    let half = (n + 1) / 2;
+    let mut s = vec.Vec.filled(half, 0i32);
+    let mut d = vec.Vec.filled(half, 0i32);
+    dwt53_forward_1d_cas_scratch(data, cas, s.as_mut_slice(), d.as_mut_slice());
+}
+
+/// `t[k] = t[k] - floor((a[k] + b[k] + 2) / 4)` (inverse update) for all of `t`.
+fn lift53_update(t: &mut [i32], a: &[i32], b: &[i32])
+    requires(a.len() == t.len() && b.len() == t.len()) {
+    let n = t.len();
+    let mut k = 0usize;
+    while k + 4 <= n {
+        (i32x4.load(t, k) -% ((i32x4.load(a, k) +% i32x4.load(b, k) +% i32x4.splat(2)) >> 2)).store(t, k);
+        k = k + 4;
+    }
+    while k < n {
+        t[k] = t[k] -% ((a[k] +% b[k] +% 2) >> 2);
+        k = k + 1;
+    }
+}
+
+/// `t[k] = t[k] + floor((a[k] + b[k]) / 2)` (inverse prediction) for all of `t`.
+fn lift53_predict(t: &mut [i32], a: &[i32], b: &[i32])
+    requires(a.len() == t.len() && b.len() == t.len()) {
+    let n = t.len();
+    let mut k = 0usize;
+    while k + 4 <= n {
+        (i32x4.load(t, k) +% ((i32x4.load(a, k) +% i32x4.load(b, k)) >> 1)).store(t, k);
+        k = k + 4;
+    }
+    while k < n {
+        t[k] = t[k] +% ((a[k] +% b[k]) >> 1);
+        k = k + 1;
+    }
+}
+
+/// Writes `first[0], second[0], first[1], ..`; `first` is as long as `second` or one longer.
+fn interleave_i32(out: &mut [i32], first: &[i32], second: &[i32])
+    requires(out.len() == first.len() + second.len() && first.len() >= second.len()) {
+    let pairs = second.len();
+    let mut k = 0usize;
+    while k + 4 <= pairs {
+        let f = i32x4.load(first, k).bitcast::<u32x4>();
+        let s = i32x4.load(second, k).bitcast::<u32x4>();
+        let o = &mut out[2 * k..2 * k + 8];
+        (f.widen_lo() | (s.widen_lo() << 32)).bitcast::<i32x4>().store(o, 0);
+        (f.widen_hi() | (s.widen_hi() << 32)).bitcast::<i32x4>().store(o, 4);
+        k = k + 4;
+    }
+    while k < pairs {
+        out[2 * k] = first[k];
+        out[2 * k + 1] = second[k];
+        k = k + 1;
+    }
+    if first.len() > pairs {
+        out[2 * pairs] = first[pairs];
+    }
+}
+
+/// 1D inverse 5/3 reversible lifting DWT with starting parity `cas` (0 = even, 1 = odd),
+/// reusing caller-provided scratch slices `s` and `d` of length at least `(data.len() + 1) / 2`.
+/// Input has low-pass samples in `data[0..sn]` and high-pass samples in `data[sn..n]`.
+pub fn dwt53_inverse_1d_cas_scratch(data: &mut [i32], cas: usize, s: &mut [i32], d: &mut [i32])
+    requires(data.len() <= 1 || (s.len() >= (data.len() + 1) / 2 && d.len() >= (data.len() + 1) / 2)) {
+    let n = data.len();
+    if n == 0 {
+        return;
+    }
+    if n == 1 {
+        if cas == 1 {
+            data[0] = data[0] >> 1;
+        }
+        return;
+    }
+
+    if cas == 0 {
+        let sn = (n + 1) / 2;
+        let dn = n / 2;
+        let ss = &mut s[0..sn];
+        let ds = &mut d[0..dn];
+        ss.copy_from(&data[0..sn]);
+        ds.copy_from(&data[sn..n]);
+
+        // Inverse update
+        ss[0] = ss[0] -% ((ds[0] +% ds[0] +% 2) >> 2);
+        if sn >= 2 {
+            lift53_update(&mut ss[1..sn - 1], &ds[0..sn - 2], &ds[1..sn - 1]);
+            let u_right = if sn - 1 < dn then ds[sn - 1] else ds[dn - 1];
+            ss[sn - 1] = ss[sn - 1] -% ((ds[sn - 2] +% u_right +% 2) >> 2);
+        }
+
+        // Inverse predict
+        lift53_predict(&mut ds[0..dn - 1], &ss[0..dn - 1], &ss[1..dn]);
+        let p_right = if dn < sn then ss[dn] else ss[sn - 1];
+        ds[dn - 1] = ds[dn - 1] +% ((ss[dn - 1] +% p_right) >> 1);
+
+        interleave_i32(data, ss, ds);
+    } else {
+        let sn = n / 2;
+        let dn = (n + 1) / 2;
+        let ss = &mut s[0..sn];
+        let ds = &mut d[0..dn];
+        ss.copy_from(&data[0..sn]);
+        ds.copy_from(&data[sn..n]);
+
+        // Inverse update
+        lift53_update(&mut ss[0..sn - 1], &ds[0..sn - 1], &ds[1..sn]);
+        let u_right = if sn < dn then ds[sn] else ds[dn - 1];
+        ss[sn - 1] = ss[sn - 1] -% ((ds[sn - 1] +% u_right +% 2) >> 2);
+
+        // Inverse predict
+        ds[0] = ds[0] +% ((ss[0] +% ss[0]) >> 1);
+        if dn >= 2 {
+            lift53_predict(&mut ds[1..dn - 1], &ss[0..dn - 2], &ss[1..dn - 1]);
+            let p_right = if dn - 1 < sn then ss[dn - 1] else ss[sn - 1];
+            ds[dn - 1] = ds[dn - 1] +% ((ss[dn - 2] +% p_right) >> 1);
+        }
+
+        interleave_i32(data, ds, ss);
+    }
+}
+
+/// 1D inverse 5/3 reversible lifting DWT with starting parity `cas` (0 = even, 1 = odd).
+/// Input has low-pass samples in `data[0..sn]` and high-pass samples in `data[sn..n]`.
+pub fn dwt53_inverse_1d_cas(data: &mut [i32], cas: usize) {
+    let n = data.len();
+    if n == 0 {
+        return;
+    }
+    if n == 1 {
+        if cas == 1 {
+            data[0] = data[0] >> 1;
+        }
+        return;
+    }
+    let half = (n + 1) / 2;
+    let mut s = vec.Vec.filled(half, 0i32);
+    let mut d = vec.Vec.filled(half, 0i32);
+    dwt53_inverse_1d_cas_scratch(data, cas, s.as_mut_slice(), d.as_mut_slice());
+}
+
+pub fn dwt53_forward_1d(data: &mut [i32]) {
+    dwt53_forward_1d_cas(data, 0);
+}
+
+pub fn dwt53_inverse_1d(data: &mut [i32]) {
+    dwt53_inverse_1d_cas(data, 0);
+}
+
+/// 1D forward 9/7 irreversible lifting DWT with starting parity `cas` (0 = even, 1 = odd),
+/// reusing caller-provided scratch slices `s` and `d` of length at least `(data.len() + 1) / 2`.
+pub fn dwt97_forward_1d_cas_scratch(data: &mut [f32], cas: usize, s: &mut [f32], d: &mut [f32])
+    requires(data.len() <= 1 || (s.len() >= (data.len() + 1) / 2 && d.len() >= (data.len() + 1) / 2)) {
+    let n = data.len();
+    if n == 0 {
+        return;
+    }
+    if n == 1 {
+        if cas == 1 {
+            data[0] = data[0] * 2.0f32;
+        }
+        return;
+    }
+
+    if cas == 0 {
+        let sn = (n + 1) / 2;
+        let dn = n / 2;
+        let ss = &mut s[0..sn];
+        let ds = &mut d[0..dn];
+        for k in 0..sn {
+            ss[k] = data[k * 2];
+        }
+        for k in 0..dn {
+            ds[k] = data[k * 2 + 1];
+        }
+
+        for k in 0..(dn - 1) {
+            ds[k] = ds[k] + ALPHA_97 * (ss[k] + ss[k + 1]);
+        }
+        let a_right = if dn < sn then ss[dn] else ss[sn - 1];
+        ds[dn - 1] = ds[dn - 1] + ALPHA_97 * (ss[dn - 1] + a_right);
+
+        ss[0] = ss[0] + BETA_97 * (ds[0] + ds[0]);
+        if sn >= 2 {
+            for k in 1..(sn - 1) {
+                ss[k] = ss[k] + BETA_97 * (ds[k - 1] + ds[k]);
+            }
+            let b_right = if sn - 1 < dn then ds[sn - 1] else ds[dn - 1];
+            ss[sn - 1] = ss[sn - 1] + BETA_97 * (ds[sn - 2] + b_right);
+        }
+
+        for k in 0..(dn - 1) {
+            ds[k] = ds[k] + GAMMA_97 * (ss[k] + ss[k + 1]);
+        }
+        let g_right = if dn < sn then ss[dn] else ss[sn - 1];
+        ds[dn - 1] = ds[dn - 1] + GAMMA_97 * (ss[dn - 1] + g_right);
+
+        ss[0] = ss[0] + DELTA_97 * (ds[0] + ds[0]);
+        if sn >= 2 {
+            for k in 1..(sn - 1) {
+                ss[k] = ss[k] + DELTA_97 * (ds[k - 1] + ds[k]);
+            }
+            let d_right = if sn - 1 < dn then ds[sn - 1] else ds[dn - 1];
+            ss[sn - 1] = ss[sn - 1] + DELTA_97 * (ds[sn - 2] + d_right);
+        }
+
+        for k in 0..sn {
+            data[k] = ss[k] * INV_K_97;
+        }
+        for k in 0..dn {
+            data[sn + k] = ds[k] * K_97;
+        }
+    } else {
+        let sn = n / 2;
+        let dn = (n + 1) / 2;
+        let ss = &mut s[0..sn];
+        let ds = &mut d[0..dn];
+        for k in 0..dn {
+            ds[k] = data[k * 2];
+        }
+        for k in 0..sn {
+            ss[k] = data[k * 2 + 1];
+        }
+
+        ds[0] = ds[0] + ALPHA_97 * (ss[0] + ss[0]);
+        if dn >= 2 {
+            for k in 1..(dn - 1) {
+                ds[k] = ds[k] + ALPHA_97 * (ss[k - 1] + ss[k]);
+            }
+            let a_right = if dn - 1 < sn then ss[dn - 1] else ss[sn - 1];
+            ds[dn - 1] = ds[dn - 1] + ALPHA_97 * (ss[dn - 2] + a_right);
+        }
+
+        for k in 0..(sn - 1) {
+            ss[k] = ss[k] + BETA_97 * (ds[k] + ds[k + 1]);
+        }
+        let b_right = if sn < dn then ds[sn] else ds[dn - 1];
+        ss[sn - 1] = ss[sn - 1] + BETA_97 * (ds[sn - 1] + b_right);
+
+        ds[0] = ds[0] + GAMMA_97 * (ss[0] + ss[0]);
+        if dn >= 2 {
+            for k in 1..(dn - 1) {
+                ds[k] = ds[k] + GAMMA_97 * (ss[k - 1] + ss[k]);
+            }
+            let g_right = if dn - 1 < sn then ss[dn - 1] else ss[sn - 1];
+            ds[dn - 1] = ds[dn - 1] + GAMMA_97 * (ss[dn - 2] + g_right);
+        }
+
+        for k in 0..(sn - 1) {
+            ss[k] = ss[k] + DELTA_97 * (ds[k] + ds[k + 1]);
+        }
+        let d_right = if sn < dn then ds[sn] else ds[dn - 1];
+        ss[sn - 1] = ss[sn - 1] + DELTA_97 * (ds[sn - 1] + d_right);
+
+        for k in 0..sn {
+            data[k] = ss[k] * INV_K_97;
+        }
+        for k in 0..dn {
+            data[sn + k] = ds[k] * K_97;
+        }
+    }
+}
+
+/// 1D forward 9/7 irreversible lifting DWT with starting parity `cas` (0 = even, 1 = odd).
+pub fn dwt97_forward_1d_cas(data: &mut [f32], cas: usize) {
+    let n = data.len();
+    if n == 0 {
+        return;
+    }
+    if n == 1 {
+        if cas == 1 {
+            data[0] = data[0] * 2.0f32;
+        }
+        return;
+    }
+    let half = (n + 1) / 2;
+    let mut s = vec.Vec.filled(half, 0.0f32);
+    let mut d = vec.Vec.filled(half, 0.0f32);
+    dwt97_forward_1d_cas_scratch(data, cas, s.as_mut_slice(), d.as_mut_slice());
+}
+
+/// 1D inverse 9/7 irreversible lifting DWT with starting parity `cas` (0 = even, 1 = odd),
+/// reusing caller-provided scratch slices `s` and `d` of length at least `(data.len() + 1) / 2`.
+pub fn dwt97_inverse_1d_cas_scratch(data: &mut [f32], cas: usize, s: &mut [f32], d: &mut [f32])
+    requires(data.len() <= 1 || (s.len() >= (data.len() + 1) / 2 && d.len() >= (data.len() + 1) / 2)) {
+    let n = data.len();
+    if n == 0 {
+        return;
+    }
+    if n == 1 {
+        if cas == 1 {
+            data[0] = data[0] * 0.5f32;
+        }
+        return;
+    }
+
+    if cas == 0 {
+        let sn = (n + 1) / 2;
+        let dn = n / 2;
+        let ss = &mut s[0..sn];
+        let ds = &mut d[0..dn];
+        for k in 0..sn {
+            ss[k] = data[k] * K_97;
+        }
+        for k in 0..dn {
+            ds[k] = data[sn + k] * INV_K_97;
+        }
+
+        ss[0] = ss[0] - DELTA_97 * (ds[0] + ds[0]);
+        if sn >= 2 {
+            for k in 1..(sn - 1) {
+                ss[k] = ss[k] - DELTA_97 * (ds[k - 1] + ds[k]);
+            }
+            let d_right = if sn - 1 < dn then ds[sn - 1] else ds[dn - 1];
+            ss[sn - 1] = ss[sn - 1] - DELTA_97 * (ds[sn - 2] + d_right);
+        }
+
+        for k in 0..(dn - 1) {
+            ds[k] = ds[k] - GAMMA_97 * (ss[k] + ss[k + 1]);
+        }
+        let g_right = if dn < sn then ss[dn] else ss[sn - 1];
+        ds[dn - 1] = ds[dn - 1] - GAMMA_97 * (ss[dn - 1] + g_right);
+
+        ss[0] = ss[0] - BETA_97 * (ds[0] + ds[0]);
+        if sn >= 2 {
+            for k in 1..(sn - 1) {
+                ss[k] = ss[k] - BETA_97 * (ds[k - 1] + ds[k]);
+            }
+            let b_right = if sn - 1 < dn then ds[sn - 1] else ds[dn - 1];
+            ss[sn - 1] = ss[sn - 1] - BETA_97 * (ds[sn - 2] + b_right);
+        }
+
+        for k in 0..(dn - 1) {
+            ds[k] = ds[k] - ALPHA_97 * (ss[k] + ss[k + 1]);
+        }
+        let a_right = if dn < sn then ss[dn] else ss[sn - 1];
+        ds[dn - 1] = ds[dn - 1] - ALPHA_97 * (ss[dn - 1] + a_right);
+
+        for k in 0..sn {
+            data[k * 2] = ss[k];
+        }
+        for k in 0..dn {
+            data[k * 2 + 1] = ds[k];
+        }
+    } else {
+        let sn = n / 2;
+        let dn = (n + 1) / 2;
+        let ss = &mut s[0..sn];
+        let ds = &mut d[0..dn];
+        for k in 0..sn {
+            ss[k] = data[k] * K_97;
+        }
+        for k in 0..dn {
+            ds[k] = data[sn + k] * INV_K_97;
+        }
+
+        for k in 0..(sn - 1) {
+            ss[k] = ss[k] - DELTA_97 * (ds[k] + ds[k + 1]);
+        }
+        let d_right = if sn < dn then ds[sn] else ds[dn - 1];
+        ss[sn - 1] = ss[sn - 1] - DELTA_97 * (ds[sn - 1] + d_right);
+
+        ds[0] = ds[0] - GAMMA_97 * (ss[0] + ss[0]);
+        if dn >= 2 {
+            for k in 1..(dn - 1) {
+                ds[k] = ds[k] - GAMMA_97 * (ss[k - 1] + ss[k]);
+            }
+            let g_right = if dn - 1 < sn then ss[dn - 1] else ss[sn - 1];
+            ds[dn - 1] = ds[dn - 1] - GAMMA_97 * (ss[dn - 2] + g_right);
+        }
+
+        for k in 0..(sn - 1) {
+            ss[k] = ss[k] - BETA_97 * (ds[k] + ds[k + 1]);
+        }
+        let b_right = if sn < dn then ds[sn] else ds[dn - 1];
+        ss[sn - 1] = ss[sn - 1] - BETA_97 * (ds[sn - 1] + b_right);
+
+        ds[0] = ds[0] - ALPHA_97 * (ss[0] + ss[0]);
+        if dn >= 2 {
+            for k in 1..(dn - 1) {
+                ds[k] = ds[k] - ALPHA_97 * (ss[k - 1] + ss[k]);
+            }
+            let a_right = if dn - 1 < sn then ss[dn - 1] else ss[sn - 1];
+            ds[dn - 1] = ds[dn - 1] - ALPHA_97 * (ss[dn - 2] + a_right);
+        }
+
+        for k in 0..dn {
+            data[k * 2] = ds[k];
+        }
+        for k in 0..sn {
+            data[k * 2 + 1] = ss[k];
+        }
+    }
+}
+
+/// 1D inverse 9/7 irreversible lifting DWT with starting parity `cas` (0 = even, 1 = odd).
+pub fn dwt97_inverse_1d_cas(data: &mut [f32], cas: usize) {
+    let n = data.len();
+    if n == 0 {
+        return;
+    }
+    if n == 1 {
+        if cas == 1 {
+            data[0] = data[0] * 0.5f32;
+        }
+        return;
+    }
+    let half = (n + 1) / 2;
+    let mut s = vec.Vec.filled(half, 0.0f32);
+    let mut d = vec.Vec.filled(half, 0.0f32);
+    dwt97_inverse_1d_cas_scratch(data, cas, s.as_mut_slice(), d.as_mut_slice());
+}
+
+pub fn dwt97_forward_1d(data: &mut [f32]) {
+    dwt97_forward_1d_cas(data, 0);
+}
+
+pub fn dwt97_inverse_1d(data: &mut [f32]) {
+    dwt97_inverse_1d_cas(data, 0);
+}
+
+/// Computes `(subband_origin, subband_len)` along one axis after `step` DWT decompositions
+/// starting from `(x0, len)`.
+pub fn axis_at_level(x0: usize, len: usize, step: u8) -> (usize, usize) {
+    let mut cur_x0 = x0;
+    let mut cur_len = len;
+    for _ in 0..step {
+        let cas = cur_x0 & 1;
+        cur_len = if cas == 0 then (((cur_len as u64) + 1) / 2) as% usize else cur_len / 2;
+        cur_x0 = (((cur_x0 as u64) + 1) / 2) as% usize;
+    }
+    return (cur_x0, cur_len);
+}
+
+fn dwt53_forward_col4(
+    buf: &mut [i32],
+    w: usize,
+    x: usize,
+    ch: usize,
+    cas: usize,
+    s_buf: &mut [i32],
+    d_buf: &mut [i32],
+)
+    requires(ch >= 2 && x + 4 <= w && buf.len() >= (ch - 1) * w + x + 4 && s_buf.len() >= 4 * ((ch + 1) / 2) && d_buf.len() >= 4 * ((ch + 1) / 2)) {
+    let v_two = i32x4.splat(2);
+    if cas == 0 {
+        let sn = (ch + 1) / 2;
+        let dn = ch / 2;
+        for k in 0..sn {
+            let v = i32x4.load(buf, (k * 2) * w + x);
+            v.store(s_buf, k * 4);
+        }
+        for k in 0..dn {
+            let v = i32x4.load(buf, (k * 2 + 1) * w + x);
+            v.store(d_buf, k * 4);
+        }
+
+        // Predict (high-pass)
+        for k in 0..dn {
+            let s0 = i32x4.load(s_buf, k * 4);
+            let right_idx = if k + 1 < sn then k + 1 else sn - 1;
+            let s1 = i32x4.load(s_buf, right_idx * 4);
+            let d0 = i32x4.load(d_buf, k * 4);
+            let res = d0 -% ((s0 +% s1) >> 1);
+            res.store(d_buf, k * 4);
+            res.store(buf, (sn + k) * w + x);
+        }
+        // Update (low-pass)
+        for k in 0..sn {
+            let left_idx = if k > 0 then k - 1 else 0;
+            let right_idx = if k < dn then k else dn - 1;
+            let d_left = i32x4.load(d_buf, left_idx * 4);
+            let d_right = i32x4.load(d_buf, right_idx * 4);
+            let s0 = i32x4.load(s_buf, k * 4);
+            let res = s0 +% ((d_left +% d_right +% v_two) >> 2);
+            res.store(buf, k * w + x);
+        }
+    } else {
+        let sn = ch / 2;
+        let dn = (ch + 1) / 2;
+        for k in 0..dn {
+            let v = i32x4.load(buf, (k * 2) * w + x);
+            v.store(d_buf, k * 4);
+        }
+        for k in 0..sn {
+            let v = i32x4.load(buf, (k * 2 + 1) * w + x);
+            v.store(s_buf, k * 4);
+        }
+
+        // Predict (high-pass)
+        for k in 0..dn {
+            let left_idx = if k > 0 then k - 1 else 0;
+            let right_idx = if k < sn then k else sn - 1;
+            let s_left = i32x4.load(s_buf, left_idx * 4);
+            let s_right = i32x4.load(s_buf, right_idx * 4);
+            let d0 = i32x4.load(d_buf, k * 4);
+            let res = d0 -% ((s_left +% s_right) >> 1);
+            res.store(d_buf, k * 4);
+            res.store(buf, (sn + k) * w + x);
+        }
+        // Update (low-pass)
+        for k in 0..sn {
+            let right_idx = if k + 1 < dn then k + 1 else dn - 1;
+            let d_left = i32x4.load(d_buf, k * 4);
+            let d_right = i32x4.load(d_buf, right_idx * 4);
+            let s0 = i32x4.load(s_buf, k * 4);
+            let res = s0 +% ((d_left +% d_right +% v_two) >> 2);
+            res.store(buf, k * w + x);
+        }
+    }
+}
+
+fn dwt53_inverse_col4(
+    buf: &mut [i32],
+    w: usize,
+    x: usize,
+    ch: usize,
+    cas: usize,
+    s_buf: &mut [i32],
+    d_buf: &mut [i32],
+)
+    requires(ch >= 2 && x + 4 <= w && buf.len() >= (ch - 1) * w + x + 4 && s_buf.len() >= 4 * ((ch + 1) / 2) && d_buf.len() >= 4 * ((ch + 1) / 2)) {
+    let v_two = i32x4.splat(2);
+    if cas == 0 {
+        let sn = (ch + 1) / 2;
+        let dn = ch / 2;
+        for k in 0..sn {
+            let v = i32x4.load(buf, k * w + x);
+            v.store(s_buf, k * 4);
+        }
+        for k in 0..dn {
+            let v = i32x4.load(buf, (sn + k) * w + x);
+            v.store(d_buf, k * 4);
+        }
+
+        // Inverse update
+        for k in 0..sn {
+            let left_idx = if k > 0 then k - 1 else 0;
+            let right_idx = if k < dn then k else dn - 1;
+            let d_left = i32x4.load(d_buf, left_idx * 4);
+            let d_right = i32x4.load(d_buf, right_idx * 4);
+            let s0 = i32x4.load(s_buf, k * 4);
+            let res = s0 -% ((d_left +% d_right +% v_two) >> 2);
+            res.store(s_buf, k * 4);
+            res.store(buf, (k * 2) * w + x);
+        }
+        // Inverse predict
+        for k in 0..dn {
+            let right_idx = if k + 1 < sn then k + 1 else sn - 1;
+            let s0 = i32x4.load(s_buf, k * 4);
+            let s1 = i32x4.load(s_buf, right_idx * 4);
+            let d0 = i32x4.load(d_buf, k * 4);
+            let res = d0 +% ((s0 +% s1) >> 1);
+            res.store(buf, (k * 2 + 1) * w + x);
+        }
+    } else {
+        let sn = ch / 2;
+        let dn = (ch + 1) / 2;
+        for k in 0..sn {
+            let v = i32x4.load(buf, k * w + x);
+            v.store(s_buf, k * 4);
+        }
+        for k in 0..dn {
+            let v = i32x4.load(buf, (sn + k) * w + x);
+            v.store(d_buf, k * 4);
+        }
+
+        // Inverse update
+        for k in 0..sn {
+            let right_idx = if k + 1 < dn then k + 1 else dn - 1;
+            let d_left = i32x4.load(d_buf, k * 4);
+            let d_right = i32x4.load(d_buf, right_idx * 4);
+            let s0 = i32x4.load(s_buf, k * 4);
+            let res = s0 -% ((d_left +% d_right +% v_two) >> 2);
+            res.store(s_buf, k * 4);
+            res.store(buf, (k * 2 + 1) * w + x);
+        }
+        // Inverse predict
+        for k in 0..dn {
+            let left_idx = if k > 0 then k - 1 else 0;
+            let right_idx = if k < sn then k else sn - 1;
+            let s_left = i32x4.load(s_buf, left_idx * 4);
+            let s_right = i32x4.load(s_buf, right_idx * 4);
+            let d0 = i32x4.load(d_buf, k * 4);
+            let res = d0 +% ((s_left +% s_right) >> 1);
+            res.store(buf, (k * 2) * w + x);
+        }
+    }
+}
+
+/// 2D forward 5/3 DWT in-place on a `w * h` buffer with tile origin `(x0, y0)`: columns, then rows (ISO/IEC 15444-1
+/// F.4.2, 2D_SD). The steps round, so the order matters: the inverse runs the rows first (F.3.2, 2D_SR).
+pub fn dwt53_forward_2d_offset(buf: &mut [i32], w: usize, h: usize, x0: usize, y0: usize, levels: u8) {
+    if w == 0 || h == 0 || levels == 0 || buf.len() < w * h {
+        return;
+    }
+    let max_dim = if w > h then w else h;
+    let half_max = (max_dim + 1) / 2;
+    let half_h = (h + 1) / 2;
+    let col4_cap = if w >= 4 && h >= 2 then 4 * half_h else 0;
+    let mut tmp = vec.Vec.filled(h, 0i32);
+    let mut s = vec.Vec.filled(half_max, 0i32);
+    let mut d = vec.Vec.filled(half_max, 0i32);
+    let mut s_buf = vec.Vec.filled(col4_cap, 0i32);
+    let mut d_buf = vec.Vec.filled(col4_cap, 0i32);
+
+    for lev in 0..levels {
+        let (cx0, cw) = axis_at_level(x0, w, lev);
+        let (cy0, ch) = axis_at_level(y0, h, lev);
+        let cas_x = cx0 & 1;
+        let cas_y = cy0 & 1;
+
+        // Vertical pass on cols 0..cw (4-column SIMD when ch >= 2)
+        let mut x = 0usize;
+        if ch >= 2 {
+            while x + 4 <= cw {
+                dwt53_forward_col4(buf, w, x, ch, cas_y, s_buf.as_mut_slice(), d_buf.as_mut_slice());
+                x = x + 4;
+            }
+        }
+        while x < cw {
+            for y2 in 0..ch {
+                tmp[y2] = buf[y2 * w + x];
+            }
+            dwt53_forward_1d_cas_scratch(&mut tmp.as_mut_slice()[0..ch], cas_y, s.as_mut_slice(), d.as_mut_slice());
+            for y2 in 0..ch {
+                buf[y2 * w + x] = tmp[y2];
+            }
+            x = x + 1;
+        }
+
+        // Horizontal pass on rows 0..ch directly in-place
+        for y in 0..ch {
+            let row_base = y * w;
+            dwt53_forward_1d_cas_scratch(&mut buf[row_base..row_base + cw], cas_x, s.as_mut_slice(), d.as_mut_slice());
+        }
+    }
+}
+
+/// 2D inverse 5/3 DWT in-place on a `w * h` buffer with tile origin `(x0, y0)`.
+pub fn dwt53_inverse_2d_offset(buf: &mut [i32], w: usize, h: usize, x0: usize, y0: usize, levels: u8) {
+    dwt53_inverse_2d_offset_to_level(buf, w, h, x0, y0, levels, 0);
+}
+
+/// Inverse transform from `levels` down to (but not including) level `stop_level`.
+/// With `stop_level = R > 0` the result is the resolution `levels - R` image (reduced by `2^R`), left in the
+/// top-left `axis_at_level(x0, w, R) x axis_at_level(y0, h, R)` region of `buf` (row stride stays `w`).
+pub fn dwt53_inverse_2d_offset_to_level(
+    buf: &mut [i32],
+    w: usize,
+    h: usize,
+    x0: usize,
+    y0: usize,
+    levels: u8,
+    stop_level: u8,
+) {
+    dwt53_inverse_2d_offset_to_level_strided(buf, w, w, h, x0, y0, levels, stop_level);
+}
+
+/// `dwt53_inverse_2d_offset_to_level` on a buffer whose rows are `stride` samples apart, holding only the
+/// `axis_at_level(x0, w, stop_level) x axis_at_level(y0, h, stop_level)` region the levels above `stop_level`
+/// touch (see `dwt97_inverse_2d_offset_to_level_strided`).
+pub fn dwt53_inverse_2d_offset_to_level_strided(
+    buf: &mut [i32],
+    stride: usize,
+    w: usize,
+    h: usize,
+    x0: usize,
+    y0: usize,
+    levels: u8,
+    stop_level: u8,
+) {
+    if w == 0 || h == 0 || levels == 0 || stop_level >= levels {
+        return;
+    }
+    let (_, rw) = axis_at_level(x0, w, stop_level);
+    let (_, rh) = axis_at_level(y0, h, stop_level);
+    if rw == 0 || rh == 0 || stride < rw || buf.len() < (rh - 1) * stride + rw {
+        return;
+    }
+    let max_dim = if w > h then w else h;
+    let half_max = (max_dim + 1) / 2;
+    let half_h = (h + 1) / 2;
+    let col4_cap = if w >= 4 && h >= 2 then 4 * half_h else 0;
+    let mut tmp = vec.Vec.filled(h, 0i32);
+    let mut s = vec.Vec.filled(half_max, 0i32);
+    let mut d = vec.Vec.filled(half_max, 0i32);
+    let mut s_buf = vec.Vec.filled(col4_cap, 0i32);
+    let mut d_buf = vec.Vec.filled(col4_cap, 0i32);
+
+    let mut lev = levels;
+    while lev > stop_level {
+        lev = lev - 1;
+        let (cx0, cw) = axis_at_level(x0, w, lev);
+        let (cy0, ch) = axis_at_level(y0, h, lev);
+        let cas_x = cx0 & 1;
+        let cas_y = cy0 & 1;
+
+        // Horizontal inverse on rows 0..ch directly in-place
+        for y in 0..ch {
+            let row_base = y * stride;
+            dwt53_inverse_1d_cas_scratch(&mut buf[row_base..row_base + cw], cas_x, s.as_mut_slice(), d.as_mut_slice());
+        }
+
+        // Vertical inverse on cols 0..cw (4-column SIMD when ch >= 2)
+        let mut x = 0usize;
+        if ch >= 2 {
+            while x + 4 <= cw {
+                dwt53_inverse_col4(buf, stride, x, ch, cas_y, s_buf.as_mut_slice(), d_buf.as_mut_slice());
+                x = x + 4;
+            }
+        }
+        while x < cw {
+            for y in 0..ch {
+                tmp[y] = buf[y * stride + x];
+            }
+            dwt53_inverse_1d_cas_scratch(&mut tmp.as_mut_slice()[0..ch], cas_y, s.as_mut_slice(), d.as_mut_slice());
+            for y in 0..ch {
+                buf[y * stride + x] = tmp[y];
+            }
+            x = x + 1;
+        }
+    }
+}
+
+pub fn dwt53_forward_2d(buf: &mut [i32], w: usize, h: usize, levels: u8) {
+    dwt53_forward_2d_offset(buf, w, h, 0, 0, levels);
+}
+
+pub fn dwt53_inverse_2d(buf: &mut [i32], w: usize, h: usize, levels: u8) {
+    dwt53_inverse_2d_offset(buf, w, h, 0, 0, levels);
+}
+
+fn dwt97_forward_col4(
+    buf: &mut [f32],
+    w: usize,
+    x: usize,
+    ch: usize,
+    cas: usize,
+    s_buf: &mut [f32],
+    d_buf: &mut [f32],
+)
+    requires(ch >= 2 && x + 4 <= w && buf.len() >= (ch - 1) * w + x + 4 && s_buf.len() >= 4 * ((ch + 1) / 2) && d_buf.len() >= 4 * ((ch + 1) / 2)) {
+    let v_a = f32x4.splat(ALPHA_97);
+    let v_b = f32x4.splat(BETA_97);
+    let v_g = f32x4.splat(GAMMA_97);
+    let v_d = f32x4.splat(DELTA_97);
+    let v_k = f32x4.splat(K_97);
+    let v_inv_k = f32x4.splat(INV_K_97);
+
+    if cas == 0 {
+        let sn = (ch + 1) / 2;
+        let dn = ch / 2;
+        for k in 0..sn {
+            f32x4.load(buf, (k * 2) * w + x).store(s_buf, k * 4);
+        }
+        for k in 0..dn {
+            f32x4.load(buf, (k * 2 + 1) * w + x).store(d_buf, k * 4);
+        }
+
+        for k in 0..dn {
+            let s0 = f32x4.load(s_buf, k * 4);
+            let r_idx = if k + 1 < sn then k + 1 else sn - 1;
+            let s1 = f32x4.load(s_buf, r_idx * 4);
+            let res = f32x4.load(d_buf, k * 4) + v_a * (s0 + s1);
+            res.store(d_buf, k * 4);
+        }
+        for k in 0..sn {
+            let l_idx = if k > 0 then k - 1 else 0;
+            let r_idx = if k < dn then k else dn - 1;
+            let dl = f32x4.load(d_buf, l_idx * 4);
+            let dr = f32x4.load(d_buf, r_idx * 4);
+            let res = f32x4.load(s_buf, k * 4) + v_b * (dl + dr);
+            res.store(s_buf, k * 4);
+        }
+        for k in 0..dn {
+            let s0 = f32x4.load(s_buf, k * 4);
+            let r_idx = if k + 1 < sn then k + 1 else sn - 1;
+            let s1 = f32x4.load(s_buf, r_idx * 4);
+            let res = f32x4.load(d_buf, k * 4) + v_g * (s0 + s1);
+            (res * v_k).store(buf, (sn + k) * w + x);
+            res.store(d_buf, k * 4);
+        }
+        for k in 0..sn {
+            let l_idx = if k > 0 then k - 1 else 0;
+            let r_idx = if k < dn then k else dn - 1;
+            let dl = f32x4.load(d_buf, l_idx * 4);
+            let dr = f32x4.load(d_buf, r_idx * 4);
+            let res = f32x4.load(s_buf, k * 4) + v_d * (dl + dr);
+            (res * v_inv_k).store(buf, k * w + x);
+        }
+    } else {
+        let sn = ch / 2;
+        let dn = (ch + 1) / 2;
+        for k in 0..dn {
+            f32x4.load(buf, (k * 2) * w + x).store(d_buf, k * 4);
+        }
+        for k in 0..sn {
+            f32x4.load(buf, (k * 2 + 1) * w + x).store(s_buf, k * 4);
+        }
+
+        for k in 0..dn {
+            let l_idx = if k > 0 then k - 1 else 0;
+            let r_idx = if k < sn then k else sn - 1;
+            let sl = f32x4.load(s_buf, l_idx * 4);
+            let sr = f32x4.load(s_buf, r_idx * 4);
+            let res = f32x4.load(d_buf, k * 4) + v_a * (sl + sr);
+            res.store(d_buf, k * 4);
+        }
+        for k in 0..sn {
+            let r_idx = if k + 1 < dn then k + 1 else dn - 1;
+            let dl = f32x4.load(d_buf, k * 4);
+            let dr = f32x4.load(d_buf, r_idx * 4);
+            let res = f32x4.load(s_buf, k * 4) + v_b * (dl + dr);
+            res.store(s_buf, k * 4);
+        }
+        for k in 0..dn {
+            let l_idx = if k > 0 then k - 1 else 0;
+            let r_idx = if k < sn then k else sn - 1;
+            let sl = f32x4.load(s_buf, l_idx * 4);
+            let sr = f32x4.load(s_buf, r_idx * 4);
+            let res = f32x4.load(d_buf, k * 4) + v_g * (sl + sr);
+            (res * v_k).store(buf, (sn + k) * w + x);
+            res.store(d_buf, k * 4);
+        }
+        for k in 0..sn {
+            let r_idx = if k + 1 < dn then k + 1 else dn - 1;
+            let dl = f32x4.load(d_buf, k * 4);
+            let dr = f32x4.load(d_buf, r_idx * 4);
+            let res = f32x4.load(s_buf, k * 4) + v_d * (dl + dr);
+            (res * v_inv_k).store(buf, k * w + x);
+        }
+    }
+}
+
+/// `(sn, dn)` low-pass / high-pass lengths of an `n`-sample line with start parity `cas`.
+fn split_lens(n: usize, cas: usize) -> (usize, usize) {
+    return if cas == 0 then ((n + 1) / 2, n / 2) else (n / 2, (n + 1) / 2);
+}
+
+// Inverse 9/7 lifting on padded line buffers. A buffer holds `len` rows of `lanes` interleaved samples (lane `l` of
+// row `k` at `(k + 1) * lanes + l`) between two pad rows that repeat the first and last row, so each lifting step
+// is one uniform loop: the mirrored boundary samples of `dwt97_inverse_1d_cas_scratch` are the pad rows. Buffers
+// carry 4 samples of slack after the last pad row because the step loops run in whole vectors.
+
+/// Samples of a padded lifting buffer for `half` rows of `lanes` samples.
+fn lift97_buf_len(half: usize, lanes: usize) -> usize {
+    return (half + 2) * lanes + 4;
+}
+
+/// One lifting step `a[k] = a[k] - coef * (b[k + o] + b[k + o + 1])` for rows `k < len` of `a`, with `o = -1`
+/// (`b_off = 0`) or `o = 0` (`b_off = lanes`).
+fn lift97_step(a: &mut [f32], b: &[f32], lanes: usize, len: usize, b_off: usize, coef: f32)
+    requires(a.len() >= (len + 1) * lanes + 4 && b.len() >= b_off + (len + 1) * lanes + 4) {
+    let vc = f32x4.splat(coef);
+    // Whole vectors: up to 3 samples past the `len` rows (the pad row and the slack).
+    let n = (len * lanes + 3) & ~3usize;
+    // Rows `k`, `k + o` and `k + o + 1` as slices of length `n`, so the loads below need no bounds checks.
+    let a_k = &mut a[lanes..];
+    let ak = &mut a_k[0..n];
+    let b_k = &b[b_off..];
+    let b0 = &b_k[0..n];
+    let b_k1 = &b[b_off + lanes..];
+    let b1 = &b_k1[0..n];
+    let mut j = 0usize;
+    while j + 16 <= n {
+        (f32x4.load(ak, j) - vc * (f32x4.load(b0, j) + f32x4.load(b1, j))).store(ak, j);
+        (f32x4.load(ak, j + 4) - vc * (f32x4.load(b0, j + 4) + f32x4.load(b1, j + 4))).store(ak, j + 4);
+        (f32x4.load(ak, j + 8) - vc * (f32x4.load(b0, j + 8) + f32x4.load(b1, j + 8))).store(ak, j + 8);
+        (f32x4.load(ak, j + 12) - vc * (f32x4.load(b0, j + 12) + f32x4.load(b1, j + 12))).store(ak, j + 12);
+        j = j + 16;
+    }
+    while j + 4 <= n {
+        (f32x4.load(ak, j) - vc * (f32x4.load(b0, j) + f32x4.load(b1, j))).store(ak, j);
+        j = j + 4;
+    }
+}
+
+/// Refreshes the two pad rows of a padded lifting buffer of `len >= 1` rows.
+fn lift97_pads(a: &mut [f32], lanes: usize, len: usize)
+    requires(len >= 1 && a.len() >= (len + 2) * lanes) {
+    let last = len * lanes;
+    let pad = last + lanes;
+    if lanes == 1 {
+        a[0] = a[1];
+        a[pad] = a[last];
+        return;
+    }
+    let mut l = 0usize;
+    while l < lanes {
+        f32x4.load(a, lanes + l).store(a, l);
+        f32x4.load(a, last + l).store(a, pad + l);
+        l = l + 4;
+    }
+}
+
+/// Inverse 9/7 lifting of scaled, padded low-pass `s` (`sn` rows) and high-pass `d` (`dn` rows) buffers; pads must be
+/// current on entry. Same operations, in the same order, as `dwt97_inverse_1d_cas_scratch` per lane.
+fn lift97_inverse_padded(s: &mut [f32], d: &mut [f32], lanes: usize, sn: usize, dn: usize, cas: usize) {
+    if cas == 0 {
+        lift97_step(s, d, lanes, sn, 0, DELTA_97);
+        lift97_pads(s, lanes, sn);
+        lift97_step(d, s, lanes, dn, lanes, GAMMA_97);
+        lift97_pads(d, lanes, dn);
+        lift97_step(s, d, lanes, sn, 0, BETA_97);
+        lift97_pads(s, lanes, sn);
+        lift97_step(d, s, lanes, dn, lanes, ALPHA_97);
+    } else {
+        lift97_step(s, d, lanes, sn, lanes, DELTA_97);
+        lift97_pads(s, lanes, sn);
+        lift97_step(d, s, lanes, dn, 0, GAMMA_97);
+        lift97_pads(d, lanes, dn);
+        lift97_step(s, d, lanes, sn, lanes, BETA_97);
+        lift97_pads(s, lanes, sn);
+        lift97_step(d, s, lanes, dn, 0, ALPHA_97);
+    }
+}
+
+/// Copies `rows` rows of `lanes` (16 or 4) samples, multiplied by `k` unless `k` is 1, from `src` (row `r` at
+/// `src_at + r * src_stride`) to `dst` (row `r` at `dst_at + r * dst_stride`).
+fn copy_rows_x(
+    dst: &mut [f32],
+    dst_at: usize,
+    dst_stride: usize,
+    src: &[f32],
+    src_at: usize,
+    src_stride: usize,
+    rows: usize,
+    lanes: usize,
+    k: f32,
+)
+    requires((lanes == 16 || lanes == 4) && (rows == 0 || (dst.len() >= dst_at + (rows - 1) * dst_stride + lanes && src.len() >= src_at + (rows - 1) * src_stride + lanes))) {
+    let vk = f32x4.splat(k);
+    let scale = k != 1.0f32;
+    let mut si = src_at;
+    let mut di = dst_at;
+    // Each row through a fixed-length sub-slice (one bounds check per row instead of one per vector).
+    if lanes == 16 && scale {
+        for _ in 0..rows {
+            let s = &src[si..si + 16];
+            let d = &mut dst[di..di + 16];
+            (f32x4.load(s, 0) * vk).store(d, 0);
+            (f32x4.load(s, 4) * vk).store(d, 4);
+            (f32x4.load(s, 8) * vk).store(d, 8);
+            (f32x4.load(s, 12) * vk).store(d, 12);
+            si = si +% src_stride;
+            di = di +% dst_stride;
+        }
+    } else if lanes == 16 {
+        for _ in 0..rows {
+            let s = &src[si..si + 16];
+            let d = &mut dst[di..di + 16];
+            f32x4.load(s, 0).store(d, 0);
+            f32x4.load(s, 4).store(d, 4);
+            f32x4.load(s, 8).store(d, 8);
+            f32x4.load(s, 12).store(d, 12);
+            si = si +% src_stride;
+            di = di +% dst_stride;
+        }
+    } else if scale {
+        for _ in 0..rows {
+            (f32x4.load(src, si) * vk).store(dst, di);
+            si = si +% src_stride;
+            di = di +% dst_stride;
+        }
+    } else {
+        for _ in 0..rows {
+            f32x4.load(src, si).store(dst, di);
+            si = si +% src_stride;
+            di = di +% dst_stride;
+        }
+    }
+}
+
+/// `lift97_inverse_padded` with `cas == 0` for the four columns at `x`, fused with the interleaved write to
+/// `buf` (row `r` of the columns at `r * w + x`): the four lifting steps run as one pass over the rows with the
+/// samples in flight in registers. `s` holds the `sn` scaled low-pass rows (row `k` at `(k + 1) * lanes + l`);
+/// the `dn` high-pass rows are read from `buf` (row `sn + k`) and scaled here, each before any write reaches it
+/// (output rows `2m - 1` and `2m` go out after high-pass row `m + 1 > 2m - sn` is read). Each sample gets the
+/// operations of the step loops, in their order, and the boundary samples their mirrored neighbours, so the
+/// result is bit-identical. With `s1`..`d2` the low-pass / high-pass rows after each step:
+/// `s1[k] = s[k] - DELTA * (d[k - 1] + d[k])`, `d1[k] = d[k] - GAMMA * (s1[k] + s1[k + 1])`,
+/// `s2[k] = s1[k] - BETA * (d1[k - 1] + d1[k])`, `d2[k] = d1[k] - ALPHA * (s2[k] + s2[k + 1])`; out row `2k` is
+/// `s2[k]`, row `2k + 1` is `d2[k]`.
+fn lift97_cols_fused_cas0(buf: &mut [f32], w: usize, x: usize, s: &[f32], lanes: usize, l: usize, sn: usize, dn: usize)
+    requires(dn >= 1 && (sn == dn || sn == dn + 1)) {
+    let vk = f32x4.splat(INV_K_97);
+    let vd = f32x4.splat(DELTA_97);
+    let vg = f32x4.splat(GAMMA_97);
+    let vb = f32x4.splat(BETA_97);
+    let va = f32x4.splat(ALPHA_97);
+    let s0 = f32x4.load(s, lanes + l);
+    // High-pass row k of the column at `d_at + k * w`; row -1 mirrors row 0.
+    let mut d_at = sn * w + x;
+    let mut dm = f32x4.load(buf, d_at) * vk;
+    let a0 = s0 - vd * (dm + dm);
+    // `s1[1]`, or the mirrored `s1[0]` when there is no low-pass row 1 (`d[1]` mirrors `d[0]` when `dn == 1`).
+    let mut dm1 = dm;
+    let mut a_cur = a0;
+    if sn > 1 {
+        if dn > 1 {
+            d_at = d_at + w;
+            dm1 = f32x4.load(buf, d_at) * vk;
+        }
+        a_cur = f32x4.load(s, 2 * lanes + l) - vd * (dm + dm1);
+    }
+    let mut b_prev = dm - vg * (a0 + a_cur);
+    let mut c_prev = a0 - vb * (b_prev + b_prev);
+    c_prev.store(buf, x);
+    dm = dm1;
+    // Row m: `a_cur = s1[m]`, `dm = d[m]`, `b_prev = d1[m - 1]`, `c_prev = s2[m - 1]`.
+    let mut m = 1usize;
+    let mut s_at = 3 * lanes + l;
+    let mut out = 2 * w + x;
+    while m + 1 < dn {
+        d_at = d_at + w;
+        let dn1 = f32x4.load(buf, d_at) * vk;
+        let a_next = f32x4.load(s, s_at) - vd * (dm + dn1);
+        let b = dm - vg * (a_cur + a_next);
+        let c = a_cur - vb * (b_prev + b);
+        let dd = b_prev - va * (c_prev + c);
+        c.store(buf, out);
+        dd.store(buf, out - w);
+        a_cur = a_next;
+        dm = dn1;
+        b_prev = b;
+        c_prev = c;
+        m = m + 1;
+        s_at = s_at + lanes;
+        out = out + 2 * w;
+    }
+    if m < dn {
+        // m = dn - 1: `s1[dn]` exists only when `sn > dn` (else its mirror `s1[dn - 1]`); `d[dn]` mirrors `d[dn - 1]`.
+        let mut a_next = a_cur;
+        if sn > dn {
+            a_next = f32x4.load(s, s_at) - vd * (dm + dm);
+        }
+        let b = dm - vg * (a_cur + a_next);
+        let c = a_cur - vb * (b_prev + b);
+        let dd = b_prev - va * (c_prev + c);
+        c.store(buf, out);
+        dd.store(buf, out - w);
+        a_cur = a_next;
+        b_prev = b;
+        c_prev = c;
+        out = out + 2 * w;
+    }
+    if sn > dn {
+        // Last low-pass row `sn - 1 = dn`: `d1[dn]` mirrors `d1[dn - 1]`.
+        let c = a_cur - vb * (b_prev + b_prev);
+        let dd = b_prev - va * (c_prev + c);
+        c.store(buf, out);
+        dd.store(buf, out - w);
+    } else {
+        // Last high-pass row `dn - 1`: `s2[sn]` mirrors `s2[sn - 1]`.
+        let dd = b_prev - va * (c_prev + c_prev);
+        dd.store(buf, out - w);
+    }
+}
+
+/// `lift97_cols_fused_cas0` for the 16 columns at `x` at once (four lane groups per row), so each cache line
+/// of `buf` and `s` is visited once per pass. `s` holds the scaled low-pass rows 16 wide (row `k` at
+/// `(k + 1) * 16`).
+fn lift97_cols_fused16_cas0(buf: &mut [f32], w: usize, x: usize, s: &[f32], sn: usize, dn: usize)
+    requires(dn >= 1 && (sn == dn || sn == dn + 1)) {
+    let vk = f32x4.splat(INV_K_97);
+    let vd = f32x4.splat(DELTA_97);
+    let vg = f32x4.splat(GAMMA_97);
+    let vb = f32x4.splat(BETA_97);
+    let va = f32x4.splat(ALPHA_97);
+    let mut d_at = sn * w + x;
+    let s_row = &s[16..32];
+    let d_row = &buf[d_at..d_at + 16];
+    let mut dm_0 = f32x4.load(d_row, 0) * vk;
+    let mut dm_1 = f32x4.load(d_row, 4) * vk;
+    let mut dm_2 = f32x4.load(d_row, 8) * vk;
+    let mut dm_3 = f32x4.load(d_row, 12) * vk;
+    let a0_0 = f32x4.load(s_row, 0) - vd * (dm_0 + dm_0);
+    let a0_1 = f32x4.load(s_row, 4) - vd * (dm_1 + dm_1);
+    let a0_2 = f32x4.load(s_row, 8) - vd * (dm_2 + dm_2);
+    let a0_3 = f32x4.load(s_row, 12) - vd * (dm_3 + dm_3);
+    let mut dm1_0 = dm_0;
+    let mut dm1_1 = dm_1;
+    let mut dm1_2 = dm_2;
+    let mut dm1_3 = dm_3;
+    let mut a_cur_0 = a0_0;
+    let mut a_cur_1 = a0_1;
+    let mut a_cur_2 = a0_2;
+    let mut a_cur_3 = a0_3;
+    if sn > 1 {
+        if dn > 1 {
+            d_at = d_at + w;
+            let d_row = &buf[d_at..d_at + 16];
+            dm1_0 = f32x4.load(d_row, 0) * vk;
+            dm1_1 = f32x4.load(d_row, 4) * vk;
+            dm1_2 = f32x4.load(d_row, 8) * vk;
+            dm1_3 = f32x4.load(d_row, 12) * vk;
+        }
+        let s_row = &s[32..48];
+        a_cur_0 = f32x4.load(s_row, 0) - vd * (dm_0 + dm1_0);
+        a_cur_1 = f32x4.load(s_row, 4) - vd * (dm_1 + dm1_1);
+        a_cur_2 = f32x4.load(s_row, 8) - vd * (dm_2 + dm1_2);
+        a_cur_3 = f32x4.load(s_row, 12) - vd * (dm_3 + dm1_3);
+    }
+    let mut b_prev_0 = dm_0 - vg * (a0_0 + a_cur_0);
+    let mut b_prev_1 = dm_1 - vg * (a0_1 + a_cur_1);
+    let mut b_prev_2 = dm_2 - vg * (a0_2 + a_cur_2);
+    let mut b_prev_3 = dm_3 - vg * (a0_3 + a_cur_3);
+    let mut c_prev_0 = a0_0 - vb * (b_prev_0 + b_prev_0);
+    let mut c_prev_1 = a0_1 - vb * (b_prev_1 + b_prev_1);
+    let mut c_prev_2 = a0_2 - vb * (b_prev_2 + b_prev_2);
+    let mut c_prev_3 = a0_3 - vb * (b_prev_3 + b_prev_3);
+    let o_row = &mut buf[x..x + 16];
+    c_prev_0.store(o_row, 0);
+    c_prev_1.store(o_row, 4);
+    c_prev_2.store(o_row, 8);
+    c_prev_3.store(o_row, 12);
+    dm_0 = dm1_0;
+    dm_1 = dm1_1;
+    dm_2 = dm1_2;
+    dm_3 = dm1_3;
+    let mut m = 1usize;
+    let mut s_at = 48usize;
+    let mut out = 2 * w + x;
+    while m + 1 < dn {
+        d_at = d_at + w;
+        let d_row = &buf[d_at..d_at + 16];
+        let s_row = &s[s_at..s_at + 16];
+        let dn1_0 = f32x4.load(d_row, 0) * vk;
+        let dn1_1 = f32x4.load(d_row, 4) * vk;
+        let dn1_2 = f32x4.load(d_row, 8) * vk;
+        let dn1_3 = f32x4.load(d_row, 12) * vk;
+        let a_next_0 = f32x4.load(s_row, 0) - vd * (dm_0 + dn1_0);
+        let a_next_1 = f32x4.load(s_row, 4) - vd * (dm_1 + dn1_1);
+        let a_next_2 = f32x4.load(s_row, 8) - vd * (dm_2 + dn1_2);
+        let a_next_3 = f32x4.load(s_row, 12) - vd * (dm_3 + dn1_3);
+        let b_0 = dm_0 - vg * (a_cur_0 + a_next_0);
+        let b_1 = dm_1 - vg * (a_cur_1 + a_next_1);
+        let b_2 = dm_2 - vg * (a_cur_2 + a_next_2);
+        let b_3 = dm_3 - vg * (a_cur_3 + a_next_3);
+        let c_0 = a_cur_0 - vb * (b_prev_0 + b_0);
+        let c_1 = a_cur_1 - vb * (b_prev_1 + b_1);
+        let c_2 = a_cur_2 - vb * (b_prev_2 + b_2);
+        let c_3 = a_cur_3 - vb * (b_prev_3 + b_3);
+        let dd_0 = b_prev_0 - va * (c_prev_0 + c_0);
+        let dd_1 = b_prev_1 - va * (c_prev_1 + c_1);
+        let dd_2 = b_prev_2 - va * (c_prev_2 + c_2);
+        let dd_3 = b_prev_3 - va * (c_prev_3 + c_3);
+        let o_even = &mut buf[out..out + 16];
+        c_0.store(o_even, 0);
+        c_1.store(o_even, 4);
+        c_2.store(o_even, 8);
+        c_3.store(o_even, 12);
+        let o_odd = &mut buf[out - w..out - w + 16];
+        dd_0.store(o_odd, 0);
+        dd_1.store(o_odd, 4);
+        dd_2.store(o_odd, 8);
+        dd_3.store(o_odd, 12);
+        a_cur_0 = a_next_0;
+        a_cur_1 = a_next_1;
+        a_cur_2 = a_next_2;
+        a_cur_3 = a_next_3;
+        dm_0 = dn1_0;
+        dm_1 = dn1_1;
+        dm_2 = dn1_2;
+        dm_3 = dn1_3;
+        b_prev_0 = b_0;
+        b_prev_1 = b_1;
+        b_prev_2 = b_2;
+        b_prev_3 = b_3;
+        c_prev_0 = c_0;
+        c_prev_1 = c_1;
+        c_prev_2 = c_2;
+        c_prev_3 = c_3;
+        m = m + 1;
+        s_at = s_at + 16;
+        out = out + 2 * w;
+    }
+    if m < dn {
+        let mut a_next_0 = a_cur_0;
+        let mut a_next_1 = a_cur_1;
+        let mut a_next_2 = a_cur_2;
+        let mut a_next_3 = a_cur_3;
+        if sn > dn {
+            let s_row = &s[s_at..s_at + 16];
+            a_next_0 = f32x4.load(s_row, 0) - vd * (dm_0 + dm_0);
+            a_next_1 = f32x4.load(s_row, 4) - vd * (dm_1 + dm_1);
+            a_next_2 = f32x4.load(s_row, 8) - vd * (dm_2 + dm_2);
+            a_next_3 = f32x4.load(s_row, 12) - vd * (dm_3 + dm_3);
+        }
+        let b_0 = dm_0 - vg * (a_cur_0 + a_next_0);
+        let b_1 = dm_1 - vg * (a_cur_1 + a_next_1);
+        let b_2 = dm_2 - vg * (a_cur_2 + a_next_2);
+        let b_3 = dm_3 - vg * (a_cur_3 + a_next_3);
+        let c_0 = a_cur_0 - vb * (b_prev_0 + b_0);
+        let c_1 = a_cur_1 - vb * (b_prev_1 + b_1);
+        let c_2 = a_cur_2 - vb * (b_prev_2 + b_2);
+        let c_3 = a_cur_3 - vb * (b_prev_3 + b_3);
+        let dd_0 = b_prev_0 - va * (c_prev_0 + c_0);
+        let dd_1 = b_prev_1 - va * (c_prev_1 + c_1);
+        let dd_2 = b_prev_2 - va * (c_prev_2 + c_2);
+        let dd_3 = b_prev_3 - va * (c_prev_3 + c_3);
+        let o_even = &mut buf[out..out + 16];
+        c_0.store(o_even, 0);
+        c_1.store(o_even, 4);
+        c_2.store(o_even, 8);
+        c_3.store(o_even, 12);
+        let o_odd = &mut buf[out - w..out - w + 16];
+        dd_0.store(o_odd, 0);
+        dd_1.store(o_odd, 4);
+        dd_2.store(o_odd, 8);
+        dd_3.store(o_odd, 12);
+        a_cur_0 = a_next_0;
+        a_cur_1 = a_next_1;
+        a_cur_2 = a_next_2;
+        a_cur_3 = a_next_3;
+        b_prev_0 = b_0;
+        b_prev_1 = b_1;
+        b_prev_2 = b_2;
+        b_prev_3 = b_3;
+        c_prev_0 = c_0;
+        c_prev_1 = c_1;
+        c_prev_2 = c_2;
+        c_prev_3 = c_3;
+        out = out + 2 * w;
+    }
+    if sn > dn {
+        let c_0 = a_cur_0 - vb * (b_prev_0 + b_prev_0);
+        let c_1 = a_cur_1 - vb * (b_prev_1 + b_prev_1);
+        let c_2 = a_cur_2 - vb * (b_prev_2 + b_prev_2);
+        let c_3 = a_cur_3 - vb * (b_prev_3 + b_prev_3);
+        let dd_0 = b_prev_0 - va * (c_prev_0 + c_0);
+        let dd_1 = b_prev_1 - va * (c_prev_1 + c_1);
+        let dd_2 = b_prev_2 - va * (c_prev_2 + c_2);
+        let dd_3 = b_prev_3 - va * (c_prev_3 + c_3);
+        let o_even = &mut buf[out..out + 16];
+        c_0.store(o_even, 0);
+        c_1.store(o_even, 4);
+        c_2.store(o_even, 8);
+        c_3.store(o_even, 12);
+        let o_odd = &mut buf[out - w..out - w + 16];
+        dd_0.store(o_odd, 0);
+        dd_1.store(o_odd, 4);
+        dd_2.store(o_odd, 8);
+        dd_3.store(o_odd, 12);
+    } else {
+        let dd_0 = b_prev_0 - va * (c_prev_0 + c_prev_0);
+        let dd_1 = b_prev_1 - va * (c_prev_1 + c_prev_1);
+        let dd_2 = b_prev_2 - va * (c_prev_2 + c_prev_2);
+        let dd_3 = b_prev_3 - va * (c_prev_3 + c_prev_3);
+        let o_odd = &mut buf[out - w..out - w + 16];
+        dd_0.store(o_odd, 0);
+        dd_1.store(o_odd, 4);
+        dd_2.store(o_odd, 8);
+        dd_3.store(o_odd, 12);
+    }
+}
+
+/// Inverse 9/7 along columns `x..x + lanes` (`lanes` 16 or 4) of the `ch >= 2` rows of `buf`: gathers and scales the
+/// low / high halves into padded buffers, lifts, and writes the rows back interleaved.
+fn dwt97_inverse_cols(buf: &mut [f32], w: usize, x: usize, lanes: usize, ch: usize, cas: usize, s: &mut [f32], d: &mut [f32])
+    requires(ch >= 2 && (lanes == 16 || lanes == 4) && x + lanes <= w && buf.len() >= (ch - 1) * w + x + lanes) {
+    let (sn, dn) = split_lens(ch, cas);
+    copy_rows_x(s, lanes, lanes, buf, x, w, sn, lanes, K_97);
+    if cas == 0 {
+        if lanes == 16 {
+            lift97_cols_fused16_cas0(buf, w, x, s, sn, dn);
+        } else {
+            lift97_cols_fused_cas0(buf, w, x, s, lanes, 0, sn, dn);
+        }
+        return;
+    }
+    copy_rows_x(d, lanes, lanes, buf, sn * w + x, w, dn, lanes, INV_K_97);
+    lift97_pads(s, lanes, sn);
+    lift97_pads(d, lanes, dn);
+    lift97_inverse_padded(s, d, lanes, sn, dn, cas);
+    copy_rows_x(buf, cas * w + x, 2 * w, s, lanes, lanes, sn, lanes, 1.0f32);
+    copy_rows_x(buf, (1 - cas) * w + x, 2 * w, d, lanes, lanes, dn, lanes, 1.0f32);
+}
+
+/// Inverse 9/7 along column `x` (`ch >= 2` rows) through single-lane padded buffers.
+fn dwt97_inverse_col1(buf: &mut [f32], w: usize, x: usize, ch: usize, cas: usize, s: &mut [f32], d: &mut [f32])
+    requires(ch >= 2 && x < w && buf.len() >= (ch - 1) * w + x + 1) {
+    let (sn, dn) = split_lens(ch, cas);
+    for k in 0..sn {
+        s[k + 1] = buf[k * w + x] * K_97;
+    }
+    for k in 0..dn {
+        d[k + 1] = buf[(sn + k) * w + x] * INV_K_97;
+    }
+    lift97_pads(s, 1, sn);
+    lift97_pads(d, 1, dn);
+    lift97_inverse_padded(s, d, 1, sn, dn, cas);
+    for k in 0..sn {
+        buf[(2 * k + cas) * w + x] = s[k + 1];
+    }
+    for k in 0..dn {
+        buf[(2 * k + 1 - cas) * w + x] = d[k + 1];
+    }
+}
+
+/// Scales `n` samples of `src` from `src_at` by `k` into `dst` from index 1.
+fn scale_into(dst: &mut [f32], src: &[f32], src_at: usize, n: usize, k: f32)
+    requires(dst.len() >= n + 1 && src.len() >= src_at + n) {
+    let vk = f32x4.splat(k);
+    let d_1 = &mut dst[1..];
+    let d = &mut d_1[0..n];
+    let s_at = &src[src_at..];
+    let s = &s_at[0..n];
+    let mut j = 0usize;
+    while j + 4 <= n {
+        (f32x4.load(s, j) * vk).store(d, j);
+        j = j + 4;
+    }
+    while j < n {
+        d[j] = s[j] * k;
+        j = j + 1;
+    }
+}
+
+/// Writes `first[k + 1]`, `second[k + 1]` to `out[at + 2k]`, `out[at + 2k + 1]` for `k < pairs`.
+fn interleave_pairs(out: &mut [f32], at: usize, first: &[f32], second: &[f32], pairs: usize)
+    requires(out.len() >= at + 2 * pairs && first.len() >= pairs + 1 && second.len() >= pairs + 1) {
+    let o_at = &mut out[at..];
+    let o = &mut o_at[0..2 * pairs];
+    let f_1 = &first[1..];
+    let f = &f_1[0..pairs];
+    let s_1 = &second[1..];
+    let s = &s_1[0..pairs];
+    let mut k = 0usize;
+    let mut m = 0usize;
+    while k + 4 <= pairs && m + 8 <= o.len() {
+        let fv = f32x4.load(f, k).bitcast::<u32x4>();
+        let sv = f32x4.load(s, k).bitcast::<u32x4>();
+        let lo = fv.widen_lo() | (sv.widen_lo() << 32);
+        let hi = fv.widen_hi() | (sv.widen_hi() << 32);
+        lo.bitcast::<f32x4>().store(o, m);
+        hi.bitcast::<f32x4>().store(o, m + 4);
+        k = k + 4;
+        m = m + 8;
+    }
+    while k < pairs && m + 2 <= o.len() {
+        o[m] = f[k];
+        o[m + 1] = s[k];
+        k = k + 1;
+        m = m + 2;
+    }
+}
+
+/// The scaling of both halves of a `cas == 0` row (`scale_into` by `K_97` and `INV_K_97`) fused with its first
+/// lifting step (`lift97_step(s, d, 1, sn, 0, DELTA_97)`): with `src` the row (`sn` low-pass samples, then `dn`
+/// high-pass) and `h[j] = src[src_at + sn + j] * INV_K_97` (`h[-1]` mirrors `h[0]`, `h[dn]` mirrors
+/// `h[dn - 1]`), sets `d[j + 1] = h[j]` and `s[k + 1] = src[src_at + k] * K_97 - DELTA_97 * (h[k - 1] + h[k])`, in
+/// the step's order. Neither gets its pads.
+fn lift97_delta_scaled_cas0(s: &mut [f32], d: &mut [f32], src: &[f32], src_at: usize, sn: usize, dn: usize)
+    requires(dn >= 1 && (sn == dn || sn == dn + 1) && s.len() >= sn + 1 && d.len() >= dn + 1 && src.len() >= src_at + sn + dn) {
+    let x_at = &src[src_at..];
+    let x = &x_at[0..sn];
+    let r_at = &src[src_at + sn..];
+    let r = &r_at[0..dn];
+    let h0 = r[0] * INV_K_97;
+    d[1] = h0;
+    s[1] = x[0] * K_97 - DELTA_97 * (h0 + h0);
+    let mut k = 1usize;
+    if dn > 4 {
+        // Samples k = j + 1 for j in 0..n: `h[k - 1]` from `ra`, `h[k]` from `rb`.
+        let n = dn - 1;
+        let vk = f32x4.splat(K_97);
+        let vik = f32x4.splat(INV_K_97);
+        let vd = f32x4.splat(DELTA_97);
+        let ra = &r[0..n];
+        let r_1 = &r[1..];
+        let rb = &r_1[0..n];
+        let x_1 = &x[1..];
+        let xa = &x_1[0..n];
+        let s_2 = &mut s[2..];
+        let so = &mut s_2[0..n];
+        let d_2 = &mut d[2..];
+        let dd = &mut d_2[0..n];
+        let mut j = 0usize;
+        while j + 4 <= n {
+            let hp = f32x4.load(ra, j) * vik;
+            let hc = f32x4.load(rb, j) * vik;
+            hc.store(dd, j);
+            (f32x4.load(xa, j) * vk - vd * (hp + hc)).store(so, j);
+            j = j + 4;
+        }
+        k = j + 1;
+    }
+    while k < sn {
+        let hp = r[k - 1] * INV_K_97;
+        let mut hc = hp;
+        if k < dn {
+            hc = r[k] * INV_K_97;
+            d[k + 1] = hc;
+        }
+        s[k + 1] = x[k] * K_97 - DELTA_97 * (hp + hc);
+        k = k + 1;
+    }
+}
+
+/// The last lifting step of a `cas == 0` row (`lift97_step(d, s, 1, dn, 1, ALPHA_97)`) fused with
+/// `interleave_pairs(out, at, s, d, dn)`: `out[at + 2k] = s[k + 1]`, `out[at + 2k + 1]` the updated `d[k + 1]`,
+/// computed in the step's order. `s` carries its end pad.
+fn lift97_alpha_interleave_cas0(out: &mut [f32], at: usize, s: &[f32], d: &[f32], dn: usize)
+    requires(out.len() >= at + 2 * dn && s.len() >= dn + 2 && d.len() >= dn + 1) {
+    let va = f32x4.splat(ALPHA_97);
+    let o_at = &mut out[at..];
+    let o = &mut o_at[0..2 * dn];
+    let s_1 = &s[1..];
+    let s0 = &s_1[0..dn];
+    let s_2 = &s[2..];
+    let s1 = &s_2[0..dn];
+    let d_1 = &d[1..];
+    let d0 = &d_1[0..dn];
+    let mut k = 0usize;
+    // Output index `2 * k`.
+    let mut m = 0usize;
+    while k + 4 <= dn {
+        let sv = f32x4.load(s0, k);
+        let dv = f32x4.load(d0, k) - va * (sv + f32x4.load(s1, k));
+        let su = sv.bitcast::<u32x4>();
+        let du = dv.bitcast::<u32x4>();
+        let o8 = &mut o[m..m + 8];
+        (su.widen_lo() | (du.widen_lo() << 32)).bitcast::<f32x4>().store(o8, 0);
+        (su.widen_hi() | (du.widen_hi() << 32)).bitcast::<f32x4>().store(o8, 4);
+        k = k + 4;
+        m = m + 8;
+    }
+    while k < dn {
+        o[m] = s0[k];
+        o[m + 1] = d0[k] - ALPHA_97 * (s0[k] + s1[k]);
+        k = k + 1;
+        m = m + 2;
+    }
+}
+
+/// Inverse 9/7 along the first `cw >= 2` samples of the row at `row` with SIMD along the row.
+fn dwt97_inverse_row(buf: &mut [f32], row: usize, cw: usize, cas: usize, s: &mut [f32], d: &mut [f32])
+    requires(cw >= 2 && buf.len() >= row + cw) {
+    let (sn, dn) = split_lens(cw, cas);
+    if cas == 0 {
+        // `lift97_inverse_padded` with the low-pass scaling folded into the first step and the interleaving
+        // into the last.
+        lift97_delta_scaled_cas0(s, d, buf, row, sn, dn);
+        lift97_pads(s, 1, sn);
+        lift97_step(d, s, 1, dn, 1, GAMMA_97);
+        lift97_pads(d, 1, dn);
+        lift97_step(s, d, 1, sn, 0, BETA_97);
+        lift97_pads(s, 1, sn);
+        lift97_alpha_interleave_cas0(buf, row, s, d, dn);
+        if sn > dn {
+            buf[row + cw - 1] = s[sn];
+        }
+        return;
+    }
+    scale_into(s, buf, row, sn, K_97);
+    scale_into(d, buf, row + sn, dn, INV_K_97);
+    lift97_pads(s, 1, sn);
+    lift97_pads(d, 1, dn);
+    lift97_inverse_padded(s, d, 1, sn, dn, cas);
+    interleave_pairs(buf, row, d, s, sn);
+    if dn > sn {
+        buf[row + cw - 1] = d[dn];
+    }
+}
+
+/// 2D forward 9/7 DWT in-place on a `w * h` buffer with tile origin `(x0, y0)`.
+pub fn dwt97_forward_2d_offset(buf: &mut [f32], w: usize, h: usize, x0: usize, y0: usize, levels: u8) {
+    if w == 0 || h == 0 || levels == 0 || buf.len() < w * h {
+        return;
+    }
+    let max_dim = if w > h then w else h;
+    let half_max = (max_dim + 1) / 2;
+    let half_h = (h + 1) / 2;
+    let col4_cap = if w >= 4 && h >= 2 then 4 * half_h else 0;
+    let mut tmp = vec.Vec.filled(h, 0.0f32);
+    let mut s = vec.Vec.filled(half_max, 0.0f32);
+    let mut d = vec.Vec.filled(half_max, 0.0f32);
+    let mut s_buf = vec.Vec.filled(col4_cap, 0.0f32);
+    let mut d_buf = vec.Vec.filled(col4_cap, 0.0f32);
+
+    for lev in 0..levels {
+        let (cx0, cw) = axis_at_level(x0, w, lev);
+        let (cy0, ch) = axis_at_level(y0, h, lev);
+        let cas_x = cx0 & 1;
+        let cas_y = cy0 & 1;
+
+        for y in 0..ch {
+            let row_base = y * w;
+            dwt97_forward_1d_cas_scratch(&mut buf[row_base..row_base + cw], cas_x, s.as_mut_slice(), d.as_mut_slice());
+        }
+
+        let mut x = 0usize;
+        if ch >= 2 {
+            while x + 4 <= cw {
+                dwt97_forward_col4(buf, w, x, ch, cas_y, s_buf.as_mut_slice(), d_buf.as_mut_slice());
+                x = x + 4;
+            }
+        }
+        while x < cw {
+            for y2 in 0..ch {
+                tmp[y2] = buf[y2 * w + x];
+            }
+            dwt97_forward_1d_cas_scratch(&mut tmp.as_mut_slice()[0..ch], cas_y, s.as_mut_slice(), d.as_mut_slice());
+            for y2 in 0..ch {
+                buf[y2 * w + x] = tmp[y2];
+            }
+            x = x + 1;
+        }
+    }
+}
+
+/// 2D inverse 9/7 DWT in-place on a `w * h` buffer with tile origin `(x0, y0)`.
+pub fn dwt97_inverse_2d_offset(buf: &mut [f32], w: usize, h: usize, x0: usize, y0: usize, levels: u8) {
+    dwt97_inverse_2d_offset_to_level(buf, w, h, x0, y0, levels, 0);
+}
+
+/// Inverse transform from `levels` down to (but not including) level `stop_level`.
+/// With `stop_level = R > 0` the result is the resolution `levels - R` image (reduced by `2^R`), left in the
+/// top-left `axis_at_level(x0, w, R) x axis_at_level(y0, h, R)` region of `buf` (row stride stays `w`).
+pub fn dwt97_inverse_2d_offset_to_level(
+    buf: &mut [f32],
+    w: usize,
+    h: usize,
+    x0: usize,
+    y0: usize,
+    levels: u8,
+    stop_level: u8,
+) {
+    let _ = dwt97_inverse_2d_rows(buf, w, w, h, x0, y0, levels, stop_level, false, fn(_y: usize, _row: &[f32]) {});
+}
+
+/// `dwt97_inverse_2d_offset_to_level` on a buffer whose rows are `stride` samples apart, which only needs to
+/// hold the `axis_at_level(x0, w, stop_level) x axis_at_level(y0, h, stop_level)` region the levels above
+/// `stop_level` touch (`stride` at least that width): a reduced-resolution decode then never allocates the
+/// full-resolution plane.
+pub fn dwt97_inverse_2d_offset_to_level_strided(
+    buf: &mut [f32],
+    stride: usize,
+    w: usize,
+    h: usize,
+    x0: usize,
+    y0: usize,
+    levels: u8,
+    stop_level: u8,
+) {
+    let _ = dwt97_inverse_2d_rows(buf, stride, w, h, x0, y0, levels, stop_level, false, fn(_y: usize, _row: &[f32]) {});
+}
+
+/// `dwt97_inverse_2d_offset_to_level_rows` on a `stride`-row buffer (see `dwt97_inverse_2d_offset_to_level_strided`).
+pub fn dwt97_inverse_2d_offset_to_level_rows_strided(
+    buf: &mut [f32],
+    stride: usize,
+    w: usize,
+    h: usize,
+    x0: usize,
+    y0: usize,
+    levels: u8,
+    stop_level: u8,
+    sink: fn(usize, &[f32]),
+) -> bool {
+    return dwt97_inverse_2d_rows(buf, stride, w, h, x0, y0, levels, stop_level, true, sink);
+}
+
+/// `dwt97_inverse_2d_offset_to_level` that hands each finished row of the `stop_level` image to `sink`
+/// (`sink(y, &buf[y * w..y * w + cw])`, `y` in `0..ch`, in order) right after its last transform, while it is
+/// still in cache. Returns `false` (and calls nothing) when no level is transformed (`levels <= stop_level`).
+pub fn dwt97_inverse_2d_offset_to_level_rows(
+    buf: &mut [f32],
+    w: usize,
+    h: usize,
+    x0: usize,
+    y0: usize,
+    levels: u8,
+    stop_level: u8,
+    sink: fn(usize, &[f32]),
+) -> bool {
+    return dwt97_inverse_2d_rows(buf, w, w, h, x0, y0, levels, stop_level, true, sink);
+}
+
+fn dwt97_inverse_2d_rows(
+    buf: &mut [f32],
+    stride: usize,
+    w: usize,
+    h: usize,
+    x0: usize,
+    y0: usize,
+    levels: u8,
+    stop_level: u8,
+    has_sink: bool,
+    sink: fn(usize, &[f32]),
+) -> bool {
+    if w == 0 || h == 0 || levels == 0 || stop_level >= levels {
+        return false;
+    }
+    // Levels above `stop_level` only touch the top-left region of the `stop_level` image.
+    let (_, rw) = axis_at_level(x0, w, stop_level);
+    let (_, rh) = axis_at_level(y0, h, stop_level);
+    if rw == 0 || rh == 0 || stride < rw || buf.len() < (rh - 1) * stride + rw {
+        return false;
+    }
+    let max_dim = if w > h then w else h;
+    let half_max = (max_dim + 1) / 2;
+    let mut tmp = vec.Vec.filled(h, 0.0f32);
+    let mut s = vec.Vec.filled(half_max, 0.0f32);
+    let mut d = vec.Vec.filled(half_max, 0.0f32);
+    let col_len = lift97_buf_len((h + 1) / 2, 16);
+    let mut s_v = vec.Vec.filled(col_len, 0.0f32);
+    let mut d_v = vec.Vec.filled(col_len, 0.0f32);
+    let line_len = lift97_buf_len(half_max, 1);
+    let mut s_l = vec.Vec.filled(line_len, 0.0f32);
+    let mut d_l = vec.Vec.filled(line_len, 0.0f32);
+
+    let mut lev = levels;
+    while lev > stop_level {
+        lev = lev - 1;
+        let (cx0, cw) = axis_at_level(x0, w, lev);
+        let (cy0, ch) = axis_at_level(y0, h, lev);
+        let cas_x = cx0 & 1;
+        let cas_y = cy0 & 1;
+
+        if ch >= 2 {
+            let mut x = 0usize;
+            while x + 16 <= cw {
+                dwt97_inverse_cols(buf, stride, x, 16, ch, cas_y, s_v.as_mut_slice(), d_v.as_mut_slice());
+                x = x + 16;
+            }
+            while x + 4 <= cw {
+                dwt97_inverse_cols(buf, stride, x, 4, ch, cas_y, s_v.as_mut_slice(), d_v.as_mut_slice());
+                x = x + 4;
+            }
+            while x < cw {
+                dwt97_inverse_col1(buf, stride, x, ch, cas_y, s_l.as_mut_slice(), d_l.as_mut_slice());
+                x = x + 1;
+            }
+        } else {
+            for x in 0..cw {
+                for y in 0..ch {
+                    tmp[y] = buf[y * stride + x];
+                }
+                dwt97_inverse_1d_cas_scratch(&mut tmp.as_mut_slice()[0..ch], cas_y, s.as_mut_slice(), d.as_mut_slice());
+                for y in 0..ch {
+                    buf[y * stride + x] = tmp[y];
+                }
+            }
+        }
+
+        let last = lev == stop_level && has_sink;
+        for y in 0..ch {
+            let row_base = y * stride;
+            if cw >= 2 {
+                dwt97_inverse_row(buf, row_base, cw, cas_x, s_l.as_mut_slice(), d_l.as_mut_slice());
+            } else {
+                dwt97_inverse_1d_cas_scratch(&mut buf[row_base..row_base + cw], cas_x, s.as_mut_slice(), d.as_mut_slice());
+            }
+            if last {
+                sink(y, &buf[row_base..row_base + cw]);
+            }
+        }
+    }
+    return true;
+}
+
+pub fn dwt97_forward_2d(buf: &mut [f32], w: usize, h: usize, levels: u8) {
+    dwt97_forward_2d_offset(buf, w, h, 0, 0, levels);
+}
+
+pub fn dwt97_inverse_2d(buf: &mut [f32], w: usize, h: usize, levels: u8) {
+    dwt97_inverse_2d_offset(buf, w, h, 0, 0, levels);
+}
+
+/// Reversible Color Transform (RCT) forward: RGB -> (Y, Cb, Cr).
+pub fn rct_forward(r: i32, g: i32, b: i32) -> (i32, i32, i32) {
+    let y = (r + 2 * g + b) >> 2;
+    let cb = b - g;
+    let cr = r - g;
+    return (y, cb, cr);
+}
+
+/// Reversible Color Transform (RCT) inverse: (Y, Cb, Cr) -> RGB.
+pub fn rct_inverse(y: i32, cb: i32, cr: i32) -> (i32, i32, i32) {
+    let g = y - ((cb + cr) >> 2);
+    let r = cr + g;
+    let b = cb + g;
+    return (r, g, b);
+}
+
+pub fn rct_forward_planes(c0: &mut [i32], c1: &mut [i32], c2: &mut [i32])
+    requires(c0.len() == c1.len() && c0.len() == c2.len()) {
+    let n = c0.len();
+    let mut i = 0usize;
+    while i + 4 <= n {
+        let r = i32x4.load(c0, i);
+        let g = i32x4.load(c1, i);
+        let b = i32x4.load(c2, i);
+        let y = (r +% (g +% g) +% b) >> 2;
+        let cb = b -% g;
+        let cr = r -% g;
+        y.store(c0, i);
+        cb.store(c1, i);
+        cr.store(c2, i);
+        i = i + 4;
+    }
+    while i < n {
+        let (y, cb, cr) = rct_forward(c0[i], c1[i], c2[i]);
+        c0[i] = y;
+        c1[i] = cb;
+        c2[i] = cr;
+        i = i + 1;
+    }
+}
+
+pub fn rct_inverse_planes(c0: &mut [i32], c1: &mut [i32], c2: &mut [i32])
+    requires(c0.len() == c1.len() && c0.len() == c2.len()) {
+    let n = c0.len();
+    let mut i = 0usize;
+    while i + 4 <= n {
+        let y = i32x4.load(c0, i);
+        let cb = i32x4.load(c1, i);
+        let cr = i32x4.load(c2, i);
+        let g = y -% ((cb +% cr) >> 2);
+        let r = cr +% g;
+        let b = cb +% g;
+        r.store(c0, i);
+        g.store(c1, i);
+        b.store(c2, i);
+        i = i + 4;
+    }
+    while i < n {
+        let (r, g, b) = rct_inverse(c0[i], c1[i], c2[i]);
+        c0[i] = r;
+        c1[i] = g;
+        c2[i] = b;
+        i = i + 1;
+    }
+}
+
+/// Irreversible Color Transform (ICT) forward: RGB -> (Y, Cb, Cr).
+pub fn ict_forward(r: f32, g: f32, b: f32) -> (f32, f32, f32) {
+    let y = 0.299f32 * r + 0.587f32 * g + 0.114f32 * b;
+    let cb = -0.16875f32 * r - 0.33126f32 * g + 0.5f32 * b;
+    let cr = 0.5f32 * r - 0.41869f32 * g - 0.08131f32 * b;
+    return (y, cb, cr);
+}
+
+/// Irreversible Color Transform (ICT) inverse: (Y, Cb, Cr) -> RGB.
+pub fn ict_inverse(y: f32, cb: f32, cr: f32) -> (f32, f32, f32) {
+    let r = y + 1.402f32 * cr;
+    let g = y - 0.34413f32 * cb - 0.71414f32 * cr;
+    let b = y + 1.772f32 * cb;
+    return (r, g, b);
+}
+
+pub fn ict_forward_planes(c0: &mut [f32], c1: &mut [f32], c2: &mut [f32])
+    requires(c0.len() == c1.len() && c0.len() == c2.len()) {
+    let n = c0.len();
+    let c00 = f32x4.splat(0.299f32);
+    let c01 = f32x4.splat(0.587f32);
+    let c02 = f32x4.splat(0.114f32);
+    let c10 = f32x4.splat(0.16875f32);
+    let c11 = f32x4.splat(0.33126f32);
+    let c12 = f32x4.splat(0.5f32);
+    let c21 = f32x4.splat(0.41869f32);
+    let c22 = f32x4.splat(0.08131f32);
+    let mut i = 0usize;
+    while i + 4 <= n {
+        let r = f32x4.load(c0, i);
+        let g = f32x4.load(c1, i);
+        let b = f32x4.load(c2, i);
+        let y = c00 * r + c01 * g + c02 * b;
+        let cb = c12 * b - c10 * r - c11 * g;
+        let cr = c12 * r - c21 * g - c22 * b;
+        y.store(c0, i);
+        cb.store(c1, i);
+        cr.store(c2, i);
+        i = i + 4;
+    }
+    while i < n {
+        let (y, cb, cr) = ict_forward(c0[i], c1[i], c2[i]);
+        c0[i] = y;
+        c1[i] = cb;
+        c2[i] = cr;
+        i = i + 1;
+    }
+}
+
+pub fn ict_inverse_planes(c0: &mut [f32], c1: &mut [f32], c2: &mut [f32])
+    requires(c0.len() == c1.len() && c0.len() == c2.len()) {
+    let n = c0.len();
+    let k_r_cr = f32x4.splat(1.402f32);
+    let k_g_cb = f32x4.splat(0.34413f32);
+    let k_g_cr = f32x4.splat(0.71414f32);
+    let k_b_cb = f32x4.splat(1.772f32);
+    let mut i = 0usize;
+    while i + 4 <= n {
+        let y = f32x4.load(c0, i);
+        let cb = f32x4.load(c1, i);
+        let cr = f32x4.load(c2, i);
+        let r = y + k_r_cr * cr;
+        let g = y - k_g_cb * cb - k_g_cr * cr;
+        let b = y + k_b_cb * cb;
+        r.store(c0, i);
+        g.store(c1, i);
+        b.store(c2, i);
+        i = i + 4;
+    }
+    while i < n {
+        let (r, g, b) = ict_inverse(c0[i], c1[i], c2[i]);
+        c0[i] = r;
+        c1[i] = g;
+        c2[i] = b;
+        i = i + 1;
+    }
+}
+
+fn fill_test_pattern_i32(w: usize, h: usize, seed: u32) -> (vec.Vec<i32>, vec.Vec<i32>, vec.Vec<i32>) {
+    let mut r = vec.Vec::<i32>.new();
+    let mut g = vec.Vec::<i32>.new();
+    let mut b = vec.Vec::<i32>.new();
+    let mut s = seed;
+    let n = w * h;
+    let mut i = 0usize;
+    while i < n {
+        s = s ^ (s << 13);
+        s = s ^ (s >> 17);
+        s = s ^ (s << 5);
+        r.push(((s & 0xFF) as% i32) - 128);
+        g.push((((s >> 8) & 0xFF) as% i32) - 128);
+        b.push((((s >> 16) & 0xFF) as% i32) - 128);
+        i = i + 1;
+    }
+    return (r, g, b);
+}
+
+fn check_53_rct_roundtrip(w: usize, h: usize, levels: u8, x0: usize, y0: usize) {
+    let (r0, g0, b0) = fill_test_pattern_i32(w, h, 0xCAFEBABE + (w as% u32) * 17 + (h as% u32));
+    let mut r = vec.Vec::<i32>.new();
+    let mut g = vec.Vec::<i32>.new();
+    let mut b = vec.Vec::<i32>.new();
+    r.extend_from_slice(r0.as_slice());
+    g.extend_from_slice(g0.as_slice());
+    b.extend_from_slice(b0.as_slice());
+
+    rct_forward_planes(r.as_mut_slice(), g.as_mut_slice(), b.as_mut_slice());
+    dwt53_forward_2d_offset(r.as_mut_slice(), w, h, x0, y0, levels);
+    dwt53_forward_2d_offset(g.as_mut_slice(), w, h, x0, y0, levels);
+    dwt53_forward_2d_offset(b.as_mut_slice(), w, h, x0, y0, levels);
+
+    dwt53_inverse_2d_offset(r.as_mut_slice(), w, h, x0, y0, levels);
+    dwt53_inverse_2d_offset(g.as_mut_slice(), w, h, x0, y0, levels);
+    dwt53_inverse_2d_offset(b.as_mut_slice(), w, h, x0, y0, levels);
+    rct_inverse_planes(r.as_mut_slice(), g.as_mut_slice(), b.as_mut_slice());
+
+    let mut i = 0usize;
+    while i < r0.len() {
+        debug.assert(r[i] == r0[i], "5/3 r mismatch");
+        debug.assert(g[i] == g0[i], "5/3 g mismatch");
+        debug.assert(b[i] == b0[i], "5/3 b mismatch");
+        i = i + 1;
+    }
+}
+
+fn check_97_ict_roundtrip(w: usize, h: usize, levels: u8) {
+    let (r0, g0, b0) = fill_test_pattern_i32(w, h, 0xDEADBEEF + (w as% u32) * 31 + (h as% u32));
+    let mut r = vec.Vec::<f32>.new();
+    let mut g = vec.Vec::<f32>.new();
+    let mut b = vec.Vec::<f32>.new();
+    let mut i = 0usize;
+    while i < r0.len() {
+        r.push(r0[i] as~ f32);
+        g.push(g0[i] as~ f32);
+        b.push(b0[i] as~ f32);
+        i = i + 1;
+    }
+
+    ict_forward_planes(r.as_mut_slice(), g.as_mut_slice(), b.as_mut_slice());
+    dwt97_forward_2d(r.as_mut_slice(), w, h, levels);
+    dwt97_forward_2d(g.as_mut_slice(), w, h, levels);
+    dwt97_forward_2d(b.as_mut_slice(), w, h, levels);
+
+    dwt97_inverse_2d(r.as_mut_slice(), w, h, levels);
+    dwt97_inverse_2d(g.as_mut_slice(), w, h, levels);
+    dwt97_inverse_2d(b.as_mut_slice(), w, h, levels);
+    ict_inverse_planes(r.as_mut_slice(), g.as_mut_slice(), b.as_mut_slice());
+
+    let mut i = 0usize;
+    while i < r0.len() {
+        let rr = (if r[i] >= 0.0f32 then r[i] + 0.5f32 else r[i] - 0.5f32) as| i32;
+        let gg = (if g[i] >= 0.0f32 then g[i] + 0.5f32 else g[i] - 0.5f32) as| i32;
+        let bb = (if b[i] >= 0.0f32 then b[i] + 0.5f32 else b[i] - 0.5f32) as| i32;
+        let dr = if rr >= r0[i] then rr - r0[i] else r0[i] - rr;
+        let dg = if gg >= g0[i] then gg - g0[i] else g0[i] - gg;
+        let db = if bb >= b0[i] then bb - b0[i] else b0[i] - bb;
+        debug.assert(dr <= 1, "9/7 r error > 1");
+        debug.assert(dg <= 1, "9/7 g error > 1");
+        debug.assert(db <= 1, "9/7 b error > 1");
+        i = i + 1;
+    }
+}
+
+fn check_97_col4_matches_scalar(w: usize, h: usize, levels: u8, x0: usize, y0: usize) {
+    let (r0, _, _) = fill_test_pattern_i32(w, h, 0xCAFE1234 + (w as% u32) * 19 + (h as% u32));
+    let mut buf_simd = vec.Vec::<f32>.with_capacity(r0.len());
+    let mut buf_ref = vec.Vec::<f32>.with_capacity(r0.len());
+    for v in &r0 {
+        let f = *v as~ f32;
+        buf_simd.push(f);
+        buf_ref.push(f);
+    }
+
+    dwt97_forward_2d_offset(buf_simd.as_mut_slice(), w, h, x0, y0, levels);
+    let max_dim = if w > h then w else h;
+    let half_max = (max_dim + 1) / 2;
+    let mut tmp = vec.Vec.filled(h, 0.0f32);
+    let mut s = vec.Vec.filled(half_max, 0.0f32);
+    let mut d = vec.Vec.filled(half_max, 0.0f32);
+    for lev in 0..levels {
+        let (cx0, cw) = axis_at_level(x0, w, lev);
+        let (cy0, ch) = axis_at_level(y0, h, lev);
+        let cas_x = cx0 & 1;
+        let cas_y = cy0 & 1;
+        for y in 0..ch {
+            let row_base = y * w;
+            dwt97_forward_1d_cas_scratch(&mut buf_ref.as_mut_slice()[row_base..row_base + cw], cas_x, s.as_mut_slice(), d.as_mut_slice());
+        }
+        for x in 0..cw {
+            for y2 in 0..ch {
+                tmp[y2] = buf_ref[y2 * w + x];
+            }
+            dwt97_forward_1d_cas_scratch(&mut tmp.as_mut_slice()[0..ch], cas_y, s.as_mut_slice(), d.as_mut_slice());
+            for y2 in 0..ch {
+                buf_ref[y2 * w + x] = tmp[y2];
+            }
+        }
+    }
+    for i in 0..buf_simd.len() {
+        let diff = if buf_simd[i] >= buf_ref[i] then buf_simd[i] - buf_ref[i] else buf_ref[i] - buf_simd[i];
+        debug.assert(diff < 0.0001f32, "dwt97 col4 forward matches scalar");
+    }
+
+    dwt97_inverse_2d_offset(buf_simd.as_mut_slice(), w, h, x0, y0, levels);
+    for i in 0..r0.len() {
+        let orig = r0[i] as~ f32;
+        let diff = if buf_simd[i] >= orig then buf_simd[i] - orig else orig - buf_simd[i];
+        debug.assert(diff < 0.01f32, "dwt97 col4 inverse matches original");
+    }
+}
+
+fn check_53_rct_bitexact(w: usize, h: usize, levels: u8, x0: usize, y0: usize) {
+    let (r0, g0, b0) = fill_test_pattern_i32(w, h, 0x12345678 + (w as% u32) * 13 + (h as% u32));
+    let mut r_simd = vec.Vec::<i32>.new();
+    let mut g_simd = vec.Vec::<i32>.new();
+    let mut b_simd = vec.Vec::<i32>.new();
+    let mut r_ref = vec.Vec::<i32>.new();
+    let mut g_ref = vec.Vec::<i32>.new();
+    let mut b_ref = vec.Vec::<i32>.new();
+    let mut i = 0usize;
+    while i < r0.len() {
+        r_simd.push(r0[i]);
+        g_simd.push(g0[i]);
+        b_simd.push(b0[i]);
+        let (ry, rcb, rcr) = rct_forward(r0[i], g0[i], b0[i]);
+        r_ref.push(ry);
+        g_ref.push(rcb);
+        b_ref.push(rcr);
+        i = i + 1;
+    }
+
+    rct_forward_planes(r_simd.as_mut_slice(), g_simd.as_mut_slice(), b_simd.as_mut_slice());
+    let mut i = 0usize;
+    while i < r0.len() {
+        debug.assert(r_simd[i] == r_ref[i], "rct_forward_planes y bit-exact");
+        debug.assert(g_simd[i] == g_ref[i], "rct_forward_planes cb bit-exact");
+        debug.assert(b_simd[i] == b_ref[i], "rct_forward_planes cr bit-exact");
+        i = i + 1;
+    }
+
+    // Compare 2D forward 5/3 (using col4 SIMD) against scalar 1D row/col reference
+    dwt53_forward_2d_offset(r_simd.as_mut_slice(), w, h, x0, y0, levels);
+    let max_dim = if w > h then w else h;
+    let half_max = (max_dim + 1) / 2;
+    let mut tmp = vec.Vec.filled(h, 0i32);
+    let mut s = vec.Vec.filled(half_max, 0i32);
+    let mut d = vec.Vec.filled(half_max, 0i32);
+    let mut lev = 0u8;
+    while lev < levels {
+        let (cx0, cw) = axis_at_level(x0, w, lev);
+        let (cy0, ch) = axis_at_level(y0, h, lev);
+        let cas_x = cx0 & 1;
+        let cas_y = cy0 & 1;
+        let mut x = 0usize;
+        while x < cw {
+            let mut y2 = 0usize;
+            while y2 < ch {
+                tmp[y2] = r_ref[y2 * w + x];
+                y2 = y2 + 1;
+            }
+            dwt53_forward_1d_cas_scratch(&mut tmp.as_mut_slice()[0..ch], cas_y, s.as_mut_slice(), d.as_mut_slice());
+            y2 = 0;
+            while y2 < ch {
+                r_ref[y2 * w + x] = tmp[y2];
+                y2 = y2 + 1;
+            }
+            x = x + 1;
+        }
+
+        let mut y = 0usize;
+        while y < ch {
+            let row_base = y * w;
+            dwt53_forward_1d_cas_scratch(
+                &mut r_ref.as_mut_slice()[row_base..row_base + cw],
+                cas_x,
+                s.as_mut_slice(),
+                d.as_mut_slice(),
+            );
+            y = y + 1;
+        }
+        lev = lev + 1;
+    }
+
+    i = 0;
+    while i < r_simd.len() {
+        debug.assert(r_simd[i] == r_ref[i], "dwt53 forward 2d bit-exact");
+        i = i + 1;
+    }
+}
+
+test fn dwt53_rct_roundtrips() {
+    check_53_rct_roundtrip(1, 1, 0, 0, 0);
+    check_53_rct_roundtrip(1, 1, 3, 0, 0);
+    check_53_rct_roundtrip(1, 1, 2, 1, 1);
+    check_53_rct_roundtrip(2, 3, 2, 0, 0);
+    check_53_rct_roundtrip(7, 5, 3, 0, 0);
+    check_53_rct_roundtrip(7, 5, 3, 1, 2);
+    check_53_rct_roundtrip(16, 16, 4, 0, 0);
+    check_53_rct_roundtrip(33, 21, 5, 0, 0);
+    check_53_rct_bitexact(9, 7, 3, 0, 0);
+    check_53_rct_bitexact(9, 7, 3, 1, 1);
+    check_53_rct_bitexact(16, 16, 4, 0, 0);
+}
+
+test fn dwt97_ict_roundtrips() {
+    check_97_ict_roundtrip(1, 1, 2);
+    check_97_ict_roundtrip(2, 3, 2);
+    check_97_ict_roundtrip(7, 5, 3);
+    check_97_ict_roundtrip(16, 16, 4);
+    check_97_ict_roundtrip(33, 21, 5);
+    check_97_col4_matches_scalar(9, 7, 3, 0, 0);
+    check_97_col4_matches_scalar(9, 7, 3, 1, 1);
+    check_97_col4_matches_scalar(16, 16, 4, 0, 0);
+}
+
+// The SIMD inverse (`dwt97_inverse_cols` / `dwt97_inverse_row` on padded lifting buffers) must equal per-line scalar
+// lifting bit for bit, in the same order (columns, then rows, per level).
+fn check_97_inverse_bitexact(w: usize, h: usize, levels: u8, x0: usize, y0: usize, stop: u8) {
+    let (r0, _, _) = fill_test_pattern_i32(w, h, 0x5EED0097 + (w as% u32) * 31 + (h as% u32) * 7);
+    let mut buf_simd = vec.Vec::<f32>.with_capacity(r0.len());
+    let mut buf_ref = vec.Vec::<f32>.with_capacity(r0.len());
+    for v in &r0 {
+        let f = ((*v as~ f32) - 128.0f32) * 0.37f32;
+        buf_simd.push(f);
+        buf_ref.push(f);
+    }
+    dwt97_inverse_2d_offset_to_level(buf_simd.as_mut_slice(), w, h, x0, y0, levels, stop);
+
+    let max_dim = if w > h then w else h;
+    let half_max = (max_dim + 1) / 2;
+    let mut tmp = vec.Vec.filled(h, 0.0f32);
+    let mut s = vec.Vec.filled(half_max, 0.0f32);
+    let mut d = vec.Vec.filled(half_max, 0.0f32);
+    let mut lev = levels;
+    while lev > stop {
+        lev = lev - 1;
+        let (cx0, cw) = axis_at_level(x0, w, lev);
+        let (cy0, ch) = axis_at_level(y0, h, lev);
+        for x in 0..cw {
+            for y in 0..ch {
+                tmp[y] = buf_ref[y * w + x];
+            }
+            dwt97_inverse_1d_cas_scratch(&mut tmp.as_mut_slice()[0..ch], cy0 & 1, s.as_mut_slice(), d.as_mut_slice());
+            for y in 0..ch {
+                buf_ref[y * w + x] = tmp[y];
+            }
+        }
+        for y in 0..ch {
+            let row_base = y * w;
+            dwt97_inverse_1d_cas_scratch(&mut buf_ref.as_mut_slice()[row_base..row_base + cw], cx0 & 1, s.as_mut_slice(), d.as_mut_slice());
+        }
+    }
+    for i in 0..buf_ref.len() {
+        debug.assert(buf_simd[i] == buf_ref[i], "dwt97 SIMD inverse bit-exact vs scalar");
+    }
+}
+
+test fn dwt97_simd_inverse_bitexact_vs_scalar() {
+    check_97_inverse_bitexact(70, 45, 4, 0, 0, 0);
+    check_97_inverse_bitexact(71, 46, 4, 1, 1, 0);
+    check_97_inverse_bitexact(83, 67, 5, 2, 3, 1);
+    check_97_inverse_bitexact(33, 34, 3, 1, 0, 0);
+    check_97_inverse_bitexact(2, 40, 3, 0, 1, 0);
+    check_97_inverse_bitexact(40, 2, 3, 1, 0, 0);
+    check_97_inverse_bitexact(1, 9, 2, 1, 1, 0);
+    check_97_inverse_bitexact(9, 1, 2, 1, 1, 0);
+    check_97_inverse_bitexact(9, 7, 3, 0, 0, 0);
+    check_97_inverse_bitexact(9, 7, 3, 1, 1, 0);
+    check_97_inverse_bitexact(16, 16, 4, 0, 0, 0);
+    check_97_inverse_bitexact(37, 29, 5, 3, 2, 0);
+    check_97_inverse_bitexact(37, 29, 5, 3, 2, 2);
+    check_97_inverse_bitexact(64, 13, 3, 1, 0, 1);
+    check_97_inverse_bitexact(5, 2, 1, 0, 1, 0);
+    check_97_inverse_bitexact(3, 9, 2, 1, 0, 0);
+    check_97_inverse_bitexact(21, 3, 1, 0, 0, 0);
+    check_97_inverse_bitexact(21, 6, 2, 0, 0, 0);
+    check_97_inverse_bitexact(23, 11, 2, 0, 0, 0);
+}
+
+/// `dwt97_inverse_2d_offset_to_level_rows` hands `sink` every row of the `stop`-level image, in order, equal
+/// to the plane `dwt97_inverse_2d_offset_to_level` leaves.
+fn check_97_inverse_rows_sink(w: usize, h: usize, levels: u8, x0: usize, y0: usize, stop: u8) {
+    let (r0, _, _) = fill_test_pattern_i32(w, h, 0x51A4_0097 + (w as% u32) * 13 + (h as% u32) * 5);
+    let mut plain = vec.Vec::<f32>.with_capacity(r0.len());
+    for v in &r0 {
+        plain.push(((*v as~ f32) - 128.0f32) * 0.37f32);
+    }
+    let mut sunk = vec.Vec::<f32>.with_capacity(r0.len());
+    for v in plain.as_slice() {
+        sunk.push(*v);
+    }
+    dwt97_inverse_2d_offset_to_level(plain.as_mut_slice(), w, h, x0, y0, levels, stop);
+    let (_, cw) = axis_at_level(x0, w, stop);
+    let (_, ch) = axis_at_level(y0, h, stop);
+    let mut rows = vec.Vec::<f32>.new();
+    let mut next_y: usize = 0;
+    let mut in_order = true;
+    let done = dwt97_inverse_2d_offset_to_level_rows(sunk.as_mut_slice(), w, h, x0, y0, levels, stop, fn(y: usize, row: &[f32]) {
+        if y != next_y || row.len() != cw {
+            in_order = false;
+        }
+        next_y = y + 1;
+        rows.extend_from_slice(row);
+    });
+    debug.assert(done, "rows sink runs when a level is transformed");
+    debug.assert(in_order && next_y == ch, "every stop-level row once, in order, cw wide");
+    for y in 0..ch {
+        for x in 0..cw {
+            debug.assert(rows[y * cw + x] == plain[y * w + x], "sunk row equals the transformed plane");
+        }
+    }
+}
+
+test fn dwt97_inverse_rows_sink_matches_plane() {
+    check_97_inverse_rows_sink(70, 45, 4, 0, 0, 0);
+    check_97_inverse_rows_sink(83, 67, 5, 2, 3, 1);
+    check_97_inverse_rows_sink(37, 29, 3, 1, 1, 2);
+    check_97_inverse_rows_sink(2, 40, 3, 0, 1, 0);
+    check_97_inverse_rows_sink(40, 2, 3, 1, 0, 0);
+    let mut flat = vec.Vec::<f32>.filled(12, 1.0f32);
+    let none = dwt97_inverse_2d_offset_to_level_rows(flat.as_mut_slice(), 4, 3, 0, 0, 2, 2, fn(_y: usize, _row: &[f32]) {});
+    debug.assert(!none, "no level to transform: sink not called");
+}
+
+/// A reduced inverse (`stop > 0`) on a buffer holding only the top-left `cw x ch` region of the stop-level
+/// image (rows `cw` apart) equals the full-stride transform of the whole plane, bit for bit, with and without
+/// the row sink.
+fn check_97_inverse_strided(w: usize, h: usize, levels: u8, x0: usize, y0: usize, stop: u8) {
+    let (r0, _, _) = fill_test_pattern_i32(w, h, 0x5791_0097 + (w as% u32) * 7 + (h as% u32) * 11);
+    let mut full = vec.Vec::<f32>.with_capacity(r0.len());
+    for v in &r0 {
+        full.push(((*v as~ f32) - 128.0f32) * 0.37f32);
+    }
+    let (_, cw) = axis_at_level(x0, w, stop);
+    let (_, ch) = axis_at_level(y0, h, stop);
+    let mut compact = vec.Vec::<f32>.with_capacity(cw * ch);
+    for y in 0..ch {
+        for x in 0..cw {
+            compact.push(full[y * w + x]);
+        }
+    }
+    let mut compact_rows = vec.Vec.from_slice(compact.as_slice());
+    dwt97_inverse_2d_offset_to_level(full.as_mut_slice(), w, h, x0, y0, levels, stop);
+    dwt97_inverse_2d_offset_to_level_strided(compact.as_mut_slice(), cw, w, h, x0, y0, levels, stop);
+    let mut rows = vec.Vec::<f32>.new();
+    let done = dwt97_inverse_2d_offset_to_level_rows_strided(compact_rows.as_mut_slice(), cw, w, h, x0, y0, levels, stop, fn(_y: usize, row: &[f32]) {
+        rows.extend_from_slice(row);
+    });
+    debug.assert(done && rows.len() == cw * ch, "strided rows sink covers the stop-level image");
+    for y in 0..ch {
+        for x in 0..cw {
+            let want = mem.f32_bits(full[y * w + x]);
+            debug.assert(mem.f32_bits(compact[y * cw + x]) == want, "strided plane equals the full-stride transform");
+            debug.assert(mem.f32_bits(rows[y * cw + x]) == want, "strided sunk row equals the full-stride transform");
+        }
+    }
+}
+
+test fn dwt97_inverse_strided_matches_full_plane() {
+    check_97_inverse_strided(70, 45, 4, 0, 0, 1);
+    check_97_inverse_strided(83, 67, 5, 2, 3, 1);
+    check_97_inverse_strided(83, 67, 5, 3, 2, 2);
+    check_97_inverse_strided(37, 29, 3, 1, 1, 2);
+    check_97_inverse_strided(64, 13, 3, 1, 0, 1);
+    check_97_inverse_strided(40, 2, 3, 1, 0, 1);
+    check_97_inverse_strided(29, 37, 2, 0, 1, 0);
+}
+
+/// 5/3 counterpart of `check_97_inverse_strided`: a reduced inverse on a compact `cw x ch` buffer equals the
+/// full-stride transform exactly.
+fn check_53_inverse_strided(w: usize, h: usize, levels: u8, x0: usize, y0: usize, stop: u8) {
+    let (full0, _, _) = fill_test_pattern_i32(w, h, 0x5353_0053 + (w as% u32) * 3 + (h as% u32) * 17);
+    let mut full = vec.Vec.from_slice(full0.as_slice());
+    let (_, cw) = axis_at_level(x0, w, stop);
+    let (_, ch) = axis_at_level(y0, h, stop);
+    let mut compact = vec.Vec::<i32>.with_capacity(cw * ch);
+    for y in 0..ch {
+        for x in 0..cw {
+            compact.push(full[y * w + x]);
+        }
+    }
+    dwt53_inverse_2d_offset_to_level(full.as_mut_slice(), w, h, x0, y0, levels, stop);
+    dwt53_inverse_2d_offset_to_level_strided(compact.as_mut_slice(), cw, w, h, x0, y0, levels, stop);
+    for y in 0..ch {
+        for x in 0..cw {
+            debug.assert(compact[y * cw + x] == full[y * w + x], "strided 5/3 plane equals the full-stride transform");
+        }
+    }
+}
+
+test fn dwt53_inverse_strided_matches_full_plane() {
+    check_53_inverse_strided(70, 45, 4, 0, 0, 1);
+    check_53_inverse_strided(83, 67, 5, 2, 3, 1);
+    check_53_inverse_strided(83, 67, 5, 3, 2, 2);
+    check_53_inverse_strided(37, 29, 3, 1, 1, 2);
+    check_53_inverse_strided(64, 13, 3, 1, 0, 1);
+    check_53_inverse_strided(40, 2, 3, 1, 0, 1);
+    check_53_inverse_strided(29, 37, 2, 0, 1, 0);
+}

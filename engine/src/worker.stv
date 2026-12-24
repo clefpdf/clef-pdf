@@ -1,0 +1,58 @@
+// An engine instance that makes parts for the document of another one, which has the same token and flags.
+
+import file;
+import page;
+import part;
+import std.vec;
+import type0;
+
+pub struct Worker {
+    token: u32,
+    raster: bool,
+    // By id. A font that no page used yet has no glyphs.
+    faces: vec.Vec<type0.Face>,
+    images: vec.Vec<part.Image>,
+    templates: usize,
+}
+
+fn damaged() -> file.Fail {
+    return file.fail(file.ERR_ARGUMENT, "what the document gave to the worker is damaged");
+}
+
+impl Worker {
+    pub fn new(raster: bool, token: u32) -> Worker {
+        return Worker.{ token: token, raster: raster, faces: vec.Vec::<type0.Face>.new(), images: vec.Vec::<part.Image>.new(), templates: 0 };
+    }
+
+    // `b` is from `Doc.font_face` for the same id.
+    pub fn set_font(&mut self, id: u32, b: &[u8]) -> Result<(), file.Fail> {
+        let Option.Some(face) = type0.read_face(b) else {
+            return Result.Err(damaged());
+        };
+        if id == 0 || id > part.INDEX {
+            return Result.Err(damaged());
+        }
+        while self.faces.len() < (id as usize) {
+            self.faces.push(type0.no_face());
+        }
+        self.faces[(id - 1) as usize] = face;
+        return Result.Ok(());
+    }
+
+    // `b` is from `Doc.image_facts`, beginning after the images that the worker has.
+    pub fn add_images(&mut self, b: &[u8], templates: u32) -> Result<(), file.Fail> {
+        let mut r = part.Reader.new(b, 0);
+        while !r.bad && r.at < b.len() {
+            let flags = r.u32();
+            self.images.push(part.Image.{ is_form: (flags & 1) != 0, linked: (flags & 2) != 0, w: r.f64(), h: r.f64() });
+        }
+        self.templates = templates as usize;
+        return if r.bad then Result.Err(damaged()) else Result.Ok(());
+    }
+
+    // A page, or a template when its id is not 0.
+    pub fn make(&mut self, template: u32, w: f64, h: f64, stream: &[u8]) -> Result<vec.Vec<u8>, file.Fail> {
+        let job = page.Job.{ token: self.token, raster: self.raster, template: template, w: w, h: h };
+        return page.make(&job, stream, self.faces.as_mut_slice(), self.images.as_slice(), self.templates);
+    }
+}

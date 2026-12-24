@@ -1,0 +1,2374 @@
+//~ CHECK-ONLY
+
+import chars;
+import content.stream;
+import cos.doc;
+import cos.encrypt;
+import cos.types;
+import cos.writer;
+import doc.annot;
+import doc.attach;
+import doc.builder;
+import doc.extract_images;
+import doc.form;
+import doc.labels;
+import doc.ocg;
+import doc.ops;
+import doc.redact;
+import doc.tagged;
+import doc.transform;
+import error;
+import fax;
+import flate.checksum;
+import flate.deflate;
+import font.sfnt;
+import jbig2;
+import jpeg;
+import jpx;
+import png;
+import render.eval;
+import render.raster;
+import std.debug;
+import std.idx;
+import std.map;
+import std.mem;
+import std.string;
+import std.vec;
+import text.tounicode;
+
+pub struct Version {
+    pub major: u8,
+    pub minor: u8,
+}
+
+impl Copy for Version {}
+
+pub type PdfError = error.PdfError;
+
+static CHART_Q_LABELS: [&str; 4] = ["Q1", "Q2", "Q3", "Q4"];
+static CHART_REV_TEXTS: [&str; 4] = ["68", "92", "110", "128"];
+static CHART_GRO_TEXTS: [&str; 4] = ["44", "62", "84", "104"];
+
+pub struct PdfSummary {
+    pub version: Version,
+    pub xref_count: usize,
+    pub encrypted: bool,
+    pub has_root: bool,
+    pub page_count: usize,
+}
+
+impl Copy for PdfSummary {}
+
+pub fn parse_header_version(bytes: &[u8]) -> Option<Version> {
+    if bytes.len() < 8 {
+        return Option.None;
+    }
+    if bytes[0] != chars.PERCENT
+        || bytes[1] != chars.UPPER_P
+        || bytes[2] != chars.UPPER_D
+        || bytes[3] != chars.UPPER_F
+        || bytes[4] != chars.MINUS {
+        return Option.None;
+    }
+    let maj = bytes[5];
+    let dot = bytes[6];
+    let min = bytes[7];
+    if dot != chars.DOT || !chars.is_digit(maj) || !chars.is_digit(min) {
+        return Option.None;
+    }
+    return Option.Some(Version.{ major: maj - chars.ZERO, minor: min - chars.ZERO });
+}
+
+fn wrap_summary(s: doc.PdfSummary) -> PdfSummary {
+    return PdfSummary.{
+        version: Version.{ major: s.version_major, minor: s.version_minor },
+        xref_count: s.xref_count,
+        encrypted: s.encrypted,
+        has_root: s.has_root,
+        page_count: s.page_count,
+    };
+}
+
+pub fn inspect(bytes: &[u8]) -> Result<PdfSummary, PdfError> {
+    let s = doc.inspect(bytes)?;
+    return Result.Ok(wrap_summary(s));
+}
+
+pub fn inspect_owned(bytes: vec.Vec<u8>) -> Result<PdfSummary, PdfError> {
+    let s = doc.inspect_owned(bytes)?;
+    return Result.Ok(wrap_summary(s));
+}
+
+fn cb_fill_rect(
+    cb: &mut stream.ContentBuilder,
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+    r: f64,
+    g: f64,
+    b: f64,
+) {
+    cb.save_state();
+    cb.set_fill_rgb(r, g, b);
+    cb.rect(x, y, w, h);
+    cb.fill();
+    cb.restore_state();
+}
+
+fn cb_stroke_rect(
+    cb: &mut stream.ContentBuilder,
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+    lw: f64,
+    r: f64,
+    g: f64,
+    b: f64,
+) {
+    cb.save_state();
+    cb.set_stroke_rgb(r, g, b);
+    cb.set_line_width(lw);
+    cb.rect(x, y, w, h);
+    cb.stroke();
+    cb.restore_state();
+}
+
+fn cb_draw_text(
+    cb: &mut stream.ContentBuilder,
+    font: &str,
+    size: f64,
+    x: f64,
+    y: f64,
+    r: f64,
+    g: f64,
+    b: f64,
+    text: &str,
+) {
+    cb.begin_text();
+    cb.set_fill_rgb(r, g, b);
+    cb.set_font(font, size);
+    cb.text_move(x, y);
+    cb.show_text(text);
+    cb.end_text();
+}
+
+fn cb_draw_feature_card(
+    cb: &mut stream.ContentBuilder,
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+    ar: f64,
+    ag: f64,
+    ab: f64,
+    title: &str,
+    l1: &str,
+    l2: &str,
+    l3: &str,
+) {
+    cb_fill_rect(cb, x, y, w, h, 0.96, 0.97, 0.99);
+    cb_stroke_rect(cb, x, y, w, h, 0.75, 0.82, 0.86, 0.91);
+    cb_fill_rect(cb, x, y + h - 5.0, w, 5.0, ar, ag, ab);
+    cb_draw_text(cb, "F2", 11.0, x + 10.0, y + h - 24.0, 0.10, 0.14, 0.22, title);
+    cb_draw_text(cb, "F1", 9.0, x + 10.0, y + h - 42.0, 0.28, 0.34, 0.44, l1);
+    cb_draw_text(cb, "F1", 9.0, x + 10.0, y + h - 56.0, 0.28, 0.34, 0.44, l2);
+    cb_draw_text(cb, "F1", 9.0, x + 10.0, y + h - 70.0, 0.28, 0.34, 0.44, l3);
+}
+
+fn cb_draw_watermark_overlay(cb: &mut stream.ContentBuilder, badge_x: f64, badge_y: f64) {
+    cb.begin_marked_content_oc("OC2");
+    cb_stroke_rect(cb, 42.0, 62.0, 528.0, 696.0, 1.5, 0.85, 0.35, 0.28);
+    cb_fill_rect(cb, badge_x, badge_y, 210.0, 22.0, 0.99, 0.92, 0.90);
+    cb_stroke_rect(cb, badge_x, badge_y, 210.0, 22.0, 1.0, 0.82, 0.25, 0.20);
+    cb_draw_text(cb, "F2", 9.5, badge_x + 12.0, badge_y + 7.0, 0.72, 0.16, 0.14, "DRAFT WATERMARK LAYER ACTIVE");
+    cb.end_marked_content();
+}
+
+pub fn create_showcase_pdf() -> vec.Vec<u8> {
+    let mut db = builder.DocumentBuilder.new();
+    db.set_title("clef-pdf Showcase");
+    db.set_author("Clef PDF");
+    db.set_creator("clef-pdf");
+
+    // Page 1: Interactive Playground Cover, 3 Feature Cards, Vector Bar Chart & Redaction Sample
+    let mut p1 = stream.ContentBuilder.new();
+
+    // Navy hero banner (keeps top-left pixel check + (100, 720) hit-test clean)
+    cb_fill_rect(&mut p1, 54.0, 690.0, 504.0, 56.0, 0.12, 0.24, 0.45);
+    cb_fill_rect(&mut p1, 54.0, 686.0, 504.0, 4.0, 0.20, 0.58, 0.78);
+    cb_draw_text(&mut p1, "F2", 20.0, 72.0, 718.0, 1.0, 1.0, 1.0, "clef-pdf: Interactive PDF Playground");
+    cb_draw_text(
+        &mut p1,
+        "F1",
+        10.0,
+        72.0,
+        698.0,
+        0.80,
+        0.90,
+        1.0,
+        "Edit text inline, annotate, fill forms, organize pages, and download privately in your browser",
+    );
+
+    // Inline text editing playground paragraph
+    cb_draw_text(&mut p1, "F2", 13.0, 54.0, 658.0, 0.10, 0.16, 0.28, "Welcome! Try editing this live document");
+    cb_draw_text(
+        &mut p1,
+        "F1",
+        10.5,
+        54.0,
+        640.0,
+        0.20,
+        0.24,
+        0.32,
+        "Pick the Select tool in the top toolbar and drag a rectangle over these lines to merge and",
+    );
+    cb_draw_text(
+        &mut p1,
+        "F1",
+        10.5,
+        54.0,
+        625.0,
+        0.20,
+        0.24,
+        0.32,
+        "rewrite this paragraph inline. All edits auto-save locally so page reloads keep your work,",
+    );
+    cb_draw_text(
+        &mut p1,
+        "F1",
+        10.5,
+        54.0,
+        610.0,
+        0.20,
+        0.24,
+        0.32,
+        "and you can press Cmd/Ctrl+S or click Download anytime to save your updated PDF.",
+    );
+
+    // 3 Feature Cards
+    cb_draw_feature_card(
+        &mut p1,
+        54.0,
+        494.0,
+        156.0,
+        94.0,
+        0.24,
+        0.42,
+        0.82,
+        "1. Annotate & Markup",
+        "Highlight or underline text,",
+        "drop sticky notes, FreeText",
+        "boxes, Ink, stamps, or shapes.",
+    );
+    cb_draw_feature_card(
+        &mut p1,
+        228.0,
+        494.0,
+        156.0,
+        94.0,
+        0.10,
+        0.58,
+        0.44,
+        "2. Organize Pages",
+        "Rotate, crop, reorder, add,",
+        "duplicate, merge, split, or",
+        "number pages in the sidebar.",
+    );
+    cb_draw_feature_card(
+        &mut p1,
+        402.0,
+        494.0,
+        156.0,
+        94.0,
+        0.82,
+        0.52,
+        0.12,
+        "3. Protect & Export",
+        "Fill or build AcroForms,",
+        "redact secrets permanently,",
+        "and export encrypted PDFs.",
+    );
+
+    // Crisp Vector Quarterly Bar Chart Panel
+    cb_fill_rect(&mut p1, 54.0, 240.0, 504.0, 232.0, 0.98, 0.99, 1.0);
+    cb_stroke_rect(&mut p1, 54.0, 240.0, 504.0, 232.0, 0.85, 0.80, 0.85, 0.91);
+    cb_draw_text(&mut p1, "F2", 12.0, 72.0, 448.0, 0.10, 0.16, 0.28, "Sample Quarterly Performance (Vector Chart)");
+    cb_draw_text(
+        &mut p1,
+        "F1",
+        9.5,
+        72.0,
+        433.0,
+        0.40,
+        0.46,
+        0.56,
+        "Zoom in to 400% to inspect razor-sharp vector bars, gridlines, and typography",
+    );
+
+    // Chart legend
+    cb_fill_rect(&mut p1, 318.0, 448.0, 10.0, 10.0, 0.16, 0.34, 0.66);
+    cb_draw_text(&mut p1, "F1", 8.5, 333.0, 449.0, 0.25, 0.30, 0.38, "Revenue");
+    cb_fill_rect(&mut p1, 386.0, 448.0, 10.0, 10.0, 0.12, 0.62, 0.56);
+    cb_draw_text(&mut p1, "F1", 8.5, 401.0, 449.0, 0.25, 0.30, 0.38, "Growth");
+
+    // Horizontal gridlines & axis
+    p1.save_state();
+    p1.set_stroke_rgb(0.86, 0.89, 0.93);
+    p1.set_line_width(0.7);
+    let gy_vals: [f64; 3] = [310.0, 345.0, 380.0];
+    for gi in 0..3usize {
+        p1.move_to(84.0, gy_vals[gi]);
+        p1.line_to(532.0, gy_vals[gi]);
+    }
+    p1.stroke();
+    p1.set_stroke_rgb(0.55, 0.61, 0.70);
+    p1.set_line_width(1.0);
+    p1.move_to(84.0, 275.0);
+    p1.line_to(532.0, 275.0);
+    p1.stroke();
+    p1.restore_state();
+
+    // Chart bars for Q1..Q4
+    let rev_heights: [f64; 4] = [68.0, 92.0, 110.0, 128.0];
+    let gro_heights: [f64; 4] = [44.0, 62.0, 84.0, 104.0];
+    for qi in 0..4usize {
+        let bx = 112.0 + (qi as~ f64) * 108.0;
+        let rh = rev_heights[qi];
+        let gh = gro_heights[qi];
+        cb_fill_rect(&mut p1, bx, 275.0, 28.0, rh, 0.16, 0.34, 0.66);
+        cb_draw_text(&mut p1, "F2", 8.5, bx + 6.0, 279.0 + rh, 0.16, 0.34, 0.66, CHART_REV_TEXTS[qi]);
+        cb_fill_rect(&mut p1, bx + 34.0, 275.0, 28.0, gh, 0.12, 0.62, 0.56);
+        cb_draw_text(&mut p1, "F2", 8.5, bx + 40.0, 279.0 + gh, 0.12, 0.62, 0.56, CHART_GRO_TEXTS[qi]);
+        cb_draw_text(&mut p1, "F2", 9.5, bx + 24.0, 257.0, 0.22, 0.28, 0.38, CHART_Q_LABELS[qi]);
+    }
+
+    // Permanent Redaction Practice Box
+    cb_fill_rect(&mut p1, 54.0, 134.0, 504.0, 86.0, 0.99, 0.95, 0.95);
+    cb_stroke_rect(&mut p1, 54.0, 134.0, 504.0, 86.0, 0.85, 0.88, 0.65, 0.65);
+    cb_fill_rect(&mut p1, 54.0, 134.0, 5.0, 86.0, 0.78, 0.16, 0.18);
+    cb_draw_text(&mut p1, "F2", 11.5, 72.0, 198.0, 0.62, 0.12, 0.14, "Try Permanent Redaction");
+    cb_draw_text(
+        &mut p1,
+        "F1",
+        9.5,
+        72.0,
+        180.0,
+        0.30,
+        0.22,
+        0.24,
+        "Switch to the Redact tool and drag over the sample secret below to strip it from content:",
+    );
+    cb_draw_text(
+        &mut p1,
+        "F4",
+        10.0,
+        72.0,
+        154.0,
+        0.12,
+        0.14,
+        0.18,
+        "CONFIDENTIAL-DEMO-TOKEN: ACME-2026-8842 | Acct: 4111-XXXX-0192",
+    );
+
+    // Toggleable OCG Watermark Layer (hidden by default; enable "Watermark" in Layers sidebar)
+    cb_draw_watermark_overlay(&mut p1, 348.0, 102.0);
+
+    // Page 1 footer
+    p1.save_state();
+    p1.set_stroke_rgb(0.84, 0.86, 0.90);
+    p1.set_line_width(0.6);
+    p1.move_to(54.0, 92.0);
+    p1.line_to(558.0, 92.0);
+    p1.stroke();
+    p1.restore_state();
+    cb_draw_text(
+        &mut p1,
+        "F1",
+        8.5,
+        54.0,
+        76.0,
+        0.45,
+        0.50,
+        0.58,
+        "clef-pdf Interactive Demo  |  Page 1 of 2  |  Tip: Toggle Watermark in the Layers sidebar",
+    );
+
+    let p1_bytes = p1.finish();
+    let p1_idx = db.add_page(612.0, 792.0, p1_bytes.as_slice());
+
+    // Page 2: Live AcroForm Playground, Typography & Color Swatches, Try-It Checklist
+    let mut p2 = stream.ContentBuilder.new();
+
+    // Emerald banner
+    cb_fill_rect(&mut p2, 54.0, 694.0, 504.0, 52.0, 0.11, 0.38, 0.34);
+    cb_fill_rect(&mut p2, 54.0, 690.0, 504.0, 4.0, 0.24, 0.68, 0.56);
+    cb_draw_text(&mut p2, "F2", 18.0, 72.0, 718.0, 1.0, 1.0, 1.0, "Interactive Form & Typography Specimen");
+    cb_draw_text(
+        &mut p2,
+        "F1",
+        10.0,
+        72.0,
+        701.0,
+        0.82,
+        0.96,
+        0.91,
+        "Page 2 showcases live AcroForm fields, PDF typefaces, vector color swatches, and bookmarks",
+    );
+
+    // Live AcroForm Card
+    cb_fill_rect(&mut p2, 54.0, 444.0, 504.0, 224.0, 0.97, 0.98, 0.99);
+    cb_stroke_rect(&mut p2, 54.0, 444.0, 504.0, 224.0, 0.85, 0.80, 0.85, 0.90);
+    cb_draw_text(&mut p2, "F2", 12.0, 72.0, 646.0, 0.10, 0.18, 0.22, "Project Sign-Off Form (Live AcroForm Fields)");
+    cb_draw_text(
+        &mut p2,
+        "F1",
+        9.5,
+        72.0,
+        630.0,
+        0.38,
+        0.44,
+        0.52,
+        "Click any field on the page or open Forms in the right Inspector to fill or add fields.",
+    );
+    cb_draw_text(&mut p2, "F2", 10.0, 72.0, 594.0, 0.20, 0.25, 0.32, "Reviewer Name:");
+    cb_draw_text(&mut p2, "F2", 10.0, 72.0, 554.0, 0.20, 0.25, 0.32, "Project Notes:");
+    cb_draw_text(&mut p2, "F2", 10.0, 72.0, 512.0, 0.20, 0.25, 0.32, "Approved for Release:");
+    cb_draw_text(&mut p2, "F2", 10.0, 72.0, 472.0, 0.20, 0.25, 0.32, "Priority Level:");
+
+    // Typography & Color Swatch Card
+    cb_fill_rect(&mut p2, 54.0, 232.0, 504.0, 190.0, 0.98, 0.98, 0.99);
+    cb_stroke_rect(&mut p2, 54.0, 232.0, 504.0, 190.0, 0.85, 0.80, 0.85, 0.90);
+    cb_draw_text(&mut p2, "F2", 12.0, 72.0, 400.0, 0.10, 0.16, 0.28, "Standard PDF Typeface Showcase");
+    cb_draw_text(&mut p2, "F1", 11.5, 72.0, 376.0, 0.18, 0.20, 0.24, "Helvetica: Clean sans-serif for crisp UI labels and body copy.");
+    cb_draw_text(&mut p2, "F2", 11.5, 72.0, 354.0, 0.14, 0.22, 0.42, "Helvetica-Bold: Strong visual hierarchy and section headings.");
+    cb_draw_text(&mut p2, "F3", 12.0, 72.0, 332.0, 0.18, 0.20, 0.24, "Times-Roman: Classic serif typography for reports and books.");
+    cb_draw_text(&mut p2, "F4", 11.0, 72.0, 310.0, 0.22, 0.26, 0.32, "Courier: Fixed-width 12345-67890 monospace code & IDs.");
+
+    // Palette swatches
+    cb_draw_text(&mut p2, "F2", 10.0, 72.0, 282.0, 0.25, 0.30, 0.38, "Vector Color Swatches:");
+    let sw_r: [f64; 6] = [0.12, 0.20, 0.11, 0.85, 0.78, 0.44];
+    let sw_g: [f64; 6] = [0.24, 0.58, 0.58, 0.52, 0.16, 0.28];
+    let sw_b: [f64; 6] = [0.45, 0.78, 0.44, 0.14, 0.18, 0.68];
+    for si in 0..6usize {
+        cb_fill_rect(&mut p2, 72.0 + (si as~ f64) * 44.0, 248.0, 34.0, 22.0, sw_r[si], sw_g[si], sw_b[si]);
+    }
+
+    // Quick Try-It Checklist Card
+    cb_fill_rect(&mut p2, 54.0, 114.0, 504.0, 96.0, 0.96, 0.98, 0.97);
+    cb_stroke_rect(&mut p2, 54.0, 114.0, 504.0, 96.0, 0.85, 0.76, 0.85, 0.80);
+    cb_draw_text(&mut p2, "F2", 11.5, 72.0, 188.0, 0.11, 0.38, 0.34, "Things to Try Next");
+    cb_draw_text(&mut p2, "F1", 9.5, 72.0, 168.0, 0.20, 0.24, 0.30, "- Press Cmd/Ctrl+F to search any word across pages and jump straight to matches.");
+    cb_draw_text(&mut p2, "F1", 9.5, 72.0, 150.0, 0.20, 0.24, 0.30, "- Use the Pages sidebar to reorder thumbnails, insert a blank page, or merge another PDF.");
+    cb_draw_text(&mut p2, "F1", 9.5, 72.0, 132.0, 0.20, 0.24, 0.30, "- Open any local PDF via drag & drop; edits stay safe on page reload until cleared or exported.");
+
+    cb_draw_watermark_overlay(&mut p2, 348.0, 74.0);
+
+    // Page 2 footer
+    p2.save_state();
+    p2.set_stroke_rgb(0.84, 0.86, 0.90);
+    p2.set_line_width(0.6);
+    p2.move_to(54.0, 92.0);
+    p2.line_to(558.0, 92.0);
+    p2.stroke();
+    p2.restore_state();
+    cb_draw_text(
+        &mut p2,
+        "F1",
+        8.5,
+        54.0,
+        76.0,
+        0.45,
+        0.50,
+        0.58,
+        "clef-pdf Interactive Demo  |  Page 2 of 2",
+    );
+
+    let p2_bytes = p2.finish();
+    let p2_idx = db.add_page(612.0, 792.0, p2_bytes.as_slice());
+
+    db.add_outline("1. Overview & Vector Chart", p1_idx);
+    db.add_outline("2. Interactive Form & Typography", p2_idx);
+    db.add_annotation(annot.link_uri(p1_idx, rect(54.0, 690.0, 558.0, 746.0), "https://clefpdf.org"));
+    db.add_annotation(annot.highlight(p1_idx, rect(54.0, 636.0, 310.0, 650.0), "Try selecting and editing this paragraph"));
+    db.add_annotation(
+        annot.text_note(
+            p1_idx,
+            rect(520.0, 654.0, 544.0, 678.0),
+            "Click any annotation to edit, move, recolor, or delete it in the Inspector.",
+        ),
+    );
+    db.add_annotation(annot.stamp(p1_idx, rect(452.0, 424.0, 544.0, 452.0), "SAMPLE"));
+
+    let mut priority_opts = vec.Vec::<string.String>.new();
+    priority_opts.push(string.String.from_str("Standard"));
+    priority_opts.push(string.String.from_str("High"));
+    priority_opts.push(string.String.from_str("Urgent"));
+    db.add_form_field(form.text_field("reviewer_name", p2_idx, rect(190.0, 586.0, 524.0, 610.0), "Alex Rivera"));
+    db.add_form_field(
+        form.text_field("notes", p2_idx, rect(190.0, 546.0, 524.0, 570.0), "Ready for review and download"),
+    );
+    db.add_form_field(form.checkbox_field("approved", p2_idx, rect(190.0, 506.0, 210.0, 526.0), true));
+    db.add_form_field(
+        form.choice_field("priority", p2_idx, rect(190.0, 464.0, 360.0, 488.0), priority_opts.as_slice(), "High"),
+    );
+
+    let _ = db.add_ocg(ocg.oc_group("Content", true));
+    let _ = db.add_ocg(ocg.oc_group("Watermark", false));
+    let mut tree = tagged.StructTree.new();
+    let doc_el = tree.add_root("Document");
+    let h1 = tree.add_child(doc_el, "H1");
+    tree.set_page(h1, p1_idx);
+    tree.add_mcid(h1, 0);
+    let p_el = tree.add_child(doc_el, "P");
+    tree.set_page(p_el, p1_idx);
+    tree.add_mcid(p_el, 1);
+    let h2 = tree.add_child(doc_el, "H2");
+    tree.set_page(h2, p2_idx);
+    tree.add_mcid(h2, 0);
+    db.set_struct_tree(tree);
+    return db.build();
+}
+
+pub fn rect(llx: f64, lly: f64, urx: f64, ury: f64) -> ops.Rect {
+    return ops.Rect.{ llx: llx, lly: lly, urx: urx, ury: ury };
+}
+
+pub fn outline_item(title: &str, page_index: usize, level: u32) -> ops.OutlineItem {
+    return ops.OutlineItem.{
+        title: string.String.from_str(title),
+        page_index: page_index,
+        level: level,
+    };
+}
+
+pub fn page_label_range(
+    start_page: usize,
+    style: labels.PageLabelStyle,
+    prefix: &str,
+    start_num: u32,
+) -> labels.PageLabelRange {
+    return labels.PageLabelRange.{
+        start_page: start_page,
+        style: style,
+        prefix: string.String.from_str(prefix),
+        start_num: start_num,
+    };
+}
+
+pub fn annot_description(a: &annot.Annotation) -> string.String {
+    match &a.kind {
+        annot.AnnotKind.LinkUri(u) => { return f"LinkUri ({u})"; }
+        annot.AnnotKind.LinkGoTo(tp) => {
+            let tp1 = *tp + 1;
+            return f"LinkGoTo (page {tp1})";
+        }
+        annot.AnnotKind.TextNote => { return f"Text ({a.contents})"; }
+        annot.AnnotKind.Highlight(_) => { return f"Highlight ({a.contents})"; }
+        annot.AnnotKind.FreeText => { return f"FreeText ({a.contents})"; }
+        annot.AnnotKind.Ink => {
+            let n = a.ink_strokes.len();
+            return f"Ink ({n} strokes)";
+        }
+        annot.AnnotKind.Square => { return f"Square ({a.contents})"; }
+        annot.AnnotKind.Circle => { return f"Circle ({a.contents})"; }
+        annot.AnnotKind.Line => { return f"Line ({a.contents})"; }
+        annot.AnnotKind.Underline(_) => { return f"Underline ({a.contents})"; }
+        annot.AnnotKind.StrikeOut(_) => { return f"StrikeOut ({a.contents})"; }
+        annot.AnnotKind.Stamp(lbl) => { return f"Stamp ({lbl})"; }
+    }
+}
+
+pub fn field_kind_name(kind: &form.FieldKind) -> &str {
+    return match kind {
+        form.FieldKind.Text => "Text",
+        form.FieldKind.Checkbox => "Checkbox",
+        form.FieldKind.Choice(_) => "Choice",
+    };
+}
+
+struct TextPageEntry {
+    page_num: u32,
+    inherited_resources: Option<idx.Id<types.ObjSlot>>,
+}
+
+rec fn collect_text_pages(
+    d: &mut doc.PdfDocument,
+    node_ref: types.ObjRef,
+    inh_res: Option<idx.Id<types.ObjSlot>>,
+    visited: &mut map.HashMap<u32, bool>,
+    out: &mut vec.Vec<TextPageEntry>,
+    depth: u32,
+) -> Result<(), PdfError> {
+    if depth > 128 || visited.contains_key(&node_ref.num) {
+        return Result.Ok(());
+    }
+    let _ = visited.insert(node_ref.num, true);
+
+    let Result.Ok(node_id) = d.get_object(node_ref.num) else {
+        return Result.Ok(());
+    };
+    let mut is_page = false;
+    if doc.is_page_leaf(&d.store, node_id) {
+        is_page = true;
+    }
+    if is_page {
+        out.push(TextPageEntry.{ page_num: node_ref.num, inherited_resources: inh_res });
+        return Result.Ok(());
+    }
+
+    let next_res = match d.store.dict_get(node_id, "Resources") {
+        Option.Some(r_id) => Option.Some(r_id),
+        Option.None => inh_res,
+    };
+
+    let mut kids = vec.Vec::<types.ObjRef>.new();
+    match d.store.dict_get(node_id, "Kids") {
+        Option.Some(kids_id) => {
+            let mut k_resolved = kids_id;
+            match d.store.get(kids_id) {
+                types.CosObj.Ref(r) => {
+                    let rnum = r.num;
+                    k_resolved = d.get_object(rnum).unwrap_or(kids_id);
+                }
+                _ => {}
+            }
+            match d.store.get(k_resolved) {
+                types.CosObj.Array(arr) => {
+                    for item in arr {
+                        match d.store.get(*item) {
+                            types.CosObj.Ref(r) => {
+                                kids.push(*r);
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        Option.None => {}
+    }
+
+    for kid in &kids {
+        collect_text_pages(d, *kid, next_res, visited, out, depth + 1)?;
+    }
+    return Result.Ok(());
+}
+
+fn collect_page_font_cmap_ids(
+    d: &mut doc.PdfDocument,
+    res_opt: Option<idx.Id<types.ObjSlot>>,
+    cmap_cache: &mut map.HashMap<u32, tounicode.ToUnicodeMap>,
+) -> Result<map.HashMap<string.String, u32>, PdfError> {
+    let mut font_cmap_ids = map.HashMap::<string.String, u32>.new();
+    let Option.Some(res_raw) = res_opt else {
+        return Result.Ok(font_cmap_ids);
+    };
+    let res_id = d.resolve_obj_id(res_raw)?;
+    let Option.Some(font_raw) = d.store.dict_get(res_id, "Font") else {
+        return Result.Ok(font_cmap_ids);
+    };
+    let font_dict_id = d.resolve_obj_id(font_raw)?;
+
+    let mut font_pairs = vec.Vec::<(string.String, idx.Id<types.ObjSlot>)>.new();
+    match d.store.get(font_dict_id) {
+        types.CosObj.Dict(entries) => {
+            for e in entries {
+                font_pairs.push((string.String.from_str(e.key.as_str()), e.val));
+            }
+        }
+        _ => {}
+    }
+
+    for fp in &font_pairs {
+        let font_id = d.resolve_obj_id(fp.1)?;
+        match d.store.dict_get(font_id, "ToUnicode") {
+            Option.Some(tou_raw) => {
+                let tou_id = d.resolve_obj_id(tou_raw)?;
+                let tou_key = tou_id.raw();
+                if cmap_cache.contains_key(&tou_key) {
+                    let _ = font_cmap_ids.insert(string.String.from_str(fp.0.as_str()), tou_key);
+                } else {
+                    match d.decode_stream(tou_id) {
+                        Result.Ok(cmap_bytes) => {
+                            match tounicode.parse_tounicode(cmap_bytes.as_slice()) {
+                                Result.Ok(parsed) => {
+                                    let _ = cmap_cache.insert(tou_key, parsed);
+                                    let _ = font_cmap_ids.insert(string.String.from_str(fp.0.as_str()), tou_key);
+                                }
+                                Result.Err(_) => {}
+                            }
+                        }
+                        Result.Err(_) => {}
+                    }
+                }
+            }
+            Option.None => {}
+        }
+    }
+
+    return Result.Ok(font_cmap_ids);
+}
+
+fn resolve_content_refs(
+    d: &mut doc.PdfDocument,
+    contents_id: idx.Id<types.ObjSlot>,
+) -> Result<vec.Vec<types.ObjRef>, PdfError> {
+    let mut refs = vec.Vec::<types.ObjRef>.new();
+    let mut single_ref: Option<types.ObjRef> = Option.None;
+    let mut direct_arr = false;
+
+    match d.store.get(contents_id) {
+        types.CosObj.Ref(r) => {
+            single_ref = Option.Some(*r);
+        }
+        types.CosObj.Array(arr) => {
+            direct_arr = true;
+            for item in arr {
+                match d.store.get(*item) {
+                    types.CosObj.Ref(r) => {
+                        refs.push(*r);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        _ => {}
+    }
+
+    if direct_arr {
+        return Result.Ok(refs);
+    }
+
+    match single_ref {
+        Option.Some(r) => {
+            let target_id = d.get_object(r.num)?;
+            let mut is_array = false;
+            match d.store.get(target_id) {
+                types.CosObj.Array(arr) => {
+                    is_array = true;
+                    for item in arr {
+                        match d.store.get(*item) {
+                            types.CosObj.Ref(item_ref) => {
+                                refs.push(*item_ref);
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                _ => {}
+            }
+            if !is_array {
+                refs.push(r);
+            }
+        }
+        Option.None => {}
+    }
+
+    return Result.Ok(refs);
+}
+
+fn extract_all_text_from_doc(d: &mut doc.PdfDocument) -> Result<string.String, PdfError> {
+    // Runs page-tree recovery (once) if the tree is broken, so this walk sees the same pages.
+    let _ = d.page_count();
+    let Option.Some(root_ref) = d.trailer_ref("Root") else {
+        return Result.Ok(string.String.new());
+    };
+
+    let cat_id = d.get_object(root_ref.num)?;
+    let Option.Some(pages_ref) = d.store.dict_get_ref(cat_id, "Pages") else {
+        return Result.Ok(string.String.new());
+    };
+
+    let mut visited = map.HashMap::<u32, bool>.new();
+    let mut page_entries = vec.Vec::<TextPageEntry>.new();
+    collect_text_pages(d, pages_ref, Option.None, &mut visited, &mut page_entries, 0)?;
+
+    let mut cmap_cache = map.HashMap::<u32, tounicode.ToUnicodeMap>.new();
+    let mut page_store = types.CosStore.new();
+    let mut out = string.String.new();
+    for entry in &page_entries {
+        let page_id = d.get_object(entry.page_num)?;
+        let res_opt = match d.store.dict_get(page_id, "Resources") {
+            Option.Some(rid) => Option.Some(rid),
+            Option.None => entry.inherited_resources,
+        };
+        let Option.Some(contents_id) = d.store.dict_get(page_id, "Contents") else {
+            continue;
+        };
+
+        let font_cmap_ids = collect_page_font_cmap_ids(d, res_opt, &mut cmap_cache)?;
+        let stream_refs = resolve_content_refs(d, contents_id)?;
+        let mut page_buf = vec.Vec::<u8>.new();
+        for sr in &stream_refs {
+            let st_id = d.get_object(sr.num)?;
+            let decoded = d.decode_stream(st_id)?;
+            if !page_buf.is_empty() {
+                page_buf.push(chars.LF);
+            }
+            page_buf.extend_from_slice(decoded.as_slice());
+        }
+
+        page_store.objs.clear();
+        let packed = stream.parse_content_stream_packed(page_buf.as_slice(), &mut page_store)?;
+        let page_text = stream.extract_text_packed_with_cmap_cache(
+            &packed,
+            &page_store,
+            &font_cmap_ids,
+            &cmap_cache,
+        );
+        if !page_text.is_empty() {
+            if !out.is_empty() {
+                out.push('\n');
+            }
+            out.push_str(page_text.as_str());
+        }
+    }
+
+    return Result.Ok(out);
+}
+
+pub fn extract_all_text(bytes: &[u8]) -> Result<string.String, PdfError> {
+    let owned = vec.Vec::<u8>.from_slice(bytes);
+    let mut d = doc.open(owned)?;
+    return extract_all_text_from_doc(&mut d);
+}
+
+pub fn extract_all_text_with_password(bytes: &[u8], password: &[u8]) -> Result<string.String, PdfError> {
+    let owned = vec.Vec::<u8>.from_slice(bytes);
+    let mut d = doc.open_with_password(owned, password)?;
+    return extract_all_text_from_doc(&mut d);
+}
+
+struct ObjSlot {}
+
+test fn header_version_valid_and_invalid() {
+    let ok = parse_header_version(mem.str_bytes("%PDF-1.7\n"));
+    match ok {
+        Option.Some(v) => {
+            debug.assert(v.major == 1 && v.minor == 7, "expected PDF 1.7");
+        }
+        Option.None => {
+            debug.assert(false, "expected valid PDF header");
+        }
+    }
+    debug.assert(parse_header_version(mem.str_bytes("%PDF-1.")).is_none(), "short header");
+    debug.assert(parse_header_version(mem.str_bytes("NOTPDF")).is_none(), "bad magic");
+    debug.assert(parse_header_version(mem.str_bytes("%PDF-a.7")).is_none(), "non-digit major");
+}
+
+test fn flate_dep_and_std_collections() {
+    let sum = checksum.adler32(mem.str_bytes("Wikipedia"));
+    debug.assert(sum == 0x11E60398, "flate path dependency works");
+
+    let mut hm = map.HashMap::<u32, u32>.new();
+    let _ = hm.insert(1, 100);
+    let _ = hm.insert(2, 200);
+    debug.assert(*hm.get(&1).unwrap() == 100, "HashMap lookup");
+    debug.assert(hm.contains_key(&2), "HashMap contains_key");
+
+    let mut bm = map.BTreeMap::<u32, u32>.new();
+    let _ = bm.insert(10, 1000);
+    let _ = bm.insert(5, 500);
+    debug.assert(*bm.get(&5).unwrap() == 500, "BTreeMap lookup");
+
+    let mut objs = idx.IdVec::<ObjSlot, u32>.new();
+    let id0 = objs.push(42);
+    let id1 = objs.push(84);
+    debug.assert(*objs.at(id0) == 42 && *objs.at(id1) == 84, "IdVec push/at");
+}
+
+test fn lib_hello_inspect_and_open() {
+    let bytes = doc.create_hello_pdf("clef-pdf");
+    let sum = inspect(bytes.as_slice()).unwrap();
+    debug.assert(sum.version.major == 1 && sum.version.minor == 7, "summary version");
+    debug.assert(sum.page_count == 1 && !sum.encrypted, "summary 1 page");
+
+    let mut d = doc.open(bytes).unwrap();
+    debug.assert(d.page_count().unwrap() == 1, "open page_count");
+}
+
+test fn lib_showcase_extract_text_and_merge() {
+    let pdf_bytes = create_showcase_pdf();
+    let sum = inspect(pdf_bytes.as_slice()).unwrap();
+    debug.assert(sum.page_count == 2 && !sum.encrypted, "showcase has 2 pages");
+
+    let meta = ops.read_metadata(pdf_bytes.as_slice()).unwrap();
+    debug.assert(!mem.str_bytes(meta.creator.as_str()).contains(mem.str_bytes("Stave")), "creator omits Stave");
+    debug.assert(!mem.str_bytes(meta.title.as_str()).contains(mem.str_bytes("Stave")), "title omits Stave");
+
+    let txt = extract_all_text(pdf_bytes.as_slice()).unwrap();
+    let txt_sl = mem.str_bytes(txt.as_str());
+    debug.assert(txt_sl.contains(mem.str_bytes("clef-pdf: Interactive PDF Playground")), "page 1 hero heading");
+    debug.assert(txt_sl.contains(mem.str_bytes("Sample Quarterly Performance")), "page 1 vector chart heading");
+    debug.assert(txt_sl.contains(mem.str_bytes("Interactive Form & Typography Specimen")), "page 2 hero heading");
+    debug.assert(txt_sl.contains(mem.str_bytes("Standard PDF Typeface Showcase")), "page 2 typography heading");
+    debug.assert(!txt_sl.contains(mem.str_bytes("Stave")), "extracted text omits Stave");
+    debug.assert(!txt_sl.contains(mem.str_bytes("stave")), "extracted text omits lowercase stave");
+
+    let merged = builder.merge_two(pdf_bytes.as_slice(), pdf_bytes.as_slice()).unwrap();
+    let msum = inspect(merged.as_slice()).unwrap();
+    debug.assert(msum.page_count == 4, "merged showcase has 4 pages");
+    let mtxt = extract_all_text(merged.as_slice()).unwrap();
+    let mut expected_merged = string.String.from_str(txt.as_str());
+    expected_merged.push_str("\n");
+    expected_merged.push_str(txt.as_str());
+    debug.assert(mem.str_bytes(mtxt.as_str()).eq(mem.str_bytes(expected_merged.as_str())), "merged extracted text");
+}
+
+test fn lib_m3_images_fonts_tounicode_and_ops() {
+    // 1. PNG & JPEG embedding + Outlines via DocumentBuilder
+    let rgb: [u8; 12] = [255, 0, 0, 0, 255, 0, 0, 0, 255, 255, 255, 0];
+    let png_bytes = png.encode_rgb_png(2, 2, &rgb);
+    let ycbcr_jpeg: [u8; 21] = [
+        0xFF, 0xD8,
+        0xFF, 0xC0, 0x00, 0x11,
+        0x08,
+        0x00, 0x10,
+        0x00, 0x20,
+        0x03,
+        0x01, 0x22, 0x00,
+        0x02, 0x11, 0x01,
+        0x03, 0x11, 0x01,
+    ];
+
+    let mut db = builder.DocumentBuilder.new();
+    let p0 = db.add_png_page(100.0, 100.0, png_bytes.as_slice()).unwrap();
+    let p1 = db.add_jpeg_from_bytes(200.0, 100.0, &ycbcr_jpeg).unwrap();
+    let mut txt_page = stream.ContentBuilder.new();
+    txt_page.begin_text();
+    txt_page.set_font("F1", 12.0);
+    txt_page.show_text("Page 3");
+    txt_page.end_text();
+    let p2_bytes = txt_page.finish();
+    let p2 = db.add_page(612.0, 792.0, p2_bytes.as_slice());
+    db.add_outline("Image PNG", p0);
+    db.add_outline("Image JPEG", p1);
+    db.add_outline("Text Page", p2);
+    let built = db.build();
+
+    let sum = inspect(built.as_slice()).unwrap();
+    debug.assert(sum.page_count == 3, "m3 builder 3 pages");
+    let loaded_outlines = ops.read_outlines(built.as_slice()).unwrap();
+    debug.assert(loaded_outlines.len() == 3, "m3 3 outlines");
+    debug.assert(mem.str_bytes(loaded_outlines[1].title.as_str()).eq(mem.str_bytes("Image JPEG")), "outline 1 title");
+    debug.assert(loaded_outlines[2].page_index == 2, "outline 2 page_index");
+
+    // 2. Page ops: split, rotate, crop, delete
+    let split = ops.split_pdf(built.as_slice()).unwrap();
+    debug.assert(split.len() == 3, "split 3 pages");
+
+    let target_idx: [usize; 1] = [2];
+    let rot = ops.rotate_pages(built.as_slice(), &target_idx, 90).unwrap();
+    let cropped = ops.crop_pages(rot.as_slice(), &target_idx, rect(10.0, 20.0, 500.0, 700.0)).unwrap();
+    let mut d_crop = doc.open(cropped).unwrap();
+    let csum = inspect_owned(vec.Vec::<u8>.new());
+    debug.assert(csum.is_err(), "empty bytes fails inspect");
+    debug.assert(d_crop.page_count().unwrap() == 3, "cropped 3 pages");
+
+    let del_idx: [usize; 1] = [1];
+    let deleted = ops.delete_pages(built.as_slice(), &del_idx).unwrap();
+    debug.assert(inspect(deleted.as_slice()).unwrap().page_count == 2, "delete left 2 pages");
+
+    // 3. Embedded ToUnicode CMap text extraction end-to-end
+    let mappings: [(u16, u32); 3] = [(1, 0x48), (2, 0x69), (3, 0x2603)]; // "Hi☃"
+    let cmap_bytes = tounicode.build_tounicode_cmap(&mappings);
+
+    let mut store = types.CosStore.new();
+    let mut objs = vec.Vec::<writer.IndirectObj>.new();
+    let r_cat = types.ObjRef.{ num: 1, gen: 0 };
+    let r_pages = types.ObjRef.{ num: 2, gen: 0 };
+    let r_page = types.ObjRef.{ num: 3, gen: 0 };
+    let r_font = types.ObjRef.{ num: 4, gen: 0 };
+    let r_cmap = types.ObjRef.{ num: 5, gen: 0 };
+    let r_cont = types.ObjRef.{ num: 6, gen: 0 };
+
+    let mut cat = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut cat, "Type", store.add_name("Catalog"));
+    types.entries_set(&mut cat, "Pages", store.add_ref(r_pages));
+    objs.push(writer.IndirectObj.{ obj_ref: r_cat, id: store.add_dict(cat) });
+
+    let mut kids = vec.Vec::<idx.Id<types.ObjSlot>>.new();
+    kids.push(store.add_ref(r_page));
+    let mut pages = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut pages, "Type", store.add_name("Pages"));
+    types.entries_set(&mut pages, "Kids", store.add_array(kids));
+    types.entries_set(&mut pages, "Count", store.add_int(1));
+    objs.push(writer.IndirectObj.{ obj_ref: r_pages, id: store.add_dict(pages) });
+
+    let mut fmap = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut fmap, "F1", store.add_ref(r_font));
+    let mut res = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut res, "Font", store.add_dict(fmap));
+    let mut page = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut page, "Type", store.add_name("Page"));
+    types.entries_set(&mut page, "Parent", store.add_ref(r_pages));
+    types.entries_set(&mut page, "Resources", store.add_dict(res));
+    types.entries_set(&mut page, "Contents", store.add_ref(r_cont));
+    objs.push(writer.IndirectObj.{ obj_ref: r_page, id: store.add_dict(page) });
+
+    let mut font_d = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut font_d, "Type", store.add_name("Font"));
+    types.entries_set(&mut font_d, "Subtype", store.add_name("Type0"));
+    types.entries_set(&mut font_d, "ToUnicode", store.add_ref(r_cmap));
+    objs.push(writer.IndirectObj.{ obj_ref: r_font, id: store.add_dict(font_d) });
+
+    let mut cmap_d = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut cmap_d, "Filter", store.add_name("FlateDecode"));
+    objs.push(writer.IndirectObj.{ obj_ref: r_cmap, id: store.add_stream(cmap_d, deflate.zlib_compress(cmap_bytes.as_slice())) });
+
+    let mut cont_d = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut cont_d, "Filter", store.add_name("FlateDecode"));
+    let c_raw = mem.str_bytes("BT /F1 12 Tf <000100020003> Tj ET\n");
+    objs.push(writer.IndirectObj.{ obj_ref: r_cont, id: store.add_stream(cont_d, deflate.zlib_compress(c_raw)) });
+
+    let tou_pdf = writer.write_pdf(&store, objs.as_slice(), r_cat, Option.None);
+    let extracted = extract_all_text(tou_pdf.as_slice()).unwrap();
+    debug.assert(mem.str_bytes(extracted.as_str()).eq(mem.str_bytes("Hi\u{2603}")), "extract_all_text decodes ToUnicode");
+}
+
+fn build_test_ttf_5glyphs() -> vec.Vec<u8> {
+    let mut head = vec.Vec::<u8>.new();
+    sfnt.push_u16(&mut head, 1);
+    sfnt.push_u16(&mut head, 0);
+    sfnt.push_u32(&mut head, 0x00010000);
+    sfnt.push_u32(&mut head, 0);
+    sfnt.push_u32(&mut head, 0x5F0F3CF5);
+    sfnt.push_u16(&mut head, 0);
+    sfnt.push_u16(&mut head, 1000);
+    sfnt.push_zeros(&mut head, 16);
+    sfnt.push_u16(&mut head, 0);
+    sfnt.push_u16(&mut head, 0);
+    sfnt.push_u16(&mut head, 1000);
+    sfnt.push_u16(&mut head, 1000);
+    sfnt.push_u16(&mut head, 0);
+    sfnt.push_u16(&mut head, 8);
+    sfnt.push_u16(&mut head, 2);
+    sfnt.push_u16(&mut head, 1); // long loca
+    sfnt.push_u16(&mut head, 0);
+
+    let mut hhea = vec.Vec::<u8>.new();
+    sfnt.push_u16(&mut hhea, 1);
+    sfnt.push_u16(&mut hhea, 0);
+    sfnt.push_u16(&mut hhea, 800);
+    sfnt.push_u16(&mut hhea, (-200i16) as% u16);
+    sfnt.push_u16(&mut hhea, 90);
+    sfnt.push_zeros(&mut hhea, 24);
+    sfnt.push_u16(&mut hhea, 5);
+
+    let mut maxp = vec.Vec::<u8>.new();
+    sfnt.push_u32(&mut maxp, 0x00010000);
+    sfnt.push_u16(&mut maxp, 5);
+    sfnt.push_zeros(&mut maxp, 26);
+
+    let mut hmtx = vec.Vec::<u8>.new();
+    for _ in 0..5usize {
+        sfnt.push_u16(&mut hmtx, 600);
+        sfnt.push_u16(&mut hmtx, 20);
+    }
+
+    let mut post = vec.Vec::<u8>.new();
+    sfnt.push_u32(&mut post, 0x00030000);
+    sfnt.push_zeros(&mut post, 28);
+
+    // Format 4 cmap: 'A'..'C' (0x41..0x43) -> gid 1..3 (delta -64), sentinel 0xFFFF
+    let mut cmap = vec.Vec::<u8>.new();
+    sfnt.push_u16(&mut cmap, 0);
+    sfnt.push_u16(&mut cmap, 1);
+    sfnt.push_u16(&mut cmap, 3);
+    sfnt.push_u16(&mut cmap, 1);
+    sfnt.push_u32(&mut cmap, 12);
+    sfnt.push_u16(&mut cmap, 4);
+    sfnt.push_u16(&mut cmap, 32); // length: 16 + 4*2*2 = 32
+    sfnt.push_u16(&mut cmap, 0);
+    sfnt.push_u16(&mut cmap, 4); // segCountX2 = 4
+    sfnt.push_u16(&mut cmap, 4);
+    sfnt.push_u16(&mut cmap, 1);
+    sfnt.push_u16(&mut cmap, 0);
+    sfnt.push_u16(&mut cmap, 0x0043);
+    sfnt.push_u16(&mut cmap, 0xFFFF);
+    sfnt.push_u16(&mut cmap, 0);
+    sfnt.push_u16(&mut cmap, 0x0041);
+    sfnt.push_u16(&mut cmap, 0xFFFF);
+    sfnt.push_u16(&mut cmap, (-64i16) as% u16);
+    sfnt.push_u16(&mut cmap, 1);
+    sfnt.push_u16(&mut cmap, 0);
+    sfnt.push_u16(&mut cmap, 0);
+
+    let mut glyf = vec.Vec::<u8>.new();
+    let mut loca = vec.Vec::<u8>.new();
+    for _ in 0..5usize {
+        sfnt.push_u32(&mut loca, glyf.len() as% u32);
+        sfnt.push_u16(&mut glyf, 1);
+        sfnt.push_u16(&mut glyf, 0);
+        sfnt.push_u16(&mut glyf, 0);
+        sfnt.push_u16(&mut glyf, 500);
+        sfnt.push_u16(&mut glyf, 700);
+        sfnt.push_zeros(&mut glyf, 14);
+    }
+    sfnt.push_u32(&mut loca, glyf.len() as% u32);
+
+    let tags: [u32; 7] = [
+        sfnt.tag4("cmap"),
+        sfnt.tag4("glyf"),
+        sfnt.tag4("head"),
+        sfnt.tag4("hhea"),
+        sfnt.tag4("hmtx"),
+        sfnt.tag4("loca"),
+        sfnt.tag4("maxp"),
+    ];
+    let _ = post.len();
+    let mut blobs = vec.Vec::<vec.Vec<u8>>.new();
+    blobs.push(cmap);
+    blobs.push(glyf);
+    blobs.push(head);
+    blobs.push(hhea);
+    blobs.push(hmtx);
+    blobs.push(loca);
+    blobs.push(maxp);
+
+    let mut out = vec.Vec::<u8>.new();
+    sfnt.push_u32(&mut out, 0x00010000);
+    sfnt.push_u16(&mut out, 7);
+    sfnt.push_u16(&mut out, 64);
+    sfnt.push_u16(&mut out, 2);
+    sfnt.push_u16(&mut out, 48);
+    let _ = post;
+
+    // Add 8th table 'post' sorted properly: wait, tags order is cmap, glyf, head, hhea, hmtx, loca, maxp
+    // Check: p > m so 'post' would be 8th. Keeping 7 tables fails parse_font (requires post)! Include post!
+    let mut all_tags = vec.Vec::<u32>.new();
+    all_tags.extend_from_slice(&tags);
+    all_tags.push(sfnt.tag4("post"));
+    let mut p_tbl = vec.Vec::<u8>.new();
+    sfnt.push_u32(&mut p_tbl, 0x00030000);
+    sfnt.push_zeros(&mut p_tbl, 28);
+    blobs.push(p_tbl);
+
+    let mut hdr = vec.Vec::<u8>.new();
+    sfnt.push_u32(&mut hdr, 0x00010000);
+    sfnt.push_u16(&mut hdr, 8);
+    sfnt.push_u16(&mut hdr, 128);
+    sfnt.push_u16(&mut hdr, 3);
+    sfnt.push_u16(&mut hdr, 0);
+
+    let mut cur_off: usize = 12 + 8 * 16;
+    for i in 0..8usize {
+        let len = blobs[i].len();
+        sfnt.push_u32(&mut hdr, all_tags[i]);
+        sfnt.push_u32(&mut hdr, 0);
+        sfnt.push_u32(&mut hdr, cur_off as% u32);
+        sfnt.push_u32(&mut hdr, len as% u32);
+        cur_off = cur_off + ((len + 3) & (~3));
+    }
+    for i in 0..8usize {
+        hdr.extend_from_slice(blobs[i].as_slice());
+        let rem = blobs[i].len() & 3;
+        if rem != 0 {
+            sfnt.push_zeros(&mut hdr, 4 - rem);
+        }
+    }
+    let _ = out;
+    return hdr;
+}
+
+test fn lib_m3_subset_fonts_annots_and_acroforms() {
+    let ttf = build_test_ttf_5glyphs();
+    let mut db = builder.DocumentBuilder.new();
+    let fidx = db.add_font(ttf.as_slice()).unwrap();
+    let p0 = db.add_page(612.0, 792.0, mem.str_bytes(""));
+    db.add_font_text_rgb(p0, fidx, 72.0, 720.0, 14.0, 0.1, 0.2, 0.3, "AC").unwrap();
+
+    db.add_annotation(annot.link_uri(p0, rect(72.0, 700.0, 200.0, 735.0), "https://example.org"));
+    db.add_annotation(annot.text_note(p0, rect(100.0, 650.0, 124.0, 674.0), "Review note"));
+
+    db.add_form_field(form.text_field("signer", p0, rect(72.0, 580.0, 260.0, 604.0), "Alice"));
+    db.add_form_field(form.checkbox_field("approved", p0, rect(72.0, 540.0, 90.0, 558.0), false));
+
+    let pdf_bytes = db.build();
+    let sum = inspect(pdf_bytes.as_slice()).unwrap();
+    debug.assert(sum.page_count == 1 && !sum.encrypted, "1 page built");
+
+    let extracted = extract_all_text(pdf_bytes.as_slice()).unwrap();
+    debug.assert(mem.str_bytes(extracted.as_str()).eq(mem.str_bytes("AC")), "subsetted embedded font text recovered");
+
+    let annots = annot.read_annotations(pdf_bytes.as_slice()).unwrap();
+    debug.assert(annots.len() == 2, "2 non-widget annotations read back");
+
+    let fields = form.read_form_fields(pdf_bytes.as_slice()).unwrap();
+    debug.assert(fields.len() == 2, "2 form fields read back");
+    debug.assert(mem.str_bytes(fields[0].value.as_str()).eq(mem.str_bytes("Alice")), "initial field value");
+
+    let mut updates = vec.Vec::<(string.String, string.String)>.new();
+    updates.push((string.String.from_str("signer"), string.String.from_str("Bob")));
+    updates.push((string.String.from_str("approved"), string.String.from_str("Yes")));
+    let filled = form.fill_form_fields(pdf_bytes.as_slice(), updates.as_slice()).unwrap();
+    let filled_fields = form.read_form_fields(filled.as_slice()).unwrap();
+    debug.assert(mem.str_bytes(filled_fields[0].value.as_str()).eq(mem.str_bytes("Bob")), "filled text value");
+    debug.assert(mem.str_bytes(filled_fields[1].value.as_str()).eq(mem.str_bytes("Yes")), "toggled checkbox value");
+}
+
+test fn lib_m4_fax_ocg_and_tagged_pdf() {
+    // 1. Showcase PDF carries OCG layers & Tagged PDF structure tree
+    let showcase = create_showcase_pdf();
+    let cfg = ocg.read_ocgs(showcase.as_slice()).unwrap();
+    debug.assert(cfg.groups.len() == 2, "showcase has 2 layers");
+    debug.assert(cfg.groups[0].visible && !cfg.groups[1].visible, "Content visible, Watermark hidden");
+
+    let tree = tagged.read_struct_tree(showcase.as_slice()).unwrap();
+    debug.assert(tree.is_marked, "showcase is marked PDF");
+    debug.assert(tree.roots.len() == 1 && tree.elems.len() == 4, "showcase struct tree nodes");
+
+    // 2. CCITTFaxDecode stream embedded inside a PDF with indirect /DecodeParms
+    let raw_bmp: [u8; 8] = [0xAA, 0x55, 0xF0, 0x0F, 0xCC, 0x33, 0x81, 0x7E];
+    let fax_bytes = fax.encode_g4(&raw_bmp, 16, 4, true).unwrap();
+
+    let mut store = types.CosStore.new();
+    let mut objs = vec.Vec::<writer.IndirectObj>.new();
+    let r_cat = types.ObjRef.{ num: 1, gen: 0 };
+    let r_pages = types.ObjRef.{ num: 2, gen: 0 };
+    let r_dp = types.ObjRef.{ num: 3, gen: 0 };
+    let r_img = types.ObjRef.{ num: 4, gen: 0 };
+
+    let mut cat = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut cat, "Type", store.add_name("Catalog"));
+    types.entries_set(&mut cat, "Pages", store.add_ref(r_pages));
+    objs.push(writer.IndirectObj.{ obj_ref: r_cat, id: store.add_dict(cat) });
+
+    let mut pages = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut pages, "Type", store.add_name("Pages"));
+    types.entries_set(&mut pages, "Kids", store.add_array(vec.Vec::<idx.Id<types.ObjSlot>>.new()));
+    types.entries_set(&mut pages, "Count", store.add_int(0));
+    objs.push(writer.IndirectObj.{ obj_ref: r_pages, id: store.add_dict(pages) });
+
+    let mut dp = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut dp, "K", store.add_int(-1));
+    types.entries_set(&mut dp, "Columns", store.add_int(16));
+    types.entries_set(&mut dp, "Rows", store.add_int(4));
+    types.entries_set(&mut dp, "BlackIs1", store.add_bool(true));
+    objs.push(writer.IndirectObj.{ obj_ref: r_dp, id: store.add_dict(dp) });
+
+    let mut st_dict = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut st_dict, "Type", store.add_name("XObject"));
+    types.entries_set(&mut st_dict, "Subtype", store.add_name("Image"));
+    types.entries_set(&mut st_dict, "Width", store.add_int(16));
+    types.entries_set(&mut st_dict, "Height", store.add_int(4));
+    types.entries_set(&mut st_dict, "Filter", store.add_name("CCITTFaxDecode"));
+    types.entries_set(&mut st_dict, "DecodeParms", store.add_ref(r_dp));
+    objs.push(writer.IndirectObj.{ obj_ref: r_img, id: store.add_stream(st_dict, fax_bytes) });
+
+    let pdf_bytes = writer.write_pdf(&store, objs.as_slice(), r_cat, Option.None);
+    let mut d = doc.open(pdf_bytes).unwrap();
+    let img_id = d.get_object(r_img.num).unwrap();
+    let decoded = d.decode_stream(img_id).unwrap();
+    debug.assert(decoded.as_slice().eq(&raw_bmp), "PDF CCITTFaxDecode stream with indirect DecodeParms");
+}
+
+test fn lib_m4_jbig2_jpx_and_dct_streams() {
+    // 1. JBIG2Decode inside a full PDF with indirect /DecodeParms << /JBIG2Globals <Flate stream> >>
+    let mut g_pixels = vec.Vec::<u8>.new();
+    for _ in 0..16usize {
+        g_pixels.push(1);
+    }
+    let glyph = jbig2.GlyphDef.{ width: 4, height: 4, pixels: g_pixels };
+    let places: [jbig2.GlyphPlacement; 2] = [
+        jbig2.GlyphPlacement.{ sym_id: 0, x: 1, y: 5 },
+        jbig2.GlyphPlacement.{ sym_id: 0, x: 9, y: 6 },
+    ];
+    let (globals_raw, page_raw) = jbig2.encode_text_page(16, 8, &[glyph], &places).unwrap();
+    let expected_pdf_bits = jbig2.decode_pdf(page_raw.as_slice(), globals_raw.as_slice()).unwrap();
+    let globals_flate = deflate.zlib_compress(globals_raw.as_slice());
+
+    let mut store = types.CosStore.new();
+    let mut objs = vec.Vec::<writer.IndirectObj>.new();
+    let r_cat = types.ObjRef.{ num: 1, gen: 0 };
+    let r_pages = types.ObjRef.{ num: 2, gen: 0 };
+    let r_glob = types.ObjRef.{ num: 3, gen: 0 };
+    let r_dp = types.ObjRef.{ num: 4, gen: 0 };
+    let r_img = types.ObjRef.{ num: 5, gen: 0 };
+
+    let mut cat = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut cat, "Type", store.add_name("Catalog"));
+    types.entries_set(&mut cat, "Pages", store.add_ref(r_pages));
+    objs.push(writer.IndirectObj.{ obj_ref: r_cat, id: store.add_dict(cat) });
+
+    let mut pages = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut pages, "Type", store.add_name("Pages"));
+    types.entries_set(&mut pages, "Kids", store.add_array(vec.Vec::<idx.Id<types.ObjSlot>>.new()));
+    types.entries_set(&mut pages, "Count", store.add_int(0));
+    objs.push(writer.IndirectObj.{ obj_ref: r_pages, id: store.add_dict(pages) });
+
+    let mut glob_dict = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut glob_dict, "Filter", store.add_name("FlateDecode"));
+    objs.push(writer.IndirectObj.{ obj_ref: r_glob, id: store.add_stream(glob_dict, globals_flate) });
+
+    let mut dp = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut dp, "JBIG2Globals", store.add_ref(r_glob));
+    objs.push(writer.IndirectObj.{ obj_ref: r_dp, id: store.add_dict(dp) });
+
+    let mut jb2_dict = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut jb2_dict, "Type", store.add_name("XObject"));
+    types.entries_set(&mut jb2_dict, "Subtype", store.add_name("Image"));
+    types.entries_set(&mut jb2_dict, "Width", store.add_int(16));
+    types.entries_set(&mut jb2_dict, "Height", store.add_int(8));
+    types.entries_set(&mut jb2_dict, "Filter", store.add_name("JBIG2Decode"));
+    types.entries_set(&mut jb2_dict, "DecodeParms", store.add_ref(r_dp));
+    objs.push(writer.IndirectObj.{ obj_ref: r_img, id: store.add_stream(jb2_dict, page_raw) });
+
+    let jb2_pdf = writer.write_pdf(&store, objs.as_slice(), r_cat, Option.None);
+    let mut d_jb2 = doc.open(jb2_pdf).unwrap();
+    let jb2_img_id = d_jb2.get_object(r_img.num).unwrap();
+    let dec_jb2 = d_jb2.decode_stream(jb2_img_id).unwrap();
+    debug.assert(dec_jb2.as_slice().eq(expected_pdf_bits.as_slice()), "PDF JBIG2Decode with compressed JBIG2Globals");
+
+    // 2. JPXDecode and DCTDecode via DocumentBuilder + PdfDocument.decode_stream
+    let mut rgb = vec.Vec::<u8>.with_capacity(8 * 8 * 3);
+    for i in 0usize..(8 * 8 * 3) {
+        rgb.push(((i * 11 + 5) & 255) as% u8);
+    }
+    let jp2_bytes = jpx.encode_lossless_jp2(rgb.as_slice(), 8, 8, 3, 1).unwrap();
+    let jpg_bytes = jpeg.encode_rgb(rgb.as_slice(), 8, 8, 95).unwrap();
+
+    let mut db = builder.DocumentBuilder.new();
+    let _ = db.add_jpx_page(100.0, 100.0, jp2_bytes.as_slice()).unwrap();
+    let _ = db.add_jpeg_from_bytes(100.0, 100.0, jpg_bytes.as_slice()).unwrap();
+    let built = db.build();
+    let mut d_img = doc.open(built).unwrap();
+    debug.assert(d_img.page_count().unwrap() == 2, "2 image pages (JPX + DCT)");
+
+    // Locate the two Image XObjects in the built PDF and decode both
+    let mut found_jpx = false;
+    let mut found_dct = false;
+    for num in 1..20u32 {
+        match d_img.get_object(num) {
+            Result.Ok(oid) => {
+                match d_img.store.dict_get_name(oid, "Filter") {
+                    Option.Some(fname) => {
+                        if mem.str_bytes(fname).eq(mem.str_bytes("JPXDecode")) {
+                            let pixels = d_img.decode_stream(oid).unwrap();
+                            debug.assert(pixels.as_slice().eq(rgb.as_slice()), "JPX XObject exact pixels");
+                            found_jpx = true;
+                        } else if mem.str_bytes(fname).eq(mem.str_bytes("DCTDecode")) {
+                            let pixels = d_img.decode_stream(oid).unwrap();
+                            debug.assert(pixels.len() == 8 * 8 * 3, "DCT XObject pixel len");
+                            found_dct = true;
+                        }
+                    }
+                    Option.None => {}
+                }
+            }
+            Result.Err(_) => {}
+        }
+    }
+    debug.assert(found_jpx && found_dct, "found and decoded both JPXDecode and DCTDecode XObjects");
+}
+
+pub fn render_page_rgba(pdf_bytes: &[u8], page_index: usize, scale: f32) -> Result<raster.TileBuffer, PdfError> {
+    let dl = eval.build_display_list_from_bytes(pdf_bytes, page_index)?;
+    return raster.render_page_rgba(&dl, scale);
+}
+
+pub fn render_page_rgba_with_password(
+    pdf_bytes: &[u8],
+    password: &[u8],
+    page_index: usize,
+    scale: f32,
+) -> Result<raster.TileBuffer, PdfError> {
+    let dl = eval.build_display_list_from_bytes_with_password(pdf_bytes, password, page_index)?;
+    return raster.render_page_rgba(&dl, scale);
+}
+
+pub fn render_page_png(pdf_bytes: &[u8], page_index: usize, scale: f32) -> Result<vec.Vec<u8>, PdfError> {
+    let dl = eval.build_display_list_from_bytes(pdf_bytes, page_index)?;
+    let buf = raster.render_page_rgba(&dl, scale)?;
+    return Result.Ok(png.encode_rgba_png(buf.width, buf.height, buf.rgba.as_slice()));
+}
+
+test fn showcase_render_and_png_roundtrip() {
+    let pdf_bytes = create_showcase_pdf();
+    let dl = eval.build_display_list_from_bytes(pdf_bytes.as_slice(), 0).unwrap();
+    let buf = raster.render_page_rgba(&dl, 0.25).unwrap();
+    debug.assert(buf.width == 153 && buf.height == 198, "0.25x showcase page dims");
+
+    // Check top blue banner pixel at (18, 14) -> x_pdf=72, y_pdf=736 inside [54..558, 690..746]
+    let o = (14 * (buf.width as usize) + 18) * 4;
+    debug.assert(buf.rgba[o] < 50 && buf.rgba[o + 2] > 90, "showcase banner blue");
+
+    // Verify white title text pixels appear inside the banner (y_px 13..22)
+    let mut white_cnt: usize = 0;
+    for y in 13..23usize {
+        for x in 18..90usize {
+            let po = (y * (buf.width as usize) + x) * 4;
+            if buf.rgba[po] > 135 && buf.rgba[po + 1] > 135 && buf.rgba[po + 2] > 135 {
+                white_cnt = white_cnt + 1;
+            }
+        }
+    }
+    debug.assert(white_cnt > 10, "showcase white title text in banner");
+
+    let png_bytes = png.encode_rgba_png(buf.width, buf.height, buf.rgba.as_slice());
+    let dec = png.decode_png(png_bytes.as_slice()).unwrap();
+    debug.assert(dec.width == 153 && dec.height == 198, "showcase PNG roundtrip dims");
+}
+
+test fn lib_encrypt_open_extract_and_render_rc4_aes128() {
+    let plain = doc.create_hello_pdf("Top Secret!");
+    let user_pw = mem.str_bytes("pass123");
+    let owner_pw = mem.str_bytes("admin123");
+    let wrong_pw = mem.str_bytes("nope");
+
+    for use_aes in [false, true] {
+        let enc = encrypt.encrypt_pdf(plain.as_slice(), user_pw, owner_pw, -3904, use_aes).unwrap();
+
+        let enc_copy1 = vec.Vec::<u8>.from_slice(enc.as_slice());
+        match doc.open(enc_copy1) {
+            Result.Err(error.PdfError.UnsupportedEncryption) => {}
+            _ => { debug.assert(false, "open must return UnsupportedEncryption"); }
+        }
+
+        let enc_copy2 = vec.Vec::<u8>.from_slice(enc.as_slice());
+        match doc.open_with_password(enc_copy2, wrong_pw) {
+            Result.Err(error.PdfError.InvalidPassword) => {}
+            _ => { debug.assert(false, "wrong pw must return InvalidPassword"); }
+        }
+
+        let enc_copy3 = vec.Vec::<u8>.from_slice(enc.as_slice());
+        let mut opened = doc.open_with_password(enc_copy3, user_pw).unwrap();
+        debug.assert(opened.page_count().unwrap() == 1, "encrypted page count 1");
+
+        let txt = extract_all_text_with_password(enc.as_slice(), user_pw).unwrap();
+        debug.assert(mem.str_bytes(txt.as_str()).eq(mem.str_bytes("Top Secret!")), "extracted text from encrypted PDF");
+
+        let rendered = render_page_rgba_with_password(enc.as_slice(), user_pw, 0, 0.25).unwrap();
+        debug.assert(rendered.width == 153 && rendered.height == 198, "rendered encrypted PDF dims");
+    }
+}
+
+fn replace_all_bytes(src: &[u8], from_pat: &[u8], to_pat: &[u8]) -> vec.Vec<u8> {
+    let mut out = vec.Vec::<u8>.with_capacity(src.len());
+    let mut i: usize = 0;
+    while i < src.len() {
+        if i + from_pat.len() <= src.len() && (&src[i..(i + from_pat.len())]).eq(from_pat) {
+            out.extend_from_slice(to_pat);
+            i = i + from_pat.len();
+        } else {
+            out.push(src[i]);
+            i = i + 1;
+        }
+    }
+    return out;
+}
+
+fn assert_repaired_opens(bytes: &[u8], what: &str) {
+    match extract_all_text(bytes) {
+        Result.Ok(txt) => {
+            debug.assert(txt.contains("Repair me"), what);
+        }
+        Result.Err(_) => {
+            debug.assert(false, what);
+        }
+    }
+    let sum = inspect(bytes).unwrap();
+    debug.assert(sum.page_count == 1 && sum.has_root, what);
+}
+
+test fn open_repairs_damaged_xref_and_structure() {
+    let good = doc.create_hello_pdf("Repair me");
+    let g = good.as_slice();
+    assert_repaired_opens(g, "clean file");
+
+    // Every offset shifted: bytes inserted after the header line.
+    let hdr_end = g.find_byte(chars.LF).unwrap() + 1;
+    let mut shifted = vec.Vec::<u8>.from_slice(&g[0..hdr_end]);
+    shifted.extend_from_slice(mem.str_bytes("%junk\n"));
+    shifted.extend_from_slice(&g[hdr_end..g.len()]);
+    assert_repaired_opens(shifted.as_slice(), "offsets shifted by inserted bytes");
+
+    // LF -> CRLF rewrite without fixing offsets or /Length.
+    let crlf = replace_all_bytes(g, mem.str_bytes("\n"), mem.str_bytes("\r\n"));
+    assert_repaired_opens(crlf.as_slice(), "CRLF rewrite");
+
+    // LF -> CR (classic Mac): bare CR after `stream`.
+    let cr = replace_all_bytes(g, mem.str_bytes("\n"), mem.str_bytes("\r"));
+    assert_repaired_opens(cr.as_slice(), "CR-only rewrite");
+
+    // Truncated right before the xref section: no xref, no trailer, no startxref.
+    let xref_at = g.find_slice(mem.str_bytes("\nxref")).unwrap() + 1;
+    assert_repaired_opens(&g[0..xref_at], "truncated before xref");
+
+    // Junk before the header (past 1 KiB) and after %%EOF (past the old 2 KiB tail window).
+    let mut wrapped = vec.Vec::<u8>.new();
+    for _ in 0..2048usize {
+        wrapped.push(0xA5);
+    }
+    wrapped.extend_from_slice(g);
+    for _ in 0..4096usize {
+        wrapped.push(0x5A);
+    }
+    assert_repaired_opens(wrapped.as_slice(), "junk around the file");
+
+    // No /Root in the trailer: the catalog is found by scanning.
+    let no_root = replace_all_bytes(g, mem.str_bytes("/Root"), mem.str_bytes("/Xoot"));
+    assert_repaired_opens(no_root.as_slice(), "trailer without /Root");
+
+    // Missing endobj keywords.
+    let no_endobj = replace_all_bytes(g, mem.str_bytes("endobj"), mem.str_bytes("      "));
+    assert_repaired_opens(no_endobj.as_slice(), "missing endobj");
+
+    // Not PDFs: reported as InvalidHeader, never opened.
+    let html = mem.str_bytes("<!DOCTYPE html><html><body>404 Not Found</body></html>\n");
+    match doc.open(vec.Vec::<u8>.from_slice(html)) {
+        Result.Err(PdfError.InvalidHeader) => {}
+        _ => { debug.assert(false, "HTML must be rejected with InvalidHeader"); }
+    }
+    match doc.open(vec.Vec::<u8>.from_slice(mem.str_bytes("%PDF-1.4\n"))) {
+        Result.Err(_) => {}
+        Result.Ok(_) => { debug.assert(false, "header-only input must be rejected"); }
+    }
+}
+
+test fn repaired_documents_skip_incremental_append() {
+    let good = doc.create_hello_pdf("Repair me");
+    let mut d = doc.open(vec.Vec::<u8>.from_slice(good.as_slice())).unwrap();
+    debug.assert(!d.xref_table.repaired && d.prepare_incremental().is_some(), "healthy file appends");
+    let crlf = replace_all_bytes(good.as_slice(), mem.str_bytes("\n"), mem.str_bytes("\r\n"));
+    let mut r = doc.open(crlf).unwrap();
+    debug.assert(r.xref_table.repaired && r.prepare_incremental().is_none(), "repaired file is rewritten");
+}
+
+// Test helper: a classic-xref PDF whose objects 1..=n are `bodies` (object 1 is the catalog).
+fn raw_pdf(bodies: &[vec.Vec<u8>]) -> vec.Vec<u8> {
+    let mut out = vec.Vec::<u8>.from_slice(mem.str_bytes("%PDF-1.7\n"));
+    let mut offsets = vec.Vec::<usize>.new();
+    for k in 0..bodies.len() {
+        offsets.push(out.len());
+        push_dec(&mut out, k + 1, 0);
+        out.extend_from_slice(mem.str_bytes(" 0 obj\n"));
+        out.extend_from_slice(bodies[k].as_slice());
+        out.extend_from_slice(mem.str_bytes("\nendobj\n"));
+    }
+    let xref_at = out.len();
+    out.extend_from_slice(mem.str_bytes("xref\n0 "));
+    push_dec(&mut out, bodies.len() + 1, 0);
+    out.extend_from_slice(mem.str_bytes("\n0000000000 65535 f \n"));
+    for k in 0..offsets.len() {
+        push_dec(&mut out, offsets[k], 10);
+        out.extend_from_slice(mem.str_bytes(" 00000 n \n"));
+    }
+    out.extend_from_slice(mem.str_bytes("trailer\n<< /Size "));
+    push_dec(&mut out, bodies.len() + 1, 0);
+    out.extend_from_slice(mem.str_bytes(" /Root 1 0 R >>\nstartxref\n"));
+    push_dec(&mut out, xref_at, 0);
+    out.extend_from_slice(mem.str_bytes("\n%%EOF\n"));
+    return out;
+}
+
+fn push_dec(out: &mut vec.Vec<u8>, v: usize, width: usize) {
+    let mut digits = vec.Vec::<u8>.new();
+    let mut x = v;
+    loop {
+        digits.push(0x30 + ((x % 10) as% u8));
+        x = x / 10;
+        if x == 0 {
+            break;
+        }
+    }
+    while digits.len() < width {
+        digits.push(0x30);
+    }
+    let mut i = digits.len();
+    while i > 0 {
+        i = i - 1;
+        out.push(digits[i]);
+    }
+}
+
+fn body(s: &str) -> vec.Vec<u8> {
+    return vec.Vec::<u8>.from_slice(mem.str_bytes(s));
+}
+
+fn stream_body(dict_extra: &str, data: &[u8]) -> vec.Vec<u8> {
+    let mut b = body("<< /Length ");
+    push_dec(&mut b, data.len(), 0);
+    b.extend_from_slice(mem.str_bytes(" "));
+    b.extend_from_slice(mem.str_bytes(dict_extra));
+    b.extend_from_slice(mem.str_bytes(" >>\nstream\n"));
+    b.extend_from_slice(data);
+    b.extend_from_slice(mem.str_bytes("\nendstream"));
+    return b;
+}
+
+// Test helper: true when `needle` is in the file bytes or in any decoded stream of the file.
+fn file_has_text(pdf_bytes: &[u8], needle: &str) -> bool {
+    let nb = mem.str_bytes(needle);
+    if pdf_bytes.contains(nb) {
+        return true;
+    }
+    let mut d = doc.open(vec.Vec::<u8>.from_slice(pdf_bytes)).unwrap();
+    let max_num = d.xref_table.size;
+    for num in 1..max_num {
+        match d.get_object(num) {
+            Result.Ok(oid) => {
+                if d.store.is_stream(oid) {
+                    match d.decode_stream(oid) {
+                        Result.Ok(dec) => {
+                            if dec.as_slice().contains(nb) {
+                                return true;
+                            }
+                        }
+                        Result.Err(_) => {}
+                    }
+                }
+            }
+            Result.Err(_) => {}
+        }
+    }
+    return false;
+}
+
+// Test fixture: 3 pages. Page 1 links to page 2 (GoTo) and shows one widget of field `shared`; page 2 has
+// field `gone_field`, a comment and the other `shared` widget; page 3 has field `kept_field`.
+fn three_pages_with_fields_and_link() -> vec.Vec<u8> {
+    let bodies: [vec.Vec<u8>; 17] = [
+        body("<< /Type /Catalog /Pages 2 0 R /AcroForm 13 0 R >>"),
+        body("<< /Type /Pages /Kids [3 0 R 4 0 R 5 0 R] /Count 3 >>"),
+        body("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 300] /Resources << /Font << /F1 15 0 R >> >> /Contents 6 0 R /Annots [9 0 R 12 0 R] >>"),
+        body("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 300] /Resources << /Font << /F1 15 0 R >> >> /Contents 7 0 R /Annots [10 0 R 11 0 R 14 0 R] >>"),
+        body("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 300] /Resources << /Font << /F1 15 0 R >> >> /Contents 8 0 R /Annots [16 0 R] >>"),
+        stream_body("", mem.str_bytes("BT /F1 12 Tf 20 270 Td (KEEP-PAGE-ONE) Tj ET")),
+        stream_body("", mem.str_bytes("BT /F1 12 Tf 20 270 Td (DELETED-PAGE-SECRET) Tj ET")),
+        stream_body("", mem.str_bytes("BT /F1 12 Tf 20 270 Td (KEEP-PAGE-THREE) Tj ET")),
+        body("<< /Type /Annot /Subtype /Link /Rect [20 200 120 220] /Border [0 0 0] /A << /S /GoTo /D [4 0 R /Fit] >> >>"),
+        body("<< /Type /Annot /Subtype /Widget /FT /Tx /T (gone_field) /V (GONE-FIELD-VALUE) /Rect [20 100 200 124] /P 4 0 R >>"),
+        body("<< /Type /Annot /Subtype /Text /Rect [20 150 40 170] /Contents (DELETED-COMMENT) /P 4 0 R >>"),
+        body("<< /Type /Annot /Subtype /Widget /Parent 17 0 R /Rect [20 100 200 124] /P 3 0 R >>"),
+        body("<< /Fields [10 0 R 16 0 R 17 0 R] /DA (/Helv 12 Tf 0 g) /CO [10 0 R] >>"),
+        body("<< /Type /Annot /Subtype /Widget /Parent 17 0 R /Rect [20 60 200 84] /P 4 0 R /TU (DELETED-WIDGET-TIP) >>"),
+        body("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>"),
+        body("<< /Type /Annot /Subtype /Widget /FT /Tx /T (kept_field) /V (KEPT-VALUE) /Rect [20 100 200 124] /P 5 0 R >>"),
+        body("<< /FT /Tx /T (shared) /V (SHARED-VALUE) /Kids [12 0 R 14 0 R] >>"),
+    ];
+    return raw_pdf(&bodies);
+}
+
+test fn deleted_page_leaves_no_content_fields_or_comments_behind() {
+    let src = three_pages_with_fields_and_link();
+    debug.assert(file_has_text(src.as_slice(), "DELETED-PAGE-SECRET"), "fixture carries the page text");
+
+    let out = ops.delete_pages(src.as_slice(), &[1usize]).unwrap();
+    let mut d = doc.open(vec.Vec::<u8>.from_slice(out.as_slice())).unwrap();
+    debug.assert(d.page_count().unwrap() == 2, "two pages left");
+    // The link on page 1 targets the deleted page: following it must not copy that page back in.
+    let gone: [&str; 5] = ["DELETED-PAGE-SECRET", "GONE-FIELD-VALUE", "gone_field", "DELETED-COMMENT", "DELETED-WIDGET-TIP"];
+    for g in &gone {
+        debug.assert(!file_has_text(out.as_slice(), *g), "nothing of the deleted page is left in the file");
+    }
+    let kept: [&str; 4] = ["KEEP-PAGE-ONE", "KEEP-PAGE-THREE", "KEPT-VALUE", "SHARED-VALUE"];
+    for k in &kept {
+        debug.assert(file_has_text(out.as_slice(), *k), "kept pages and their fields stay");
+    }
+    let fields = form.read_form_fields(out.as_slice()).unwrap();
+    let mut names = vec.Vec::<string.String>.new();
+    for f in &fields {
+        names.push(string.String.from_str(f.name.as_str()));
+    }
+    let mut has_kept = false;
+    let mut has_shared = false;
+    for n in &names {
+        debug.assert(!n.as_str().eq("gone_field"), "deleted page's field is not in /Fields");
+        if n.as_str().eq("kept_field") {
+            has_kept = true;
+        }
+        if n.as_str().eq("shared") {
+            has_shared = true;
+        }
+    }
+    debug.assert(has_kept && has_shared, "fields on kept pages stay fillable");
+    let annots = annot.read_annotations(out.as_slice()).unwrap();
+    for a in &annots {
+        debug.assert(!a.contents.as_str().eq("DELETED-COMMENT"), "deleted page's comment is gone");
+    }
+
+    // Extract Pages shares the copy: page 1 alone brings neither page 2 nor page 3 with it.
+    let one = ops.extract_pages(src.as_slice(), &[0usize]).unwrap();
+    let only: [&str; 4] = ["DELETED-PAGE-SECRET", "GONE-FIELD-VALUE", "KEEP-PAGE-THREE", "KEPT-VALUE"];
+    for o in &only {
+        debug.assert(!file_has_text(one.as_slice(), *o), "extracted page carries no other page");
+    }
+    debug.assert(file_has_text(one.as_slice(), "KEEP-PAGE-ONE"), "extracted page kept");
+}
+
+// Test fixture: 3 pages; page 2 is the one deleted. Page 1 has links to page 2 (GoTo, a PDF 1.1 name, a name-tree
+// string) and one to page 3 by name, and shows a hidden layer. Bookmarks: one to page 2 with a child to page 3, one
+// to page 1. Labels i, DELETED-LABEL, 7; page 2 alone uses the DELETED-LAYER layer; one attachment.
+fn pages_with_navigation_labels_and_layers() -> vec.Vec<u8> {
+    let bodies: [vec.Vec<u8>; 27] = [
+        body("<< /Type /Catalog /Pages 2 0 R /Outlines 6 0 R /Names << /Dests 10 0 R /EmbeddedFiles 11 0 R >> /Dests << /DELETED-OLDDEST [4 0 R /Fit] /KEPT-OLDDEST [5 0 R /Fit] >> /PageLabels 14 0 R /OCProperties 15 0 R /PageMode /UseOutlines >>"),
+        body("<< /Type /Pages /Kids [3 0 R 4 0 R 5 0 R] /Count 3 >>"),
+        body("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 300] /Resources << /Font << /F1 18 0 R >> /Properties << /OCH 16 0 R >> >> /Contents 19 0 R /Annots [22 0 R 23 0 R 24 0 R 25 0 R] >>"),
+        body("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 300] /Resources << /Font << /F1 18 0 R >> /Properties << /OCD 17 0 R >> >> /Contents 20 0 R >>"),
+        body("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 300] /Resources << /Font << /F1 18 0 R >> >> /Contents 21 0 R >>"),
+        body("<< /Type /Outlines /First 7 0 R /Last 9 0 R /Count 3 >>"),
+        body("<< /Title (DELETED-BOOKMARK) /Dest [4 0 R /Fit] /Parent 6 0 R /Next 9 0 R /First 8 0 R /Last 8 0 R /Count 1 >>"),
+        body("<< /Title (CHILD-OF-DELETED) /A << /S /GoTo /D (KEPT-NAMEDEST) >> /Parent 7 0 R >>"),
+        body("<< /Title (KEPT-BOOKMARK) /Dest [3 0 R /Fit] /Parent 6 0 R /Prev 7 0 R >>"),
+        body("<< /Kids [26 0 R] >>"),
+        body("<< /Names [(notes.txt) 12 0 R] >>"),
+        body("<< /Type /Filespec /F (notes.txt) /EF << /F 13 0 R >> >>"),
+        stream_body("/Type /EmbeddedFile", mem.str_bytes("ATTACHED-NOTES")),
+        body("<< /Nums [0 << /S /r >> 1 << /P (DELETED-LABEL) >> 2 << /S /D /St 7 >>] >>"),
+        body("<< /OCGs [16 0 R 17 0 R] /D << /Order [16 0 R 17 0 R] /OFF [16 0 R] >> >>"),
+        body("<< /Type /OCG /Name (HIDDEN-LAYER) >>"),
+        body("<< /Type /OCG /Name (DELETED-LAYER) >>"),
+        body("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>"),
+        stream_body("", mem.str_bytes("BT /F1 12 Tf 20 270 Td (KEEP-PAGE-ONE) Tj ET /OC /OCH BDC BT /F1 12 Tf 20 240 Td (HIDDEN-ON-KEPT) Tj ET EMC")),
+        stream_body("", mem.str_bytes("/OC /OCD BDC BT /F1 12 Tf 20 270 Td (DELETED-PAGE-SECRET) Tj ET EMC")),
+        stream_body("", mem.str_bytes("BT /F1 12 Tf 20 270 Td (KEEP-PAGE-THREE) Tj ET")),
+        body("<< /Type /Annot /Subtype /Link /Rect [20 200 120 220] /A << /S /GoTo /D [4 0 R /Fit] >> /NM (DEAD-GOTO-LINK) >>"),
+        body("<< /Type /Annot /Subtype /Link /Rect [20 170 120 190] /Dest /DELETED-OLDDEST /NM (DEAD-NAME-LINK) >>"),
+        body("<< /Type /Annot /Subtype /Link /Rect [20 140 120 160] /Dest (DELETED-NAMEDEST) /NM (DEAD-STRING-LINK) >>"),
+        body("<< /Type /Annot /Subtype /Link /Rect [20 110 120 130] /Dest (KEPT-NAMEDEST) /NM (KEPT-LINK) >>"),
+        body("<< /Limits [(DELETED-NAMEDEST) (KEPT-NAMEDEST)] /Names [(DELETED-NAMEDEST) 27 0 R (KEPT-NAMEDEST) << /D [5 0 R /Fit] >>] >>"),
+        body("[4 0 R /Fit]"),
+    ];
+    return raw_pdf(&bodies);
+}
+
+fn page_labels_of(pdf: &[u8]) -> vec.Vec<string.String> {
+    let n = doc.open(vec.Vec::<u8>.from_slice(pdf)).unwrap().page_count().unwrap();
+    let ranges = labels.read_page_labels(pdf).unwrap();
+    return labels.resolve_page_labels(ranges.as_slice(), n);
+}
+
+fn labels_are(got: &[string.String], want: &[&str]) -> bool {
+    if got.len() != want.len() {
+        return false;
+    }
+    for i in 0..got.len() {
+        if !got[i].as_str().eq(want[i]) {
+            return false;
+        }
+    }
+    return true;
+}
+
+fn page_shows_text(pdf: &[u8], page: usize, needle: &str) -> bool {
+    let list = eval.build_display_list_from_bytes(pdf, page).unwrap();
+    for r in &list.text_runs {
+        if r.text.as_str().contains(needle) {
+            return true;
+        }
+    }
+    return false;
+}
+
+test fn deleted_page_leaves_no_links_bookmarks_dests_or_labels_and_keeps_the_rest() {
+    let src = pages_with_navigation_labels_and_layers();
+    debug.assert(labels_are(page_labels_of(src.as_slice()).as_slice(), &["i", "DELETED-LABEL", "7"]), "fixture labels");
+    debug.assert(showcase_layer_state(src.as_slice(), "HIDDEN-LAYER") == 0, "fixture layer hidden");
+    debug.assert(!page_shows_text(src.as_slice(), 0, "HIDDEN-ON-KEPT"), "fixture hides the layer's text");
+
+    let out = ops.delete_pages(src.as_slice(), &[1usize]).unwrap();
+    let gone: [&str; 8] = ["DELETED-PAGE-SECRET", "DEAD-GOTO-LINK", "DEAD-NAME-LINK", "DEAD-STRING-LINK", "DELETED-BOOKMARK", "DELETED-NAMEDEST", "DELETED-OLDDEST", "DELETED-LABEL"];
+    for g in &gone {
+        debug.assert(!file_has_text(out.as_slice(), *g), "nothing that went to the deleted page is left in the file");
+    }
+    debug.assert(!file_has_text(out.as_slice(), "DELETED-LAYER"), "a layer only the deleted page used is gone");
+    // Links: only the one to a kept page is left, and it still goes there (page 3 is now page 2).
+    let annots = annot.read_annotations(out.as_slice()).unwrap();
+    let mut links: usize = 0;
+    for a in &annots {
+        match a.kind {
+            annot.AnnotKind.LinkGoTo(target) => {
+                links = links + 1;
+                debug.assert(target == 1, "kept link goes to the old page 3");
+            }
+            _ => {}
+        }
+    }
+    debug.assert(links == 1, "dead links dropped, kept link stays");
+    debug.assert(file_has_text(out.as_slice(), "KEPT-LINK") && file_has_text(out.as_slice(), "KEPT-NAMEDEST"), "kept link and its named destination stay");
+    debug.assert(file_has_text(out.as_slice(), "KEPT-OLDDEST"), "kept PDF 1.1 named destination stays");
+    // Bookmarks: the one to the deleted page is gone, its child moves up, the rest stays.
+    let ol = ops.read_outlines(out.as_slice()).unwrap();
+    debug.assert(ol.len() == 2, "two bookmarks left");
+    debug.assert(ol[0].title.as_str().eq("CHILD-OF-DELETED") && ol[0].level == 0 && ol[0].page_index == 1, "child of the removed bookmark takes its place");
+    debug.assert(ol[1].title.as_str().eq("KEPT-BOOKMARK") && ol[1].level == 0 && ol[1].page_index == 0, "bookmark to a kept page stays");
+    // Labels, layers, attachments and viewer settings stay.
+    debug.assert(labels_are(page_labels_of(out.as_slice()).as_slice(), &["i", "7"]), "kept pages keep their labels");
+    debug.assert(showcase_layer_state(out.as_slice(), "HIDDEN-LAYER") == 0, "hidden layer stays hidden");
+    debug.assert(!page_shows_text(out.as_slice(), 0, "HIDDEN-ON-KEPT"), "hidden layer's text stays hidden on the kept page");
+    debug.assert(attach.read_attachments(out.as_slice()).unwrap().len() == 1, "attachment stays");
+    debug.assert(file_has_text(out.as_slice(), "/UseOutlines"), "viewer settings stay");
+
+    // Reorder (Organize) keeps labels with their pages and drops what went to a removed page.
+    let re = ops.reorder_pages_maybe_pw(src.as_slice(), Option.None, &[2usize, 0]).unwrap();
+    debug.assert(labels_are(page_labels_of(re.as_slice()).as_slice(), &["7", "i"]), "reordered pages keep their labels");
+    debug.assert(attach.read_attachments(re.as_slice()).unwrap().len() == 1, "reorder keeps attachments");
+    debug.assert(!file_has_text(re.as_slice(), "DEAD-GOTO-LINK") && !file_has_text(re.as_slice(), "DELETED-BOOKMARK"), "reorder drops what went to the removed page");
+
+    // Extract Pages: same navigation and labels, but not the document's attachments.
+    let ex = ops.extract_pages(src.as_slice(), &[2usize, 0]).unwrap();
+    debug.assert(labels_are(page_labels_of(ex.as_slice()).as_slice(), &["7", "i"]), "extracted pages keep their labels");
+    debug.assert(attach.read_attachments(ex.as_slice()).unwrap().is_empty(), "extract leaves attachments behind");
+    debug.assert(showcase_layer_state(ex.as_slice(), "HIDDEN-LAYER") == 0, "extracted page keeps the layer hidden");
+    let ex_ol = ops.read_outlines(ex.as_slice()).unwrap();
+    debug.assert(ex_ol.len() == 2 && ex_ol[0].page_index == 0 && ex_ol[1].page_index == 1, "extract keeps bookmarks to extracted pages");
+    for g in &gone {
+        debug.assert(!file_has_text(ex.as_slice(), *g), "extract carries nothing that went to the left-out page");
+    }
+
+    // Split: each part keeps only its own page's label and bookmarks.
+    let parts = ops.split_pdf(src.as_slice()).unwrap();
+    debug.assert(labels_are(page_labels_of(parts[2].as_slice()).as_slice(), &["7"]), "split part keeps its label");
+    let p0_ol = ops.read_outlines(parts[0].as_slice()).unwrap();
+    debug.assert(p0_ol.len() == 1 && p0_ol[0].title.as_str().eq("KEPT-BOOKMARK"), "split part keeps only its bookmark");
+
+    // Plain page numbers stay plain page numbers after a delete.
+    let mut plain = vec.Vec::<labels.PageLabelRange>.new();
+    plain.push(labels.PageLabelRange.{ start_page: 0, style: labels.PageLabelStyle.Decimal, prefix: string.String.new(), start_num: 1 });
+    let numbered = labels.set_page_labels(src.as_slice(), plain.as_slice()).unwrap();
+    let del_plain = ops.delete_pages(numbered.as_slice(), &[0usize]).unwrap();
+    debug.assert(labels_are(page_labels_of(del_plain.as_slice()).as_slice(), &["1", "2"]), "plain page numbers renumber");
+}
+
+fn page_item_count(bytes: &[u8], page: usize) -> usize {
+    return match eval.build_display_list_from_bytes(bytes, page) {
+        Result.Ok(list) => list.items.len(),
+        Result.Err(_) => 0,
+    };
+}
+
+test fn damaged_page_content_degrades_instead_of_failing() {
+    // Content: a stream that breaks off in a syntax error, a dangling reference, a truncated
+    // Flate stream, and an image whose filter is unsupported. Everything decodable still paints.
+    let mut flate_src = vec.Vec::<u8>.new();
+    // Different numbers on every line, so that half of the compressed stream holds whole operators.
+    for i in 0..200usize {
+        let x = i * 37 % 101;
+        let y = i * 53 % 97;
+        flate_src.extend_from_slice(mem.str_bytes(f"0 1 0 rg {x} {y} 30 30 re f\n".as_str()));
+    }
+    let z = deflate.zlib_compress(flate_src.as_slice());
+    let cut = &z.as_slice()[0..(z.len() / 2)];
+    let bodies: [vec.Vec<u8>; 7] = [
+        body("<< /Type /Catalog /Pages 2 0 R >>"),
+        body("<< /Type /Pages /Kids [3 0 R] /Count 1 >>"),
+        body("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Contents [4 0 R 99 0 R 5 0 R 6 0 R] /Resources << /XObject << /Im1 7 0 R >> >> >>"),
+        stream_body("", mem.str_bytes("0 0 1 rg 10 10 50 50 re f ) [ 1 2 3 4 re f")),
+        stream_body("/Filter /FlateDecode", cut),
+        stream_body("", mem.str_bytes("q 50 0 0 50 100 100 cm /Im1 Do Q 1 0 0 rg 150 150 20 20 re f")),
+        stream_body("/Type /XObject /Subtype /Image /Width 2 /Height 2 /ColorSpace /DeviceGray /BitsPerComponent 8 /Filter /NoSuchFilter", mem.str_bytes("garbage")),
+    ];
+    let pdf = raw_pdf(&bodies);
+    // 1 rect from the broken stream, at least 1 from the truncated Flate data, 1 after the image.
+    let items = page_item_count(pdf.as_slice(), 0);
+    debug.assert(items >= 3, "damaged content keeps decodable operators");
+    debug.assert(render_page_rgba(pdf.as_slice(), 0, 0.5).is_ok(), "damaged page renders");
+}
+
+// One page that draws image 5; object 6 is its `/SMask` or `/Mask` when the dictionary names one.
+fn image_page_pdf(image: &[u8], second: &[u8]) -> vec.Vec<u8> {
+    let bodies: [vec.Vec<u8>; 6] = [
+        body("<< /Type /Catalog /Pages 2 0 R >>"),
+        body("<< /Type /Pages /Kids [3 0 R] /Count 1 >>"),
+        body("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Contents 4 0 R /Resources << /XObject << /Im1 5 0 R >> >> >>"),
+        stream_body("", mem.str_bytes("0.2 0.4 0.6 rg 100 0 0 100 0 0 cm /Im1 Do")),
+        vec.Vec.from_slice(image),
+        vec.Vec.from_slice(second),
+    ];
+    return raw_pdf(&bodies);
+}
+
+// The 37x19 samples of the tests below, `bits` each: packed as in an unfiltered PDF image, and as a JPEG 2000 file.
+fn low_depth_samples(bits: u8) -> (vec.Vec<u8>, vec.Vec<u8>) {
+    let stride = (37 * (bits as usize) + 7) / 8;
+    let mut packed = vec.Vec.filled(stride * 19, 0u8);
+    let mut shifted = vec.Vec::<u8>.new();
+    for y in 0..19usize {
+        for x in 0..37usize {
+            let v = ((x * 7 + y * 5 + x * y / 9) % (1usize << (bits as usize))) as% u8;
+            let at = x * (bits as usize);
+            packed[y * stride + at / 8] = packed[y * stride + at / 8] | (v << (8 - bits - ((at % 8) as% u8)));
+            // The encoder subtracts 128 from its 8-bit samples; for a `bits` bit file it has to be `2^(bits - 1)`.
+            shifted.push(v + (128 - (1u8 << (bits - 1))));
+        }
+    }
+    let mut file = jpx.encode_lossless_j2k(shifted.as_slice(), 37, 19, 1, 2).unwrap();
+    file[42] = bits - 1;
+    return (packed, file);
+}
+
+fn assert_same_image(a: &[u8], b: &[u8], what: &str) {
+    let x = eval.build_display_list_from_bytes(a, 0).unwrap();
+    let y = eval.build_display_list_from_bytes(b, 0).unwrap();
+    debug.assert(x.images.len() == 1 && y.images.len() == 1, what);
+    debug.assert(x.images[0].width == 37 && x.images[0].rgba.len() == 37 * 19 * 4, what);
+    debug.assert(x.images[0].rgba.as_slice().eq(y.images[0].rgba.as_slice()), what);
+    let ex = extract_images.extract_image_png(a, 0).unwrap();
+    let ey = extract_images.extract_image_png(b, 0).unwrap();
+    debug.assert(ex.as_slice().eq(ey.as_slice()), what);
+}
+
+test fn low_depth_jpeg2000_images_equal_the_same_samples_unfiltered() {
+    let dim = "/Type /XObject /Subtype /Image /Width 37 /Height 19";
+    let none = body("null");
+    let mut pal = string.String.from_str("[/Indexed /DeviceRGB 15 <");
+    for i in 0..16usize {
+        let digits = mem.str_bytes("0123456789ABCDEF");
+        for k in &[i, 15 - i, i * 7 % 16, 3, i * 11 % 16, i] {
+            pal.push(digits[*k] as char);
+        }
+    }
+    pal.push_str(">]");
+    let p = pal.as_str();
+    for bits_ref in &[1u8, 2, 4] {
+        let bits = *bits_ref;
+        let top = (1u32 << (bits as u32)) - 1;
+        let (packed, file) = low_depth_samples(bits);
+        let zipped = deflate.zlib_compress(file.as_slice());
+        for cs in &[
+            f"/ColorSpace {p}",
+            f"/ColorSpace {p} /Decode [{top} 0]",
+            f"/ColorSpace {p} /Mask [1 1]",
+            f"/ColorSpace /DeviceGray",
+            f"/ColorSpace /DeviceGray /Decode [1 0]",
+            f"/ColorSpace /DeviceGray /Mask [1 1]",
+        ] {
+            let c = cs.as_str();
+            let want = image_page_pdf(stream_body(f"{dim} {c} /BitsPerComponent {bits}".as_str(), packed.as_slice()).as_slice(), none.as_slice());
+            // `/BitsPerComponent` may be right, wrong or missing: the file inside counts.
+            for bpc in &[f"/BitsPerComponent {bits}", f"/BitsPerComponent 8", f""] {
+                let b = bpc.as_str();
+                for wrapped in &[false, true] {
+                    let filter = if *wrapped then "/Filter [/FlateDecode /JPXDecode]" else "/Filter /JPXDecode";
+                    let data = if *wrapped then zipped.as_slice() else file.as_slice();
+                    let got = image_page_pdf(stream_body(f"{dim} {c} {b} {filter}".as_str(), data).as_slice(), none.as_slice());
+                    assert_same_image(got.as_slice(), want.as_slice(), c);
+                }
+            }
+        }
+        // As the soft mask of another image.
+        let im = stream_body(f"{dim} /ColorSpace /DeviceGray /BitsPerComponent {bits} /SMask 6 0 R".as_str(), packed.as_slice());
+        let sm_raw = stream_body(f"{dim} /ColorSpace /DeviceGray /BitsPerComponent {bits}".as_str(), packed.as_slice());
+        let sm_jpx = stream_body(f"{dim} /ColorSpace /DeviceGray /BitsPerComponent {bits} /Filter /JPXDecode".as_str(), file.as_slice());
+        assert_same_image(image_page_pdf(im.as_slice(), sm_jpx.as_slice()).as_slice(), image_page_pdf(im.as_slice(), sm_raw.as_slice()).as_slice(), "soft mask");
+    }
+
+    // Stencils: drawn, and as the mask of another image.
+    let (packed, file) = low_depth_samples(1);
+    for dec in &["", "/Decode [1 0]"] {
+        let d = *dec;
+        let st_raw = stream_body(f"{dim} /ImageMask true /BitsPerComponent 1 {d}".as_str(), packed.as_slice());
+        let st_jpx = stream_body(f"{dim} /ImageMask true /BitsPerComponent 1 {d} /Filter /JPXDecode".as_str(), file.as_slice());
+        assert_same_image(
+            image_page_pdf(st_jpx.as_slice(), none.as_slice()).as_slice(),
+            image_page_pdf(st_raw.as_slice(), none.as_slice()).as_slice(),
+            "stencil",
+        );
+        let im = stream_body(f"{dim} /ColorSpace /DeviceGray /BitsPerComponent 1 /Mask 6 0 R".as_str(), packed.as_slice());
+        assert_same_image(image_page_pdf(im.as_slice(), st_jpx.as_slice()).as_slice(), image_page_pdf(im.as_slice(), st_raw.as_slice()).as_slice(), "stencil mask");
+    }
+}
+
+fn raw_image_page(cs: &str, data: &[u8]) -> vec.Vec<u8> {
+    let d = f"/Type /XObject /Subtype /Image /Width 37 /Height 19 /ColorSpace {cs} /BitsPerComponent 8";
+    return image_page_pdf(stream_body(d.as_str(), data).as_slice(), mem.str_bytes("null"));
+}
+
+fn jp2_image_page(cs: &str, data: &[u8], comps: u16) -> vec.Vec<u8> {
+    let file = jpx.encode_lossless_jp2(data, 37, 19, comps, 2).unwrap();
+    let d = f"/Type /XObject /Subtype /Image /Width 37 /Height 19 {cs} /Filter /JPXDecode";
+    return image_page_pdf(stream_body(d.as_str(), file.as_slice()).as_slice(), mem.str_bytes("null"));
+}
+
+test fn jpeg2000_images_take_colours_from_the_file_and_leave_out_extra_channels() {
+    let n: usize = 37 * 19;
+    let mut four = vec.Vec::<u8>.new();
+    let mut three = vec.Vec::<u8>.new();
+    let mut one = vec.Vec::<u8>.new();
+    for i in 0..n {
+        let px: [u8; 4] = [(i * 3 % 256) as% u8, (i * 5 % 256) as% u8, (i / 3 % 256) as% u8, (i * 11 % 256) as% u8];
+        four.extend_from_slice(&px);
+        three.extend_from_slice(&px[0..3]);
+        one.push(px[0]);
+    }
+    let rgb = raw_image_page("/DeviceRGB", three.as_slice());
+    let gray = raw_image_page("/DeviceGray", one.as_slice());
+    let cmyk = raw_image_page("/DeviceCMYK", four.as_slice());
+    // No `/ColorSpace`: the file tells.
+    assert_same_image(jp2_image_page("", three.as_slice(), 3).as_slice(), rgb.as_slice(), "RGB of the file");
+    assert_same_image(jp2_image_page("", one.as_slice(), 1).as_slice(), gray.as_slice(), "gray of the file");
+    assert_same_image(jp2_image_page("", four.as_slice(), 4).as_slice(), cmyk.as_slice(), "CMYK of the file");
+    // More components than the colour space has.
+    assert_same_image(jp2_image_page("/ColorSpace /DeviceRGB", four.as_slice(), 4).as_slice(), rgb.as_slice(), "fourth component left out");
+    assert_same_image(jp2_image_page("/ColorSpace /DeviceGray", three.as_slice(), 3).as_slice(), gray.as_slice(), "two components left out");
+}
+
+test fn jpeg2000_images_with_fewer_components_than_their_colour_space_use_that_of_the_file() {
+    let mut one = vec.Vec::<u8>.new();
+    for i in 0..(37 * 19usize) {
+        one.push((i * 3 % 256) as% u8);
+    }
+    let gray = raw_image_page("/DeviceGray", one.as_slice());
+    assert_same_image(jp2_image_page("/ColorSpace /DeviceRGB", one.as_slice(), 1).as_slice(), gray.as_slice(), "gray file, RGB dictionary");
+}
+
+// `/SMaskInData`: the component after the colours is what an `/SMask` would hold.
+test fn opacity_inside_jpeg2000_images_equals_a_soft_mask() {
+    let n: usize = 37 * 19;
+    let mut four = vec.Vec::<u8>.new();
+    let mut three = vec.Vec::<u8>.new();
+    let mut alpha = vec.Vec::<u8>.new();
+    for i in 0..n {
+        let a = (i * 11 % 256) as% u8;
+        for c in 0..3usize {
+            // No colour brighter than the opacity, as when blended with black.
+            let v = ((i * (3 + 2 * c) % 256) * (a as usize) / 255) as% u8;
+            four.push(v);
+            three.push(v);
+        }
+        four.push(a);
+        alpha.push(a);
+    }
+    let file = jpx.encode_lossless_jp2(four.as_slice(), 37, 19, 4, 2).unwrap();
+    let dim = "/Type /XObject /Subtype /Image /Width 37 /Height 19";
+    let mattes: [(&str, &str); 3] = [
+        ("/SMaskInData 1", ""),
+        ("/SMaskInData 2", "/Matte [0 0 0]"),
+        ("/SMaskInData 2 /Matte [0 0.5 1]", "/Matte [0 0.5 1]"),
+    ];
+    for (own, matte) in &mattes {
+        let whole = stream_body(f"{dim} /ColorSpace /DeviceRGB {own} /Filter [/JPXDecode]".as_str(), file.as_slice());
+        let rgb = stream_body(f"{dim} /ColorSpace /DeviceRGB /BitsPerComponent 8 /SMask 6 0 R".as_str(), three.as_slice());
+        let mask = stream_body(f"{dim} /ColorSpace /DeviceGray /BitsPerComponent 8 {matte}".as_str(), alpha.as_slice());
+        assert_same_image(
+            image_page_pdf(whole.as_slice(), mem.str_bytes("null")).as_slice(),
+            image_page_pdf(rgb.as_slice(), mask.as_slice()).as_slice(),
+            *own,
+        );
+    }
+}
+
+// 33.5 megapixels: over what the decoder gives whole.
+test fn jpeg2000_images_over_the_pixel_limit_show_at_a_reduced_size() {
+    let file = embed_bytes("testdata/flat_8192x4096.j2k");
+    for filter in &["/JPXDecode", "[/JPXDecode]"] {
+        let d = f"/Type /XObject /Subtype /Image /Width 8192 /Height 4096 /ColorSpace /DeviceGray /Filter {filter}";
+        let pdf = image_page_pdf(stream_body(d.as_str(), file).as_slice(), mem.str_bytes("null"));
+        let list = eval.build_display_list_from_bytes(pdf.as_slice(), 0).unwrap();
+        debug.assert(list.images.len() == 1 && list.images[0].width == 4096 && list.images[0].height == 2048, "half size");
+        debug.assert(list.images[0].rgba[0] == 128, "gray");
+    }
+}
+
+fn assert_page_count_everywhere(bytes: &[u8], expected: usize, what: &str) {
+    debug.assert(inspect(bytes).unwrap().page_count == expected, what);
+    let mut d1 = doc.open(vec.Vec::<u8>.from_slice(bytes)).unwrap();
+    debug.assert(d1.page_count().unwrap() == expected, what);
+    // Box walker first on a fresh document (it fills the page-ref cache itself).
+    let mut d2 = doc.open(vec.Vec::<u8>.from_slice(bytes)).unwrap();
+    debug.assert(eval.collect_page_boxes(&mut d2).unwrap().len() == expected, what);
+    debug.assert(d2.page_count().unwrap() == expected, what);
+    // Render walker first on a fresh document.
+    let mut d3 = doc.open(vec.Vec::<u8>.from_slice(bytes)).unwrap();
+    debug.assert(eval.build_page_display_list(&mut d3, expected - 1).is_ok(), what);
+    debug.assert(eval.build_page_display_list(&mut d3, expected).is_err(), what);
+    debug.assert(d3.page_count().unwrap() == expected, what);
+}
+
+test fn damaged_page_tree_keeps_page_numbering_consistent() {
+    let content = stream_body("", mem.str_bytes("0 0 1 rg 10 10 50 50 re f"));
+    // Kids: a page, a repeated kid (cycle), a dangling ref, a page that lost its /Type, and a
+    // node of another type. Pages: 3 and 4.
+    let tree: [vec.Vec<u8>; 6] = [
+        body("<< /Type /Catalog /Pages 2 0 R >>"),
+        body("<< /Type /Pages /Kids [3 0 R 2 0 R 3 0 R 99 0 R 4 0 R 5 0 R] /Count 3 /MediaBox [0 0 200 200] >>"),
+        body("<< /Type /Page /Parent 2 0 R /Contents 6 0 R >>"),
+        body("<< /Parent 2 0 R /Contents 6 0 R >>"),
+        body("<< /Type /Template /Parent 2 0 R /Contents 6 0 R >>"),
+        vec.Vec::<u8>.from_slice(content.as_slice()),
+    ];
+    let pdf = raw_pdf(&tree);
+    assert_page_count_everywhere(pdf.as_slice(), 2, "damaged page tree");
+    debug.assert(page_item_count(pdf.as_slice(), 1) == 1, "typeless page renders");
+
+    // Catalog /Pages dangles: the page objects are found by scanning, in object order.
+    let lost: [vec.Vec<u8>; 5] = [
+        body("<< /Type /Catalog /Pages 42 0 R >>"),
+        body("<< /Type /Page /MediaBox [0 0 300 300] /Contents 5 0 R >>"),
+        body("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>"),
+        body("<< /Type /Page /MediaBox [0 0 100 100] /Contents 5 0 R >>"),
+        vec.Vec::<u8>.from_slice(content.as_slice()),
+    ];
+    let pdf2 = raw_pdf(&lost);
+    assert_page_count_everywhere(pdf2.as_slice(), 2, "lost page tree");
+    let mut d = doc.open(vec.Vec::<u8>.from_slice(pdf2.as_slice())).unwrap();
+    let boxes = eval.collect_page_boxes(&mut d).unwrap();
+    debug.assert(boxes.len() == 2 && boxes[0].media_box.max_x > boxes[1].media_box.max_x, "recovered pages keep object order");
+    debug.assert(page_item_count(pdf2.as_slice(), 1) == 1, "recovered page renders");
+    // Edits rewrite the whole file rather than appending to a broken one.
+    let rotated = ops.rotate_pages(pdf2.as_slice(), &[0usize], 90).unwrap();
+    debug.assert(inspect(rotated.as_slice()).unwrap().page_count == 2, "recovered pages survive an edit");
+}
+
+/// Layer visibility by name: 0 = hidden, 1 = visible, 2 = layer missing.
+fn showcase_layer_state(pdf_bytes: &[u8], name: &str) -> u8 {
+    let cfg = ocg.read_ocgs(pdf_bytes).unwrap();
+    for g in &cfg.groups {
+        if mem.str_bytes(g.name.as_str()).eq(mem.str_bytes(name)) {
+            if g.visible {
+                return 1;
+            }
+            return 0;
+        }
+    }
+    return 2;
+}
+
+test fn redact_and_text_replace_keep_hidden_layers_hidden() {
+    let pdf_bytes = create_showcase_pdf();
+    debug.assert(showcase_layer_state(pdf_bytes.as_slice(), "Watermark") == 0, "showcase Watermark starts hidden");
+    debug.assert(showcase_layer_state(pdf_bytes.as_slice(), "Content") == 1, "showcase Content starts visible");
+
+    // Region redaction over the demo secret line (baseline y=154).
+    let secret_rect = ops.Rect.{ llx: 66.0, lly: 148.0, urx: 450.0, ury: 166.0 };
+    let redacted = redact.redact_rect(pdf_bytes.as_slice(), 0, secret_rect, 0.0, 0.0, 0.0).unwrap();
+    let rtxt = extract_all_text(redacted.as_slice()).unwrap();
+    debug.assert(!mem.str_bytes(rtxt.as_str()).contains(mem.str_bytes("ACME-2026-8842")), "secret stripped by region redaction");
+    debug.assert(showcase_layer_state(redacted.as_slice(), "Watermark") == 0, "Watermark stays hidden after region redaction");
+    debug.assert(showcase_layer_state(redacted.as_slice(), "Content") == 1, "Content stays visible after region redaction");
+
+    // Find-and-redact.
+    let (found, hits) = redact.redact_text(pdf_bytes.as_slice(), Option.None, "ACME-2026-8842", false, 0.0, 0.0, 0.0).unwrap();
+    debug.assert(hits >= 1, "find-and-redact matched the secret");
+    debug.assert(showcase_layer_state(found.as_slice(), "Watermark") == 0, "Watermark stays hidden after find-and-redact");
+
+    // Inline paragraph text replacement goes through the same rewrite.
+    let strip_r = ops.Rect.{ llx: 50.0, lly: 590.0, urx: 560.0, ury: 650.0 };
+    let edited = redact.replace_text_region(
+        pdf_bytes.as_slice(),
+        0,
+        strip_r,
+        strip_r,
+        11.0,
+        14.0,
+        0.1,
+        0.1,
+        0.1,
+        0,
+        "Edited paragraph",
+    )
+        .unwrap();
+    debug.assert(showcase_layer_state(edited.as_slice(), "Watermark") == 0, "Watermark stays hidden after text replacement");
+}
+
+fn watermark_hidden(pdf_bytes: &[u8]) -> bool {
+    return showcase_layer_state(pdf_bytes, "Watermark") == 0;
+}
+
+test fn page_rebuild_tools_keep_hidden_layers_hidden() {
+    let base = create_showcase_pdf();
+    debug.assert(watermark_hidden(base.as_slice()), "showcase Watermark starts hidden");
+
+    let meta = ops.read_metadata(base.as_slice()).unwrap();
+    let out = ops.set_metadata(base.as_slice(), &meta).unwrap();
+    debug.assert(watermark_hidden(out.as_slice()), "set_metadata keeps Watermark hidden");
+
+    let out = ops.insert_blank_page(base.as_slice(), 1, 612.0, 792.0).unwrap();
+    debug.assert(watermark_hidden(out.as_slice()), "insert_blank_page keeps Watermark hidden");
+
+    let out = transform.add_watermark(base.as_slice(), Option.None, "COPY", 48.0, 0.5, 0.5, 0.5, 0.3, 45.0).unwrap();
+    debug.assert(watermark_hidden(out.as_slice()), "add_watermark keeps Watermark hidden");
+
+    let out = transform.resize_pages(base.as_slice(), Option.None, 595.0, 842.0, false).unwrap();
+    debug.assert(watermark_hidden(out.as_slice()), "resize_pages keeps Watermark hidden");
+
+    let out = transform.impose_nup(base.as_slice(), 2, 1, 842.0, 595.0, 18.0, false).unwrap();
+    debug.assert(watermark_hidden(out.as_slice()), "impose_nup keeps Watermark hidden");
+
+    let mut vals = vec.Vec::<(string.String, string.String)>.new();
+    vals.push((string.String.from_str("notes"), string.String.from_str("Signed off")));
+    let out = form.fill_form_fields(base.as_slice(), vals.as_slice()).unwrap();
+    debug.assert(watermark_hidden(out.as_slice()), "fill_form_fields keeps Watermark hidden");
+
+    let out = attach.add_attachment(base.as_slice(), "notes.txt", "text/plain", "", mem.str_bytes("hello")).unwrap();
+    debug.assert(watermark_hidden(out.as_slice()), "add_attachment keeps Watermark hidden");
+
+    // Page labels: kept by page-preserving tools, dropped by imposition (pages are replaced).
+    let mut ranges = vec.Vec::<labels.PageLabelRange>.new();
+    ranges.push(labels.PageLabelRange.{ start_page: 0, style: labels.PageLabelStyle.LowerRoman, prefix: string.String.new(), start_num: 1 });
+    let labeled = labels.set_page_labels(base.as_slice(), ranges.as_slice()).unwrap();
+    debug.assert(watermark_hidden(labeled.as_slice()), "set_page_labels keeps Watermark hidden");
+    debug.assert(labels.read_page_labels(labeled.as_slice()).unwrap().len() == 1, "labels written");
+    let stamped = transform.add_watermark(labeled.as_slice(), Option.None, "COPY", 48.0, 0.5, 0.5, 0.5, 0.3, 45.0).unwrap();
+    debug.assert(labels.read_page_labels(stamped.as_slice()).unwrap().len() == 1, "add_watermark keeps page labels");
+    let imposed = transform.impose_nup(labeled.as_slice(), 2, 1, 842.0, 595.0, 18.0, false).unwrap();
+    debug.assert(labels.read_page_labels(imposed.as_slice()).unwrap().is_empty(), "impose_nup drops page labels of replaced pages");
+}
+
+// Test fixture: a Type3 line "TYPETHREESECRET" at 20 pt from x 72, y 600, between two Helvetica lines.
+// Glyph space has 100 units per em (/FontMatrix 0.01, not the usual 0.001): each glyph is a
+// 0.5 x 0.7 em box with a 0.6 em advance (/Widths 60), so the line spans x 72..252.
+fn type3_text_pdf() -> vec.Vec<u8> {
+    let mut procs = body("<< /Type /Font /Subtype /Type3 /FontBBox [0 0 100 100] /FontMatrix [0.01 0 0 0.01 0 0] /CharProcs <<");
+    let mut diffs = body(" >> /Encoding << /Type /Encoding /Differences [65");
+    let mut widths = body("] >> /FirstChar 65 /LastChar 90 /Widths [");
+    for k in 0..26usize {
+        let letter: [u8; 1] = [0x41 + (k as% u8)];
+        procs.extend_from_slice(mem.str_bytes(" /"));
+        procs.extend_from_slice(&letter);
+        procs.extend_from_slice(mem.str_bytes(" 6 0 R"));
+        diffs.extend_from_slice(mem.str_bytes(" /"));
+        diffs.extend_from_slice(&letter);
+        widths.extend_from_slice(mem.str_bytes(" 60"));
+    }
+    procs.extend_from_slice(diffs.as_slice());
+    procs.extend_from_slice(widths.as_slice());
+    procs.extend_from_slice(mem.str_bytes("] /Resources << >> >>"));
+    let bodies: [vec.Vec<u8>; 7] = [
+        body("<< /Type /Catalog /Pages 2 0 R >>"),
+        body("<< /Type /Pages /Kids [3 0 R] /Count 1 >>"),
+        body("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 4 0 R /T3 5 0 R >> >> /Contents 7 0 R >>"),
+        body("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>"),
+        procs,
+        stream_body("", mem.str_bytes("60 0 0 0 50 70 d1 0 0 50 70 re f")),
+        stream_body("", mem.str_bytes("BT /F1 16 Tf 72 700 Td (Type3 Fixture) Tj ET\nBT /T3 20 Tf 72 600 Td (TYPETHREESECRET) Tj ET\nBT /F1 16 Tf 72 300 Td (Public footer) Tj ET\n")),
+    ];
+    return raw_pdf(&bodies);
+}
+
+// Test helper: the text runs of page `page` that contain `needle`, as (text, min_x, max_x).
+fn page_runs_with(pdf_bytes: &[u8], page: usize, needle: &str) -> vec.Vec<(string.String, f64, f64)> {
+    let list = eval.build_display_list_from_bytes(pdf_bytes, page).unwrap();
+    let mut out = vec.Vec::<(string.String, f64, f64)>.new();
+    for r in &list.text_runs {
+        if r.text.as_str().contains(needle) {
+            out.push((string.String.from_str(r.text.as_str()), r.bbox.min_x as f64, r.bbox.max_x as f64));
+        }
+    }
+    return out;
+}
+
+test fn redaction_measures_type3_glyphs_through_their_font_matrix() {
+    let src = type3_text_pdf();
+    let line = page_runs_with(src.as_slice(), 0, "TYPETHREESECRET");
+    debug.assert(line.len() == 1 && (line[0].1 - 72.0).abs() < 1.0 && (line[0].2 - 252.0).abs() < 2.0, "fixture line spans x 72..252");
+
+    // Area: cover the right half (x 160..260). Glyphs 7..14 ("EESECRET") start at x 156 and end past 160.
+    let rect = ops.Rect.{ llx: 160.0, lly: 590.0, urx: 260.0, ury: 622.0 };
+    let out = redact.redact_rect(src.as_slice(), 0, rect, 0.0, 0.0, 0.0).unwrap();
+    debug.assert(!file_has_text(out.as_slice(), "SECRET"), "Type3 glyphs under the box are removed from the file");
+    debug.assert(page_runs_with(out.as_slice(), 0, "SECRET").is_empty(), "Type3 glyphs under the box no longer render");
+    let kept = page_runs_with(out.as_slice(), 0, "TYPETHR");
+    debug.assert(kept.len() == 1 && (kept[0].1 - 72.0).abs() < 1.0 && kept[0].2 < 160.5, "glyphs left of the box stay in place");
+    debug.assert(page_runs_with(out.as_slice(), 0, "Public footer").len() == 1, "other text kept");
+
+    // Find & Redact: the match box covers the Type3 glyphs, and the text after it keeps its place.
+    let (t_out, hits) = redact.redact_text(src.as_slice(), Option.None, "SECRET", false, 0.0, 0.0, 0.0).unwrap();
+    debug.assert(hits == 1, "one match");
+    debug.assert(!file_has_text(t_out.as_slice(), "SECRET"), "matched Type3 glyphs removed");
+    let rest = page_runs_with(t_out.as_slice(), 0, "TYPETHREE");
+    debug.assert(rest.len() == 1 && (rest[0].1 - 72.0).abs() < 1.0 && (rest[0].2 - 180.0).abs() < 2.0, "unmatched Type3 glyphs keep their place");
+}
+
+// Test fixture: "TOPSECRET4242" on the page, in the title, in two bookmarks (one nested), in a sticky
+// note's text and author, in a FreeText comment's text and appearance, in an indirect /Contents
+// string and a UTF-16 one. A form field holds it in lower case; a kept bookmark and the author don't.
+fn secret_everywhere_pdf() -> vec.Vec<u8> {
+    let mut utf16 = body("<< /Type /Annot /Subtype /Text /Rect [200 150 220 170] /Contents <FEFF00DC006E0069");
+    let ascii_part = mem.str_bytes(" TOPSECRET4242");
+    for b in ascii_part {
+        utf16.extend_from_slice(mem.str_bytes("00"));
+        let hex: [u8; 16] = [0x30, 0x31, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37, 0x38, 0x39, 0x41, 0x42, 0x43, 0x44, 0x45, 0x46];
+        utf16.push(hex[(*b >> 4) as usize]);
+        utf16.push(hex[(*b & 15) as usize]);
+    }
+    utf16.extend_from_slice(mem.str_bytes("> >>"));
+    let bodies: [vec.Vec<u8>; 18] = [
+        body("<< /Type /Catalog /Pages 2 0 R /Outlines 8 0 R /AcroForm << /Fields [16 0 R] >> >>"),
+        body("<< /Type /Pages /Kids [3 0 R] /Count 1 >>"),
+        body("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 300] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R /Annots [6 0 R 7 0 R 13 0 R 15 0 R 16 0 R] >>"),
+        body("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>"),
+        stream_body("", mem.str_bytes("BT /F1 12 Tf 20 270 Td (Call TOPSECRET4242 now) Tj ET")),
+        body("<< /Type /Annot /Subtype /Text /Rect [20 150 40 170] /Contents (Note about TOPSECRET4242) /T (TOPSECRET4242 team) /F 4 >>"),
+        body("<< /Type /Annot /Subtype /FreeText /Rect [20 100 220 130] /DA (/Helv 10 Tf 0 g) /Contents (TOPSECRET4242 callout) /F 4 /AP << /N 12 0 R >> >>"),
+        body("<< /Type /Outlines /First 9 0 R /Last 11 0 R /Count 2 >>"),
+        body("<< /Title (Chapter TOPSECRET4242) /Dest [3 0 R /Fit] /Parent 8 0 R /Next 11 0 R /First 10 0 R /Last 10 0 R /Count 1 >>"),
+        body("<< /Title (Nested TOPSECRET4242 b) /Dest [3 0 R /Fit] /Parent 9 0 R >>"),
+        body("<< /Title (Appendix) /Dest [3 0 R /Fit] /Parent 8 0 R /Prev 9 0 R >>"),
+        stream_body("/Type /XObject /Subtype /Form /BBox [0 0 200 30] /Resources << /Font << /F1 4 0 R >> >>", mem.str_bytes("BT /F1 10 Tf 4 10 Td (TOPSECRET4242 callout) Tj ET")),
+        body("<< /Type /Annot /Subtype /Square /Rect [240 20 280 60] /Contents 14 0 R >>"),
+        body("(Indirect TOPSECRET4242)"),
+        utf16,
+        body("<< /Type /Annot /Subtype /Widget /FT /Tx /T (code) /V (topsecret4242) /Rect [20 40 200 64] /F 4 /P 3 0 R >>"),
+        body("<< /Title (Report TOPSECRET4242) /Author (Ada) >>"),
+        body("<< /Type /Annot /Subtype /Popup /Rect [40 150 140 200] /Parent 6 0 R >>"),
+    ];
+    let mut pdf = raw_pdf(&bodies);
+    // raw_pdf writes no /Info: point the trailer at object 17.
+    let pat = mem.str_bytes(" /Root 1 0 R >>");
+    let mut at: usize = 0;
+    for i in 0..(pdf.len() - pat.len()) {
+        if pdf[i..(i + pat.len())].eq(pat) {
+            at = i;
+        }
+    }
+    let mut out = vec.Vec::<u8>.from_slice(&pdf.as_slice()[0..at]);
+    out.extend_from_slice(mem.str_bytes(" /Root 1 0 R /Info 17 0 R >>"));
+    out.extend_from_slice(&pdf.as_slice()[(at + pat.len())..pdf.len()]);
+    pdf = out;
+    return pdf;
+}
+
+test fn redact_all_reaches_comments_bookmarks_and_title() {
+    let src = secret_everywhere_pdf();
+    debug.assert(ops.read_metadata(src.as_slice()).unwrap().title.as_str().eq("Report TOPSECRET4242"), "fixture title");
+    debug.assert(annot.read_annotations(src.as_slice()).unwrap().len() >= 4, "fixture comments");
+
+    let (out, hits) = redact.redact_text(src.as_slice(), Option.None, "TopSecret4242", true, 0.0, 0.0, 0.0).unwrap();
+    // Page 1, sticky note text + author 2, FreeText text + appearance 2, indirect 1, UTF-16 1,
+    // bookmarks 2, title 1.
+    debug.assert(hits == 10, "every match counted");
+    debug.assert(!file_has_text(out.as_slice(), "TOPSECRET4242"), "no copy of the secret left, including replaced originals");
+
+    let meta = ops.read_metadata(out.as_slice()).unwrap();
+    debug.assert(meta.title.as_str().eq("Report \u{2588}\u{2588}\u{2588}\u{2588}\u{2588}\u{2588}\u{2588}\u{2588}\u{2588}\u{2588}\u{2588}\u{2588}\u{2588}"), "title: one block per redacted character");
+    debug.assert(meta.author.as_str().eq("Ada"), "document info kept");
+    let ol = ops.read_outlines(out.as_slice()).unwrap();
+    debug.assert(ol.len() == 3, "bookmarks kept");
+    for item in &ol {
+        debug.assert(!item.title.as_str().contains("SECRET"), "bookmark titles redacted, nested too");
+    }
+    debug.assert(ol[2].title.as_str().eq("Appendix"), "other bookmarks unchanged");
+    let mut uni_ok = false;
+    for a in &annot.read_annotations(out.as_slice()).unwrap() {
+        debug.assert(!a.contents.as_str().contains("SECRET"), "comment text redacted");
+        if a.contents.as_str().starts_with("\u{DC}ni ") {
+            uni_ok = true;
+        }
+    }
+    debug.assert(uni_ok, "UTF-16 comment keeps its other characters");
+    debug.assert(page_runs_with(out.as_slice(), 0, "SECRET").is_empty(), "nothing drawn shows the secret, FreeText appearance included");
+    debug.assert(page_runs_with(out.as_slice(), 0, "callout").len() == 1, "rest of the FreeText appearance kept");
+    debug.assert(page_runs_with(out.as_slice(), 0, "Call").len() == 1, "rest of the page text kept");
+    // Form fields are not touched (their value would come back from /V): the app's check reports them.
+    let fields = form.read_form_fields(out.as_slice()).unwrap();
+    debug.assert(fields.len() == 1 && fields[0].value.as_str().eq("topsecret4242"), "form field value left alone");
+
+    // Redacting one page reaches that page's comments, not document-wide strings.
+    let (one, one_hits) = redact.redact_text(src.as_slice(), Option.Some(0), "TOPSECRET4242", false, 0.0, 0.0, 0.0).unwrap();
+    debug.assert(one_hits == 7, "page and its comments");
+    debug.assert(ops.read_metadata(one.as_slice()).unwrap().title.as_str().eq("Report TOPSECRET4242"), "page-only redaction keeps the title");
+
+    // Area redaction keeps the document info.
+    let area = redact.redact_rect(src.as_slice(), 0, ops.Rect.{ llx: 10.0, lly: 260.0, urx: 290.0, ury: 290.0 }, 0.0, 0.0, 0.0).unwrap();
+    let ameta = ops.read_metadata(area.as_slice()).unwrap();
+    debug.assert(ameta.title.as_str().eq("Report TOPSECRET4242") && ameta.author.as_str().eq("Ada"), "area redaction keeps /Info");
+
+    // No match anywhere: the file comes back unchanged.
+    let (same, none) = redact.redact_text(src.as_slice(), Option.None, "NOT-IN-THE-FILE", false, 0.0, 0.0, 0.0).unwrap();
+    debug.assert(none == 0 && same.as_slice().eq(src.as_slice()), "no match: unchanged");
+}

@@ -1,0 +1,515 @@
+// Baseline JPEG in YCbCr 4:2:0 with Huffman tables made for the image. The arithmetic is that of libjpeg with its default
+// settings, so the file has the same bytes as the one from Skia.
+
+import image;
+import jpeg_tables as tables;
+import read.jpeg_bits as order;
+import std.endian;
+import std.vec;
+
+pub const MAX_SIDE: usize = 65500;
+
+// Constants of the forward transform with 13 bits after the point.
+const F0_298: i32 = 2446;
+const F0_390: i32 = 3196;
+const F0_541: i32 = 4433;
+const F0_765: i32 = 6270;
+const F0_899: i32 = 7373;
+const F1_175: i32 = 9633;
+const F1_501: i32 = 12299;
+const F1_847: i32 = 15137;
+const F1_961: i32 = 16069;
+const F2_053: i32 = 16819;
+const F2_562: i32 = 20995;
+const F3_072: i32 = 25172;
+
+// Lanes a0 b0 a1 b1 and a2 b2 a3 b3.
+fn weave(a: i32x4, b: i32x4) -> (u64x2, u64x2) {
+    let x = a.bitcast::<u32x4>();
+    let y = b.bitcast::<u32x4>();
+    return (x.widen_lo() | (y.widen_lo() << 32), x.widen_hi() | (y.widen_hi() << 32));
+}
+
+// 4 x 4 numbers from a[from_row..] with rows and columns exchanged.
+fn transpose(a: &[i32x4; 8], from_row: usize, out: &mut [i32x4; 8], to: usize) {
+    let (p, q) = weave(a[from_row], a[from_row + 1]);
+    let (r, s) = weave(a[from_row + 2], a[from_row + 3]);
+    let first = mask64x2.first_n(1);
+    out[to] = first.select(p, r.permute::<[1, 0]>()).bitcast::<i32x4>();
+    out[to + 1] = first.select(p.permute::<[1, 0]>(), r).bitcast::<i32x4>();
+    out[to + 2] = first.select(q, s.permute::<[1, 0]>()).bitcast::<i32x4>();
+    out[to + 3] = first.select(q.permute::<[1, 0]>(), s).bitcast::<i32x4>();
+}
+
+// Eight numbers across 4 lanes. The first pass keeps 2 more bits, the second takes them away.
+fn transform(v: &mut [i32x4; 8], first: bool) {
+    let shift: i32 = if first then 11 else 15;
+    let round = i32x4.splat(1i32 << (shift - 1));
+    let s = i32x4.splat(shift);
+    let two = i32x4.splat(2);
+    let (t0, t7) = (v[0] +% v[7], v[0] -% v[7]);
+    let (t1, t6) = (v[1] +% v[6], v[1] -% v[6]);
+    let (t2, t5) = (v[2] +% v[5], v[2] -% v[5]);
+    let (t3, t4) = (v[3] +% v[4], v[3] -% v[4]);
+    let (a, d) = (t0 +% t3, t0 -% t3);
+    let (b, c) = (t1 +% t2, t1 -% t2);
+    let z = (c +% d) *% i32x4.splat(F0_541);
+    let z5 = (t4 +% t6 +% t5 +% t7) *% i32x4.splat(F1_175);
+    let z1 = (t4 +% t7) *% i32x4.splat(-F0_899);
+    let z2 = (t5 +% t6) *% i32x4.splat(-F2_562);
+    let z3 = (t4 +% t6) *% i32x4.splat(-F1_961) +% z5;
+    let z4 = (t5 +% t7) *% i32x4.splat(-F0_390) +% z5;
+    v[0] = if first then (a +% b) <<% two else (a +% b +% two) >>% two;
+    v[4] = if first then (a -% b) <<% two else (a -% b +% two) >>% two;
+    v[2] = (z +% d *% i32x4.splat(F0_765) +% round) >>% s;
+    v[6] = (z -% c *% i32x4.splat(F1_847) +% round) >>% s;
+    v[7] = (t4 *% i32x4.splat(F0_298) +% z1 +% z3 +% round) >>% s;
+    v[5] = (t5 *% i32x4.splat(F2_053) +% z2 +% z4 +% round) >>% s;
+    v[3] = (t6 *% i32x4.splat(F3_072) +% z2 +% z3 +% round) >>% s;
+    v[1] = (t7 *% i32x4.splat(F1_501) +% z1 +% z4 +% round) >>% s;
+}
+
+// Factors for a quality from 0 to 100.
+fn scale_quant(base: &[u8; 64], quality: u32) -> [u8; 64] {
+    let q = quality.max(1).min(100);
+    let scale = if q < 50 then 5000 / q else 200 - q * 2;
+    let mut out: [u8; 64] = [0; 64];
+    for i in 0..64usize {
+        out[i] = (((base[i] as u32) * scale + 50) / 100).max(1).min(255) as% u8;
+    }
+    return out;
+}
+
+// A block of 8 x 8 samples to coefficients in the order of the file.
+fn encode_block(samples: &[u8], at: usize, stride: usize, q: &[u8; 64], out: &mut [i16]) {
+    let mut l: [i32x4; 8] = [i32x4.splat(0); 8];
+    let mut r = l;
+    let bias = i16x8.splat(128);
+    for y in 0..8usize {
+        let row = endian.load_u64_le(samples, at + y * stride);
+        let w = u64x2.splat(row).bitcast::<u8x16>().widen_lo().bitcast::<i16x8>() -% bias;
+        l[y] = w.widen_lo();
+        r[y] = w.widen_hi();
+    }
+    let mut u: [i32x4; 8] = [i32x4.splat(0); 8];
+    let mut d = u;
+    transpose(&l, 0, &mut u, 0);
+    transpose(&r, 0, &mut u, 4);
+    transpose(&l, 4, &mut d, 0);
+    transpose(&r, 4, &mut d, 4);
+    transform(&mut u, true);
+    transform(&mut d, true);
+    transpose(&u, 0, &mut l, 0);
+    transpose(&d, 0, &mut l, 4);
+    transpose(&u, 4, &mut r, 0);
+    transpose(&d, 4, &mut r, 4);
+    transform(&mut l, false);
+    transform(&mut r, false);
+    let mut v: [i32; 64] = [0; 64];
+    for y in 0..8usize {
+        l[y].store(&mut v, y * 8);
+        r[y].store(&mut v, y * 8 + 4);
+    }
+    for i in 0..64usize {
+        let k = order.ZIGZAG[i] as usize;
+        let step = (q[k] as i32) * 8;
+        let n = (v[k].abs() + step / 2) / step;
+        out[i] = (if v[k] < 0 then -n else n) as% i16;
+    }
+}
+
+// ---- Entropy coding ----
+
+struct Codes {
+    counts: [u8; 16],
+    symbols: vec.Vec<u8>,
+    // The code and its length for each symbol.
+    code: [u32; 256],
+    size: [u32; 256],
+}
+
+// The best code of at most 16 bits for how often the symbols occur (T.81, K.2), with the same choice among equals as libjpeg.
+fn best_codes(frequencies: &[u32; 256]) -> Codes {
+    let mut f: [u64; 257] = [0; 257];
+    for i in 0..256usize {
+        f[i] = frequencies[i] as u64;
+    }
+    // Takes the place of the code with ones only, which is not allowed.
+    f[256] = 1;
+    let mut size: [usize; 257] = [0; 257];
+    let mut next: [usize; 257] = [257; 257];
+    loop {
+        let mut a: usize = 257;
+        let mut b: usize = 257;
+        for i in 0..257usize {
+            if f[i] != 0 && (a == 257 || f[i] <= f[a]) {
+                a = i;
+            }
+        }
+        for i in 0..257usize {
+            if f[i] != 0 && i != a && (b == 257 || f[i] <= f[b]) {
+                b = i;
+            }
+        }
+        if b == 257 {
+            break;
+        }
+        f[a] += f[b];
+        f[b] = 0;
+        size[a] += 1;
+        while next[a] != 257 {
+            a = next[a];
+            size[a] += 1;
+        }
+        next[a] = b;
+        size[b] += 1;
+        while next[b] != 257 {
+            b = next[b];
+            size[b] += 1;
+        }
+    }
+    let mut bits: [usize; 258] = [0; 258];
+    for s in &size {
+        if *s != 0 {
+            bits[*s] += 1;
+        }
+    }
+    let mut i: usize = 257;
+    while i > 16 {
+        while bits[i] != 0 {
+            let mut j = i - 2;
+            while bits[j] == 0 {
+                j -= 1;
+            }
+            bits[i] -= 2;
+            bits[i - 1] += 1;
+            bits[j + 1] += 2;
+            bits[j] -= 1;
+        }
+        i -= 1;
+    }
+    while bits[i] == 0 {
+        i -= 1;
+    }
+    bits[i] -= 1;
+
+    let mut c = Codes.{ counts: [0; 16], symbols: vec.Vec::<u8>.new(), code: [0; 256], size: [0; 256] };
+    for n in 1..257usize {
+        for s in 0..256usize {
+            if size[s] == n {
+                c.symbols.push(s as% u8);
+            }
+        }
+    }
+    let mut code: u32 = 0;
+    let mut k: usize = 0;
+    for n in 1..17usize {
+        c.counts[n - 1] = bits[n] as% u8;
+        for _i in 0..bits[n] {
+            let s = c.symbols[k] as usize;
+            c.code[s] = code;
+            c.size[s] = n as% u32;
+            code += 1;
+            k += 1;
+        }
+        code = code << 1;
+    }
+    return c;
+}
+
+struct Output {
+    data: vec.Vec<u8>,
+    bits: u64,
+    have: u32,
+}
+
+impl Output {
+    fn put(&mut self, v: u32, n: u32) {
+        self.bits = (self.bits <<% (n as u64)) | (v as u64);
+        self.have += n;
+        while self.have >= 8 {
+            self.have -= 8;
+            let b = (self.bits >>% (self.have as u64)) as% u8;
+            self.data.push(b);
+            if b == 0xFF {
+                self.data.push(0);
+            }
+        }
+    }
+
+    fn segment(&mut self, marker: u8, length: usize) {
+        self.data.extend_from_slice(&[0xFFu8, marker, ((length + 2) >> 8) as% u8, (length + 2) as% u8]);
+    }
+}
+
+// How many bits a number takes, and the bits.
+fn magnitude(v: i32) -> (u32, u32) {
+    let n = 32 - (v.abs() as% u32).clz();
+    let bits = (if v < 0 then v - 1 else v) as% u32;
+    return (n, bits & ((1u32 <<% n) -% 1));
+}
+
+// Calls `emit` with the symbol, the extra bits and their number for everything in a block.
+fn each_symbol(block: &[i16], last_dc: &mut i32, emit: fn(bool, u32, u32, u32)) {
+    let dc = block[0] as i32;
+    let (n, bits) = magnitude(dc - *last_dc);
+    *last_dc = dc;
+    emit(true, n, bits, n);
+    let mut zeros: u32 = 0;
+    for i in 1..64usize {
+        let v = block[i] as i32;
+        if v == 0 {
+            zeros += 1;
+            continue;
+        }
+        while zeros > 15 {
+            emit(false, 0xF0, 0, 0);
+            zeros -= 16;
+        }
+        let (n, bits) = magnitude(v);
+        emit(false, (zeros << 4) | n, bits, n);
+        zeros = 0;
+    }
+    if zeros != 0 {
+        emit(false, 0, 0, 0);
+    }
+}
+
+// ---- Image ----
+
+// Coefficients of one component, 64 per block, with the blocks that fill up the last units.
+struct Plane {
+    blocks: vec.Vec<i16>,
+    columns: usize,
+}
+
+struct Image {
+    y: Plane,
+    cb: Plane,
+    cr: Plane,
+    // Units of 16 x 16 pixels.
+    across: usize,
+    down: usize,
+}
+
+fn new_plane(columns: usize, rows: usize) -> Result<Plane, image.Fail> {
+    match vec.Vec::<i16>.try_zeroed(columns * rows * 64) {
+        Result.Ok(v) => {
+            return Result.Ok(Plane.{ blocks: v, columns: columns });
+        }
+        Result.Err(_) => {
+            return Result.Err(image.Fail.Memory);
+        }
+    }
+}
+
+// A strip of samples with room up to the next unit.
+struct Strip {
+    y: vec.Vec<u8>,
+    cb: vec.Vec<u8>,
+    cr: vec.Vec<u8>,
+    stride: usize,
+}
+
+fn convert_row(rgba: &[u8], width: usize, s: &mut Strip, row: usize) {
+    let base = row * s.stride;
+    let mut x: usize = 0;
+    if width >= 8 {
+        let byte_mask = u32x4.splat(255);
+        let shift8 = u32x4.splat(8);
+        let shift16 = u32x4.splat(16);
+        let y_r = u16x8.splat(19595);
+        let y_g = u16x8.splat(38470);
+        let y_b = u16x8.splat(7471);
+        let y_bias = u32x4.splat(32768);
+        let c_32768 = u16x8.splat(32768);
+        let cb_r = u16x8.splat(11059);
+        let cb_g = u16x8.splat(21709);
+        let cr_g = u16x8.splat(27439);
+        let cr_b = u16x8.splat(5329);
+        let c_bias = u32x4.splat(8421375);
+        while x + 8 <= width {
+            let p0 = u8x16.load(rgba, x * 4).bitcast::<u32x4>();
+            let p1 = u8x16.load(rgba, x * 4 + 16).bitcast::<u32x4>();
+            let r = (p0 & byte_mask).narrow_wrap(p1 & byte_mask);
+            let g = ((p0 >>% shift8) & byte_mask).narrow_wrap((p1 >>% shift8) & byte_mask);
+            let b = ((p0 >>% shift16) & byte_mask).narrow_wrap((p1 >>% shift16) & byte_mask);
+            let y_lo = (r.mul_wide_lo(y_r) +% g.mul_wide_lo(y_g) +% b.mul_wide_lo(y_b) +% y_bias) >>% shift16;
+            let y_hi = (r.mul_wide_hi(y_r) +% g.mul_wide_hi(y_g) +% b.mul_wide_hi(y_b) +% y_bias) >>% shift16;
+            let y_w = y_lo.narrow_wrap(y_hi);
+            endian.store_u64_le(s.y.as_mut_slice(), base + x, y_w.narrow_wrap(y_w).bitcast::<u64x2>().extract::<0>());
+            let cb_lo = (b.mul_wide_lo(c_32768) +% c_bias -% r.mul_wide_lo(cb_r) -% g.mul_wide_lo(cb_g)) >>% shift16;
+            let cb_hi = (b.mul_wide_hi(c_32768) +% c_bias -% r.mul_wide_hi(cb_r) -% g.mul_wide_hi(cb_g)) >>% shift16;
+            let cb_w = cb_lo.narrow_wrap(cb_hi);
+            endian.store_u64_le(s.cb.as_mut_slice(), base + x, cb_w.narrow_wrap(cb_w).bitcast::<u64x2>().extract::<0>());
+            let cr_lo = (r.mul_wide_lo(c_32768) +% c_bias -% g.mul_wide_lo(cr_g) -% b.mul_wide_lo(cr_b)) >>% shift16;
+            let cr_hi = (r.mul_wide_hi(c_32768) +% c_bias -% g.mul_wide_hi(cr_g) -% b.mul_wide_hi(cr_b)) >>% shift16;
+            let cr_w = cr_lo.narrow_wrap(cr_hi);
+            endian.store_u64_le(s.cr.as_mut_slice(), base + x, cr_w.narrow_wrap(cr_w).bitcast::<u64x2>().extract::<0>());
+            x += 8;
+        }
+    }
+    while x < width {
+        let p = &rgba[x * 4..x * 4 + 4];
+        let r = p[0] as i32;
+        let g = p[1] as i32;
+        let b = p[2] as i32;
+        let at = base + x;
+        s.y[at] = ((r * 19595 + g * 38470 + b * 7471 + 32768) >> 16) as% u8;
+        s.cb[at] = ((b * 32768 - r * 11059 - g * 21709 + 8421375) >> 16) as% u8;
+        s.cr[at] = ((r * 32768 - g * 27439 - b * 5329 + 8421375) >> 16) as% u8;
+        x += 1;
+    }
+    if width < s.stride {
+        let last = base + width - 1;
+        s.y[base + width..base + s.stride].fill(s.y[last]);
+        s.cb[base + width..base + s.stride].fill(s.cb[last]);
+        s.cr[base + width..base + s.stride].fill(s.cr[last]);
+    }
+}
+
+// Averages 2 x 2 samples in place, with a rounding that alternates.
+fn halve(c: &mut [u8], stride: usize, rows: usize) {
+    let half = stride / 2;
+    let bias = u16x8.load(&[1u16, 2, 1, 2, 1, 2, 1, 2], 0);
+    let shift2 = u16x8.splat(2);
+    for y in 0..rows {
+        let mut x: usize = 0;
+        while x + 8 <= half {
+            let a = y * 2 * stride + x * 2;
+            let top = u8x16.load(c, a).add_pairs();
+            let bot = u8x16.load(c, a + stride).add_pairs();
+            let avg = (top +% bot +% bias) >>% shift2;
+            endian.store_u64_le(c, y * stride + x, avg.narrow_wrap(avg).bitcast::<u64x2>().extract::<0>());
+            x += 8;
+        }
+        while x < half {
+            let a = y * 2 * stride + x * 2;
+            let sum = (c[a] as u32) + (c[a + 1] as u32) + (c[a + stride] as u32) + (c[a + stride + 1] as u32);
+            c[y * stride + x] = ((sum + 1 + ((x & 1) as% u32)) >> 2) as% u8;
+            x += 1;
+        }
+    }
+}
+
+// Codes the rows of blocks of a strip. Blocks that lie outside repeat the average of their neighbor.
+fn encode_strip(samples: &[u8], stride: usize, q: &[u8; 64], p: &mut Plane, first: usize, rows: usize, real_columns: usize, real_rows: usize, group: usize) {
+    for r in 0..rows {
+        for x in 0..p.columns {
+            let at = ((first + r) * p.columns + x) * 64;
+            if r < real_rows && x < real_columns {
+                encode_block(samples, r * 8 * stride + x * 8, stride, q, &mut p.blocks[at..at + 64]);
+            } else if r < real_rows {
+                p.blocks[at] = p.blocks[at - 64];
+            } else {
+                // The last block of the same unit in the row above.
+                p.blocks[at] = p.blocks[((first + r - 1) * p.columns + x / group * group + group - 1) * 64];
+            }
+        }
+    }
+}
+
+fn encode_blocks(rgba: &[u8], width: usize, height: usize, luma: &[u8; 64], chroma: &[u8; 64]) -> Result<Image, image.Fail> {
+    let across = width.div_ceil(16);
+    let down = height.div_ceil(16);
+    let mut out = Image.{
+        y: new_plane(across * 2, down * 2)?,
+        cb: new_plane(across, down)?,
+        cr: new_plane(across, down)?,
+        across: across,
+        down: down,
+    };
+    let stride = across * 16;
+    let mut s = Strip.{ y: image.zeroed(stride * 16)?, cb: image.zeroed(stride * 16)?, cr: image.zeroed(stride * 16)?, stride: stride };
+    for unit in 0..down {
+        let left = height - unit * 16;
+        for row in 0..16usize {
+            // Rows of color are made in pairs; behind the image, the last pair counts, for Y the last row.
+            let y = if row < left then row else left - 1;
+            let at = (unit * 16 + y) * width * 4;
+            convert_row(&rgba[at..at + width * 4], width, &mut s, row);
+        }
+        let pairs = left.div_ceil(2).min(8);
+        halve(s.cb.as_mut_slice(), stride, pairs);
+        halve(s.cr.as_mut_slice(), stride, pairs);
+        for row in pairs..8 {
+            for x in 0..stride / 2 {
+                s.cb[row * stride + x] = s.cb[(pairs - 1) * stride + x];
+                s.cr[row * stride + x] = s.cr[(pairs - 1) * stride + x];
+            }
+        }
+        let real_rows = left.div_ceil(8).min(2);
+        encode_strip(s.y.as_slice(), stride, luma, &mut out.y, unit * 2, 2, width.div_ceil(8), real_rows, 2);
+        encode_strip(s.cb.as_slice(), stride, chroma, &mut out.cb, unit, 1, across, 1, 1);
+        encode_strip(s.cr.as_slice(), stride, chroma, &mut out.cr, unit, 1, across, 1, 1);
+    }
+    return Result.Ok(out);
+}
+
+// Calls `emit` with whether it belongs to the colors, whether it is an average, the symbol and the extra bits.
+fn each_block(m: &Image, emit: fn(usize, u32, u32, u32)) {
+    let mut last: [i32; 3] = [0; 3];
+    for v in 0..m.down {
+        for u in 0..m.across {
+            for i in 0..6usize {
+                let p = if i < 4 then &m.y else if i == 4 then &m.cb else &m.cr;
+                let (column, row) = if i < 4 then (u * 2 + i % 2, v * 2 + i / 2) else (u, v);
+                let at = (row * p.columns + column) * 64;
+                let color: usize = if i < 4 then 0 else 2;
+                each_symbol(&p.blocks[at..at + 64], &mut last[i.max(3) - 3], fn(is_dc: bool, symbol: u32, bits: u32, n: u32) {
+                    emit(if is_dc then color else color + 1, symbol, bits, n);
+                });
+            }
+        }
+    }
+}
+
+pub fn encode(rgba: &[u8], width: usize, height: usize, quality: u32) -> Result<vec.Vec<u8>, image.Fail> {
+    if width == 0 || height == 0 || width > MAX_SIDE || height > MAX_SIDE {
+        return Result.Err(image.Fail.Limit);
+    }
+    let luma = scale_quant(&tables.LUMA_QUANT, quality);
+    let chroma = scale_quant(&tables.CHROMA_QUANT, quality);
+    let blocks = encode_blocks(rgba, width, height, &luma, &chroma)?;
+
+    let mut counts: [[u32; 256]; 4] = [[0; 256]; 4];
+    each_block(&blocks, fn(table: usize, symbol: u32, bits: u32, n: u32) {
+        counts[table][symbol as usize] += 1;
+    });
+    let codes = [best_codes(&counts[0]), best_codes(&counts[1]), best_codes(&counts[2]), best_codes(&counts[3])];
+
+    let mut out = Output.{ data: vec.Vec::<u8>.new(), bits: 0, have: 0 };
+    out.data.extend_from_slice(&[0xFFu8, 0xD8]);
+    out.segment(0xE0, 14);
+    // JFIF 1.1, square pixels, no preview.
+    out.data.extend_from_slice(&[0x4Au8, 0x46, 0x49, 0x46, 0, 1, 1, 0, 0, 1, 0, 1, 0, 0]);
+    for t in 0..2usize {
+        out.segment(0xDB, 65);
+        out.data.push(t as% u8);
+        for i in 0..64usize {
+            let k = order.ZIGZAG[i] as usize;
+            out.data.push(if t == 0 then luma[k] else chroma[k]);
+        }
+    }
+    out.segment(0xC0, 15);
+    out.data.extend_from_slice(&[8u8, (height >> 8) as% u8, height as% u8, (width >> 8) as% u8, width as% u8]);
+    out.data.extend_from_slice(&[3u8, 1, 0x22, 0, 2, 0x11, 1, 3, 0x11, 1]);
+    for t in 0..4usize {
+        out.segment(0xC4, 17 + codes[t].symbols.len());
+        out.data.push((((t & 1) << 4) | (t >> 1)) as% u8);
+        out.data.extend_from_slice(&codes[t].counts);
+        out.data.extend_from_slice(codes[t].symbols.as_slice());
+    }
+    out.segment(0xDA, 10);
+    out.data.extend_from_slice(&[3u8, 1, 0, 2, 0x11, 3, 0x11, 0, 63, 0]);
+    each_block(&blocks, fn(table: usize, symbol: u32, bits: u32, n: u32) {
+        let c = &codes[table];
+        out.put(c.code[symbol as usize], c.size[symbol as usize]);
+        out.put(bits, n);
+    });
+    // Ones up to the next byte.
+    out.put(0x7F, 7);
+    out.data.extend_from_slice(&[0xFFu8, 0xD9]);
+    let Output.{ data, bits: _, have: _ } = out;
+    return Result.Ok(data);
+}

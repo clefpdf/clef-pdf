@@ -1,0 +1,519 @@
+// Splits a text into runs of one direction and one script, for clefw_shape_text. The levels are those of the Unicode Bidirectional Algorithm (UAX 9); the names of
+// its rules are in the comments.
+
+import std.mem;
+import std.sync;
+import std.vec;
+import text_data;
+
+// Bidi_Class, in the order of scripts/text/text-data.py. L and R are also the lowest bit of a level.
+const L: u8 = 0;
+const R: u8 = 1;
+const AL: u8 = 2;
+const EN: u8 = 3;
+const ES: u8 = 4;
+const ET: u8 = 5;
+const AN: u8 = 6;
+const CS: u8 = 7;
+const NSM: u8 = 8;
+const B: u8 = 9;
+const S: u8 = 10;
+const WS: u8 = 11;
+const ON: u8 = 12;
+const BN: u8 = 13;
+const LRO: u8 = 15;
+const RLE: u8 = 16;
+const RLO: u8 = 17;
+const PDF: u8 = 18;
+const LRI: u8 = 19;
+const RLI: u8 = 20;
+const FSI: u8 = 21;
+const PDI: u8 = 22;
+
+const MAX_DEPTH: u8 = 125;
+const MAX_BRACKETS: usize = 63;
+
+// CLEFW_DIRECTION_GUESS and CLEFW_DIRECTION_RTL.
+const GUESS: u32 = 0;
+const RIGHT_TO_LEFT: u32 = 2;
+
+// Added to the level of a run that has not only digits, spaces and the like.
+const HAS_SCRIPT: u32 = 256;
+
+// ---- Characters ----
+
+// The last range that was found in a table of text_data.stv, as neighbors are usually alike, and so are the texts of a document.
+struct Range {
+    start: u32,
+    end: u32,
+    value: u8,
+}
+
+impl Range {
+    fn find(&mut self, c: u32, ascii: &[u8], r: &[u32], shift: u32) -> u8 {
+        if c < 0x80 {
+            return ascii[c as usize];
+        }
+        if c < self.start || c >= self.end {
+            let mut low: usize = 0;
+            let mut high = r.len();
+            while high - low > 1 {
+                let middle = (low + high) / 2;
+                if c >= r[middle] >>% shift {
+                    low = middle;
+                } else {
+                    high = middle;
+                }
+            }
+            self.start = r[low] >>% shift;
+            self.end = if high < r.len() then r[high] >>% shift else 0x110000;
+            self.value = (r[low] & ((1u32 <<% shift) - 1)) as% u8;
+        }
+        return self.value;
+    }
+}
+
+// Whether there is a pair of surrogates.
+fn is_pair(text: &[u16], i: usize) -> bool {
+    return text[i] >> 10 == 0x36 && i + 1 < text.len() && text[i + 1] >> 10 == 0x37;
+}
+
+fn character(text: &[u16], i: usize) -> u32 {
+    let c = text[i] as u32;
+    return if is_pair(text, i) then 0x10000 + ((c & 0x3FF) << 10 | (text[i + 1] as u32 & 0x3FF)) else c;
+}
+
+// For a bracket the closing one, and whether it is that. The two pairs that Unicode counts as the same are.
+fn bracket_of(c: u16) -> Option<(u16, bool)> {
+    // Only the first three pairs are among the first scripts.
+    let list: &[u16] = if c < 0x0F3A then &text_data.BRACKETS[0..6] else &text_data.BRACKETS;
+    let Option.Some(i) = list.find(if c == 0x2329 then 0x3008 else if c == 0x232A then 0x3009 else c) else {
+        return Option.None;
+    };
+    return Option.Some((list[i | 1], i & 1 == 1));
+}
+
+// ---- Levels ----
+
+// One or more characters of a kind next to each other, with those after them that X9 removes.
+struct Unit {
+    at: u32, // where it begins in the paragraph
+    // Of the start of an isolate: where its end is in this list. Of an end: 1. 0 if there is no other end, and for isolates that are too deep, which have the level around
+    // them.
+    other: u32,
+    class: u8,
+    forced: u8, // the class with overrides (X4 to X6a)
+    level: u8,
+}
+
+// A character of an isolating run sequence.
+struct Place {
+    unit: u32,
+    class: u8,
+    closing: u32, // of an opening bracket: the place of the closing one, or 0
+}
+
+// An entry of the directional status stack.
+struct Open {
+    level: u8,
+    forced: u8, // ON: no override
+    start: u32, // of an isolate: where it begins in the list of units, + 1
+}
+
+impl Copy for Open {}
+
+fn is_start(c: u8) -> bool {
+    return c >= LRI && c <= FSI;
+}
+
+// X9
+fn is_removed(c: u8) -> bool {
+    return c >= BN && c <= PDF;
+}
+
+// P2: the first letter from `start` on that is not in an isolate, or ON. `inside`: only up to the end of the isolate around `start`.
+fn first_letter(classes: &[u8], start: usize, inside: bool) -> u8 {
+    let mut depth: usize = 0;
+    for i in start..classes.len() {
+        let c = classes[i];
+        if c <= AL && depth == 0 {
+            return if c == L then L else R;
+        }
+        if is_start(c) {
+            depth = depth + 1;
+        } else if c == B {
+            depth = 0;
+        } else if c == PDI && depth > 0 {
+            depth = depth - 1;
+        } else if c == PDI && inside {
+            break;
+        }
+    }
+    return ON;
+}
+
+// The next higher level that runs this way.
+fn above(level: u8, side: u8) -> u8 {
+    return if side == R then (level + 1) | 1 else (level | 1) + 1;
+}
+
+// X1 to X8 for one paragraph.
+fn set_explicit_levels(classes: &[u8], base: u8, units: &mut vec.Vec<Unit>) {
+    let mut here = Open.{ level: base, forced: ON, start: 0 };
+    let mut around = vec.Vec::<Open>.new();
+    let mut isolates: usize = 0;
+    let mut deep_isolates: usize = 0;
+    let mut deep_embeddings: usize = 0;
+    let mut last = ON; // of the unit before, if the next character can belong to it
+    units.clear();
+    for i in 0..classes.len() {
+        let c = classes[i];
+        if c == BN || (c == last && c != ON) {
+            continue;
+        }
+        // Not separators, of which W4 counts one only, and nothing that has a place of its own in the rules.
+        last = if c <= EN || c == ET || c == AN || c == NSM || c == WS then c else ON;
+        if c == PDF && deep_isolates == 0 {
+            if deep_embeddings > 0 {
+                deep_embeddings = deep_embeddings - 1;
+            } else if here.start == 0 {
+                here = around.pop().unwrap_or(here);
+            }
+        } else if is_removed(c) && c != PDF && deep_isolates == 0 {
+            let side = if c == RLE || c == RLO then R else L;
+            let level = above(here.level, side);
+            if deep_embeddings == 0 && level <= MAX_DEPTH {
+                around.push(here);
+                here = Open.{ level: level, forced: if c == LRO || c == RLO then side else ON, start: 0 };
+            } else {
+                deep_embeddings = deep_embeddings + 1;
+            }
+        }
+        if is_removed(c) {
+            continue;
+        }
+        let mut other: u32 = 0;
+        if c == PDI && deep_isolates > 0 {
+            deep_isolates = deep_isolates - 1;
+        } else if c == PDI && isolates > 0 {
+            while here.start == 0 {
+                here = around.pop().unwrap();
+            }
+            units[here.start as usize - 1].other = units.len() as% u32;
+            other = 1;
+            here = around.pop().unwrap();
+            isolates = isolates - 1;
+            deep_embeddings = 0;
+        }
+        units.push(Unit.{
+            at: i as% u32,
+            other: other,
+            class: c,
+            forced: if here.forced == ON || c == B then c else here.forced,
+            level: if c == B then base else here.level,
+        });
+        if is_start(c) {
+            let is_deep = deep_isolates > 0 || deep_embeddings > 0 || here.level == MAX_DEPTH;
+            let side = if is_deep || c == LRI then L else if c == RLI then R else first_letter(classes, i + 1, true) & 1;
+            if !is_deep && above(here.level, side) <= MAX_DEPTH {
+                around.push(here);
+                here = Open.{ level: above(here.level, side), forced: ON, start: units.len() as% u32 };
+                isolates = isolates + 1;
+            } else {
+                deep_isolates = deep_isolates + 1;
+            }
+        }
+    }
+}
+
+// L, R or ON. Numbers count as from right to left (N0 to N2).
+fn strong(c: u8) -> u8 {
+    return if c == L then L else if c == R || c == EN || c == AN then R else ON;
+}
+
+fn fill(seq: &mut [Place], start: usize, end: usize, class: u8) {
+    for i in start..end {
+        seq[i].class = class;
+    }
+}
+
+// W1 to N2 for one isolating run sequence: all classes become L, R, EN or AN. The last three arguments are L or R: of the level, and of the levels around.
+fn resolve(text: &[u16], units: &[Unit], seq: &mut [Place], own: u8, before: u8, after: u8) {
+    let n = seq.len();
+    // W1, W2, W3
+    let mut last = before;
+    let mut letter = before;
+    for i in 0..n {
+        let mut c = seq[i].class;
+        if c == NSM {
+            c = last;
+        } else if c == EN && letter == AL {
+            c = AN;
+        } else if c <= AL {
+            letter = c;
+            c = if c == AL then R else c;
+        }
+        seq[i].class = c;
+        last = if c >= LRI then ON else c;
+    }
+    // W4
+    for i in 2..n {
+        let c = seq[i - 1].class;
+        let a = seq[i].class;
+        if seq[i - 2].class == a && ((c == CS && (a == EN || a == AN)) || (c == ES && a == EN)) {
+            seq[i - 1].class = a;
+        }
+    }
+    // W5, W6, W7
+    letter = before;
+    let mut i: usize = 0;
+    while i < n {
+        let mut end = i + 1;
+        let c = seq[i].class;
+        if c == ES || c == CS {
+            seq[i].class = ON;
+        } else if c == ET {
+            while end < n && seq[end].class == ET {
+                end = end + 1;
+            }
+            let is_number = (i > 0 && seq[i - 1].class == EN) || (end < n && seq[end].class == EN);
+            fill(seq, i, end, if is_number then EN else ON);
+        }
+        i = end;
+    }
+    for k in 0..n {
+        let c = seq[k].class;
+        if c <= R {
+            letter = c;
+        } else if c == EN && letter == L {
+            seq[k].class = L;
+        }
+    }
+    resolve_brackets(text, units, seq, own, before);
+    // N1, N2
+    last = before;
+    i = 0;
+    while i < n {
+        let mut end = i + 1;
+        let c = strong(seq[i].class);
+        if c != ON {
+            last = c;
+        } else {
+            while end < n && strong(seq[end].class) == ON {
+                end = end + 1;
+            }
+            let next = if end < n then strong(seq[end].class) else after;
+            fill(seq, i, end, if last == next then last else own);
+        }
+        i = end;
+    }
+}
+
+// N0
+fn resolve_brackets(text: &[u16], units: &[Unit], seq: &mut [Place], own: u8, before: u8) {
+    // BD16
+    let mut open = vec.Vec::<(u16, u32)>.new();
+    for i in 0..seq.len() {
+        if seq[i].class != ON {
+            continue;
+        }
+        let Option.Some((closing, is_closing)) = bracket_of(text[units[seq[i].unit as usize].at as usize]) else {
+            continue;
+        };
+        if !is_closing {
+            if open.len() == MAX_BRACKETS {
+                break;
+            }
+            open.push((closing, i as% u32));
+            continue;
+        }
+        let mut k = open.len();
+        while k > 0 && open[k - 1].0 != closing {
+            k = k - 1;
+        }
+        if k > 0 {
+            seq[open[k - 1].1 as usize].closing = i as% u32;
+            open.truncate(k - 1);
+        }
+    }
+    let mut last = before;
+    for i in 0..seq.len() {
+        let closing = seq[i].closing as usize;
+        let mut inside = ON;
+        let mut k = i + 1;
+        while k < closing && inside != own {
+            let c = strong(seq[k].class);
+            inside = if c == ON then inside else c;
+            k = k + 1;
+        }
+        if inside != ON {
+            let class = if last == own then own else inside;
+            set_bracket(units, seq, i, class);
+            set_bracket(units, seq, closing, class);
+        }
+        let c = strong(seq[i].class);
+        last = if c == ON then last else c;
+    }
+}
+
+// With the marks on it.
+fn set_bracket(units: &[Unit], seq: &mut [Place], at: usize, class: u8) {
+    let mut end = at + 1;
+    while end < seq.len() && units[seq[end].unit as usize].class == NSM {
+        end = end + 1;
+    }
+    fill(seq, at, end, class);
+}
+
+// All rules for one paragraph.
+fn set_levels(text: &[u16], classes: &[u8], base: u8, levels: &mut [u8], units: &mut vec.Vec<Unit>, seq: &mut vec.Vec<Place>) {
+    set_explicit_levels(classes, base, units);
+    for first in 0..units.len() {
+        // BD13: here begins a level run that does not go on with an isolate from before.
+        let own = units[first].level;
+        let before = if first == 0 then base else units[first - 1].level;
+        if (first > 0 && before == own) || (units[first].class == PDI && units[first].other > 0) {
+            continue;
+        }
+        seq.clear();
+        let mut last = first;
+        loop {
+            seq.push(Place.{ unit: last as% u32, class: units[last].forced, closing: 0 });
+            if last + 1 < units.len() && units[last + 1].level == own {
+                last = last + 1;
+            } else if is_start(units[last].class) && units[last].other > 0 {
+                last = units[last].other as usize;
+            } else {
+                break;
+            }
+        }
+        // X10
+        let after = if last + 1 == units.len() || is_start(units[last].class) then base else units[last + 1].level;
+        resolve(text, units.as_slice(), seq.as_mut_slice(), own & 1, own.max(before) & 1, own.max(after) & 1);
+        // I1, I2
+        for p in &*seq {
+            levels[units[p.unit as usize].at as usize] = own + (if p.class == own & 1 then 0 else if own & 1 == L && p.class != R then 2 else 1);
+        }
+    }
+    // L1, and the characters after the first one of each unit
+    let mut is_end = true;
+    let mut end = classes.len();
+    let mut i = units.len();
+    while i > 0 {
+        i = i - 1;
+        let at = units[i].at as usize;
+        let c = units[i].class;
+        is_end = c == B || c == S || (is_end && (c == WS || c >= LRI));
+        let level = if is_end then base else levels[at];
+        for k in at..end {
+            levels[k] = level;
+        }
+        end = at;
+    }
+    for k in 0..end {
+        levels[k] = base;
+    }
+}
+
+// ---- Runs ----
+
+// Kept from call to call: allocating it would take longer than splitting a short text.
+struct Work {
+    class: Range,
+    script: Range,
+    classes: vec.Vec<u8>,
+    levels: vec.Vec<u8>,
+    units: vec.Vec<Unit>,
+    seq: vec.Vec<Place>,
+}
+
+static WORK: sync.Once<sync.Mutex<vec.Vec<Work>, 3>, 0> = sync.Once::<sync.Mutex<vec.Vec<Work>, 3>, 0>.new();
+
+fn init_work() -> sync.Mutex<vec.Vec<Work>, 3> {
+    return sync.Mutex::<vec.Vec<Work>, 3>.new(vec.Vec::<Work>.new());
+}
+
+fn take_work() -> Work {
+    let mut g = WORK.get_or_init(init_work).lock();
+    return match g.get_mut().pop() {
+        Option.Some(w) => w,
+        Option.None => Work.{
+            class: Range.{ start: 0, end: 0, value: 0 },
+            script: Range.{ start: 0, end: 0, value: 0 },
+            classes: vec.Vec::<u8>.new(),
+            levels: vec.Vec::<u8>.new(),
+            units: vec.Vec::<Unit>.new(),
+            seq: vec.Vec::<Place>.new(),
+        },
+    };
+}
+
+fn put_work(w: Work) {
+    let mut g = WORK.get_or_init(init_work).lock();
+    let pool = g.get_mut();
+    if pool.len() < 16 {
+        pool.push(w);
+    }
+}
+
+// `ptr`: UTF-16, at least one unit. direction: CLEFW_DIRECTION_*. by_script: 0 when the caller names the script of all of the text. Returns how many runs there are.
+// `out`: the level of the text, then two values for each run, for which there must be room for each unit: its end, and its level with HAS_SCRIPT.
+pub extern "C" fn cwt_split(ptr: *const u16, len: u32, direction: u32, by_script: u32, out: *mut u32) -> u32 {
+    let a: u16 = 0;
+    let mut b: u32 = 0;
+    let n = len as usize;
+    let p = if n == 0 then mem.dangling::<u16>() as *const u16 else ptr;
+    let text = unsafe("the wrapper passes len aligned units that stay unchanged during the call") mem.slice(&a, p, n);
+    let runs = unsafe("the wrapper passes an aligned block of 1 + 2 * len values that nobody else uses during the call") mem.slice_mut(&mut b, out, 1 + 2 * n);
+
+    let mut w = take_work();
+    let classes = &mut w.classes;
+    let levels = &mut w.levels;
+    classes.clear();
+    let mut ci: usize = 0;
+    while ci < n {
+        if ci + 8 <= n && (u16x8.load(text, ci) >> u16x8.splat(7)).reduce_or() == 0 {
+            for k in 0..8usize {
+                classes.push(text_data.ASCII_CLASSES[text[ci + k] as usize]);
+            }
+            ci = ci + 8;
+        } else {
+            // The second half of a pair does what the first one does.
+            classes.push(if ci > 0 && is_pair(text, ci - 1) then BN else w.class.find(character(text, ci), &text_data.ASCII_CLASSES, &text_data.CLASSES, 5));
+            ci = ci + 1;
+        }
+    }
+    let base = if direction == GUESS then first_letter(classes.as_slice(), 0, false) & 1 else if direction == RIGHT_TO_LEFT then R else L;
+    levels.resize(n, 0);
+    let mut start: usize = 0;
+    for i in 0..n {
+        // P1
+        if classes[i] == B || i + 1 == n {
+            set_levels(&text[start..i + 1], &classes[start..i + 1], base, &mut levels[start..i + 1], &mut w.units, &mut w.seq);
+            start = i + 1;
+        }
+    }
+
+    runs[0] = base as u32;
+    let mut count: usize = 0;
+    let mut script: u8 = 0;
+    let mut ascii_end: usize = 0;
+    for i in 0..n {
+        if by_script != 0 && i >= ascii_end && i + 8 <= n && (u16x8.load(text, i) >> u16x8.splat(7)).reduce_or() == 0 {
+            ascii_end = i + 8;
+        }
+        let next = if by_script == 0 then 0
+            else if i < ascii_end then text_data.ASCII_SCRIPTS[text[i] as usize]
+            else if i > 0 && is_pair(text, i - 1) then 0
+            else w.script.find(character(text, i), &text_data.ASCII_SCRIPTS, &text_data.SCRIPTS, 8);
+        if i > 0 && (levels[i] != levels[i - 1] || (next != script && next > 0 && script > 0)) {
+            count = count + 1;
+            script = 0;
+        }
+        script = if next > 0 then next else script;
+        runs[2 * count + 1] = i as% u32 + 1;
+        runs[2 * count + 2] = levels[i] as u32 | (if script > 0 then HAS_SCRIPT else 0);
+    }
+    put_work(w);
+    return count as% u32 + 1;
+}

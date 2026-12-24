@@ -1,0 +1,13 @@
+name = "pdf"
+kind = "lib"
+version = "0.1.55"
+
+[dependencies]
+crypto = { path = "../crypto" }
+fax = { path = "../fax" }
+flate = { path = "../flate" }
+font = { path = "../font" }
+jbig2 = { path = "../jbig2" }
+jpeg = { path = "../jpeg" }
+jpx = { path = "../jpx" }
+png = { path = "../png" }

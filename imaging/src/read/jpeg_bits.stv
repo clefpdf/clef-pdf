@@ -1,0 +1,305 @@
+// Entropy-coded data of a JPEG scan: bits, Huffman codes and blocks. Damage is handled as in libjpeg: behind an unexpected
+// marker the data reads as zero bits, and an impossible code as symbol 0.
+
+import std.endian;
+
+// Order of the coefficients (T.81, figure A.6). Damaged data can point up to 16 places behind the end.
+pub static ZIGZAG: [u8; 80] = [
+    0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5, 12, 19, 26, 33, 40, 48, 41, 34, 27, 20, 13, 6, 7, 14, 21, 28,
+    35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44, 51, 58, 59, 52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63,
+    63, 63, 63, 63, 63, 63, 63, 63, 63, 63, 63, 63, 63, 63, 63, 63,
+];
+
+const FAST: u32 = 9;
+
+pub struct Huffman {
+    // length << 8 | symbol for codes of up to 9 bits, 0 for others.
+    fast: [u16; 512],
+    // The largest code of each length plus 1, moved to 16 bits, and what to add to a code to get the place of its symbol.
+    limit: [u32; 17],
+    offset: [i32; 17],
+    symbols: [u8; 256],
+    pub defined: bool,
+    // The codes form a prefix code.
+    pub valid: bool,
+    pub largest: u8,
+}
+
+impl Copy for Huffman {}
+
+impl Huffman {
+    pub fn empty() -> Huffman {
+        return Huffman.{
+            fast: [0; 512],
+            limit: [0; 17],
+            offset: [0; 17],
+            symbols: [0; 256],
+            defined: false,
+            valid: false,
+            largest: 0,
+        };
+    }
+
+    // `counts`: 16 bytes with the number of codes of each length. There are at most 256 symbols.
+    pub fn set(&mut self, counts: &[u8], symbols: &[u8]) {
+        *self = Huffman.empty();
+        self.defined = true;
+        self.valid = true;
+        self.symbols[0..symbols.len()].copy_from(symbols);
+        let mut code: u32 = 0;
+        let mut k: usize = 0;
+        for n in 1..17u32 {
+            self.offset[n as usize] = (k as% i32) - (code as% i32);
+            for _i in 0..counts[n as usize - 1] {
+                if code >= (1 << n) {
+                    self.valid = false;
+                    return;
+                }
+                self.largest = self.largest.max(symbols[k]);
+                if n <= FAST {
+                    let first = code <<% (FAST - n);
+                    for i in first..first + (1u32 <<% (FAST - n)) {
+                        self.fast[i as usize] = ((n << 8) as% u16) | (symbols[k] as u16);
+                    }
+                }
+                code += 1;
+                k += 1;
+            }
+            self.limit[n as usize] = code <<% (16 - n);
+            code = code << 1;
+        }
+    }
+}
+
+pub struct Bits {
+    pub at: usize,
+    // The next bits from the top; zeros behind the last of `have`.
+    bits: u64,
+    have: u32,
+    // The marker that ended the data, 0 for none.
+    pub marker: u8,
+    // More bits were used than there are: before a marker, or because the file ends.
+    pub starved: bool,
+    pub cut: bool,
+}
+
+impl Bits {
+    pub fn new(at: usize) -> Bits {
+        return Bits.{ at: at, bits: 0, have: 0, marker: 0, starved: false, cut: false };
+    }
+
+    pub fn clear(&mut self) {
+        self.bits = 0;
+        self.have = 0;
+    }
+
+    fn fill(&mut self, file: &[u8]) {
+        while self.have <= 56 && self.marker == 0 && self.at < file.len() {
+            let b = file[self.at];
+            if b == 0xFF {
+                let mut i = self.at + 1;
+                while i < file.len() && file[i] == 0xFF {
+                    i += 1;
+                }
+                if i >= file.len() {
+                    self.at = file.len();
+                    return;
+                }
+                self.at = i + 1;
+                if file[i] != 0 {
+                    self.marker = file[i];
+                    return;
+                }
+            } else {
+                self.at += 1;
+            }
+            self.bits = self.bits | ((b as u64) <<% ((56 - self.have) as u64));
+            self.have += 8;
+        }
+    }
+
+    // At least 32 bits unless the data ends.
+    fn need(&mut self, file: &[u8]) {
+        if self.have >= 32 {
+            return;
+        }
+        let p = self.at;
+        if self.marker == 0 && p + 4 <= file.len() {
+            let w = endian.load_u32_be(file, p);
+            // No byte is 0xFF.
+            if ((~w -% 0x0101_0101) & w & 0x8080_8080) == 0 {
+                self.bits = self.bits | ((w as u64) <<% ((32 - self.have) as u64));
+                self.have += 32;
+                self.at = p + 4;
+                return;
+            }
+        }
+        self.fill(file);
+    }
+
+    fn drop_bits(&mut self, n: u32) {
+        if n > self.have {
+            if self.marker == 0 {
+                self.cut = true;
+            }
+            self.starved = true;
+            self.clear();
+            return;
+        }
+        self.bits <<%= n as u64;
+        self.have -= n;
+    }
+
+    // n <= 16
+    pub fn take(&mut self, file: &[u8], n: u32) -> i32 {
+        if n == 0 {
+            return 0;
+        }
+        self.need(file);
+        let v = (self.bits >> ((64 - n) as u64)) as% i32;
+        self.drop_bits(n);
+        return v;
+    }
+
+    // A number of n bits where the lower half of the range stands for negative numbers.
+    pub fn take_signed(&mut self, file: &[u8], n: u32) -> i32 {
+        if n == 0 {
+            return 0;
+        }
+        let v = self.take(file, n);
+        let k = n as% i32;
+        return if v < (1 << (k - 1)) then v - (1 << k) + 1 else v;
+    }
+
+    pub fn symbol(&mut self, file: &[u8], t: &Huffman) -> u32 {
+        self.need(file);
+        let e = t.fast[(self.bits >> 55) as% usize] as u32;
+        if e != 0 {
+            self.drop_bits(e >> 8);
+            return e & 255;
+        }
+        let v = (self.bits >> 48) as% u32;
+        for n in (FAST + 1)..17 {
+            if v < t.limit[n as usize] {
+                self.drop_bits(n);
+                let i = ((v >>% (16 - n)) as% i32) + t.offset[n as usize];
+                return t.symbols[(i & 255) as% usize] as u32;
+            }
+        }
+        self.drop_bits(17);
+        return 0;
+    }
+}
+
+// The pass over the data of one block.
+pub struct Band {
+    // First and last coefficient, and the bit that this scan starts with.
+    pub first: usize,
+    pub last: usize,
+    pub low: u32,
+}
+
+impl Copy for Band {}
+
+pub fn sequential_block(b: &mut Bits, file: &[u8], dc: &Huffman, ac: &Huffman, last_dc: &mut i32, out: &mut [i16]) {
+    let n = b.symbol(file, dc);
+    *last_dc = *last_dc +% b.take_signed(file, n);
+    out[0] = *last_dc as% i16;
+    let mut k: usize = 1;
+    while k < 64 {
+        let s = b.symbol(file, ac);
+        let size = s & 15;
+        let run = (s >> 4) as usize;
+        if size == 0 {
+            if run != 15 {
+                return;
+            }
+            k += 16;
+            continue;
+        }
+        k += run;
+        out[ZIGZAG[k] as usize] = b.take_signed(file, size) as% i16;
+        k += 1;
+    }
+}
+
+pub fn first_dc(b: &mut Bits, file: &[u8], dc: &Huffman, low: u32, last_dc: &mut i32, out: &mut [i16]) {
+    let n = b.symbol(file, dc);
+    *last_dc = *last_dc +% b.take_signed(file, n);
+    out[0] = (*last_dc <<% (low as% i32)) as% i16;
+}
+
+// `skip`: blocks that end with the current one or later and get nothing more in this scan.
+pub fn first_ac(b: &mut Bits, file: &[u8], ac: &Huffman, band: Band, skip: &mut u32, out: &mut [i16]) {
+    if *skip != 0 {
+        *skip -= 1;
+        return;
+    }
+    let mut k = band.first;
+    while k <= band.last {
+        let s = b.symbol(file, ac);
+        let size = s & 15;
+        let run = s >> 4;
+        if size != 0 {
+            k += run as usize;
+            out[ZIGZAG[k] as usize] = (b.take_signed(file, size) <<% (band.low as% i32)) as% i16;
+            k += 1;
+        } else if run == 15 {
+            k += 16;
+        } else {
+            *skip = (1 << run) + (b.take(file, run) as% u32) - 1;
+            return;
+        }
+    }
+}
+
+// One more bit for a coefficient that is not 0.
+fn refine(b: &mut Bits, file: &[u8], c: &mut i16, bit: i16) {
+    if b.take(file, 1) == 1 && (*c & bit) == 0 {
+        *c = if *c >= 0 then *c +% bit else *c -% bit;
+    }
+}
+
+pub fn next_ac(b: &mut Bits, file: &[u8], ac: &Huffman, band: Band, skip: &mut u32, out: &mut [i16]) {
+    let bit = 1i16 <<% (band.low as% i16);
+    let mut k = band.first;
+    if *skip == 0 {
+        while k <= band.last {
+            let s = b.symbol(file, ac);
+            let mut run = s >> 4;
+            let mut value: i16 = 0;
+            if (s & 15) != 0 {
+                value = if b.take(file, 1) == 1 then bit else -bit;
+            } else if run != 15 {
+                *skip = (1 << run) + (b.take(file, run) as% u32);
+                break;
+            }
+            // Passes `run` coefficients that are still 0.
+            while k <= band.last {
+                let c = &mut out[ZIGZAG[k] as usize];
+                if *c != 0 {
+                    refine(b, file, c, bit);
+                } else if run == 0 {
+                    break;
+                } else {
+                    run -= 1;
+                }
+                k += 1;
+            }
+            if value != 0 {
+                out[ZIGZAG[k] as usize] = value;
+            }
+            k += 1;
+        }
+    }
+    if *skip != 0 {
+        while k <= band.last {
+            let c = &mut out[ZIGZAG[k] as usize];
+            if *c != 0 {
+                refine(b, file, c, bit);
+            }
+            k += 1;
+        }
+        *skip -= 1;
+    }
+}

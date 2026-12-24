@@ -1,0 +1,53 @@
+// Branch-free block loaders shared by the MD5 / SHA-2 implementations.
+import std.debug;
+
+static IOTA16: [u8; 16] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
+
+/// Returns bytes `off..off + 16` of the padded message `a ++ b ++ [0x80] ++ zeros`.
+/// Requires `b.len() <= 16` and `a.len() + b.len() < 256`; lanes past the marker are zero.
+pub fn concat_pad16(a: &[u8], b: &[u8], off: usize) -> u8x16 {
+    let alen = a.len();
+    let blen = b.len();
+    let iota = u8x16.load(&IOTA16, 0);
+    // Bytes of `a` at `off..`: a masked load reads 0 in the inactive lanes.
+    let avail = (off < alen).select(alen -% off, 0);
+    let na = (avail < 16).select(avail, 16);
+    let va = u8x16.load_masked(a, off, mask8x16.first_n(na));
+    // Bytes of `b` land at absolute positions `alen..alen + blen`; lane L reads b[off + L - alen].
+    // Out-of-range swizzle indices (negative offsets wrap to >= 128) read 0.
+    let nb = (blen < 16).select(blen, 16);
+    let vb = u8x16.load_masked(b, 0, mask8x16.first_n(nb));
+    let shift = u8x16.splat((off -% alen) as% u8);
+    let vbs = vb.lookup(iota +% shift);
+    let marker_lane = u8x16.splat((alen + blen -% off) as% u8);
+    let mk = (iota == marker_lane).select(u8x16.splat(0x80), u8x16.splat(0));
+    return va | vbs | mk;
+}
+
+/// Byte-swaps each 32-bit lane (big-endian <-> little-endian words).
+pub fn bswap32x4(v: u8x16) -> u32x4 {
+    return v.bitcast::<u32x4>().bswap();
+}
+
+/// Byte-swaps each 64-bit lane (big-endian <-> little-endian words).
+pub fn bswap64x2(v: u8x16) -> u64x2 {
+    return v.bitcast::<u64x2>().bswap();
+}
+
+test fn pad_concat_pad16_layout() {
+    let a: [u8; 20] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20];
+    let b: [u8; 3] = [0xA1, 0xA2, 0xA3];
+    let mut msg: [u8; 48] = [0; 48];
+    for k in 0..3usize {
+        concat_pad16(&a, &b, k * 16).store(&mut msg, k * 16);
+    }
+    for i in 0..48usize {
+        let want: u8 = if i < 20 then a[i] else if i < 23 then b[i - 20] else if i == 23 then 0x80 else 0;
+        debug.assert(msg[i] == want, "concat_pad16 byte");
+    }
+    let empty: [u8; 0] = [];
+    let v = concat_pad16(&empty, &empty, 0);
+    let mut one: [u8; 16] = [0; 16];
+    v.store(&mut one, 0);
+    debug.assert(one[0] == 0x80 && one[1] == 0 && one[15] == 0, "concat_pad16 empty");
+}

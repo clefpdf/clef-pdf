@@ -1,0 +1,6 @@
+# Stave compiler and standard library locked for reproducible engine builds.
+version=0.1.0-alpha.1
+url=https://github.com/stave-lang/stave/releases/download/v0.1.0-alpha.1/stave-0.1.0-alpha.1-x86_64-linux.tar.xz
+archive-sha256=566bb7101e16ff344f2c5b931ac834d023c41d905d5989c513bb618143530b1f
+stave=a2a47718a30cd38ae2bd57657156438d49ce125488d7def684256ee3c9c843a7
+stave-std=5617169349c7abbbd0e9d7976ed7e1dd320db9c3

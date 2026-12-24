@@ -1,0 +1,4330 @@
+//~ CHECK-ONLY
+// Pure-Stave ITU-T T.88 / ISO 14492 (JBIG2) codec for PDF 1.7 §7.4.7 JBIG2Decode.
+
+import fax;
+import intcoder;
+import mq;
+import std.cmp;
+import std.debug;
+import std.map;
+import std.math;
+import std.mem;
+import std.slice;
+import std.vec;
+
+const MAX_DIM: u32 = 32768;
+const MAX_BITMAP_BYTES: usize = 33554432;        // 32 MiB
+const MAX_TOTAL_BITMAP_BYTES: usize = 134217728; // 128 MiB cumulative cap
+const MAX_SYMBOLS: usize = 65536;
+const MAX_TEXT_INSTANCES: u32 = 1000000;
+
+static ZERO_BLOCK: [u8; 4096] = [0; 4096];
+static ONES_BLOCK: [u8; 4096] = [0xFF; 4096];
+
+// Appends n bytes of 0x00 (fill_bit 0) or 0xFF to v with block copies: `Vec.filled` and
+// `Vec.resize` store one byte per iteration, which costs ~1 ms per page-sized bitmap.
+fn extend_fill(v: &mut vec.Vec<u8>, n: usize, fill_bit: u8) {
+    let block: &[u8] = if (fill_bit & 1) != 0 then &ONES_BLOCK else &ZERO_BLOCK;
+    v.reserve(n);
+    let mut left = n;
+    while left > 0 {
+        let k = if left < 4096 then left else 4096;
+        v.extend_from_slice(&block[0..k]);
+        left = left - k;
+    }
+}
+
+fn zeroed(n: usize) -> vec.Vec<u8> {
+    let mut v = vec.Vec::<u8>.new();
+    extend_fill(&mut v, n, 0);
+    return v;
+}
+
+pub enum Jbig2Error {
+    UnexpectedEof,
+    InvalidHeader,
+    InvalidSegment,
+    UnsupportedSegment,
+    InvalidData,
+    DimensionsExceeded,
+}
+
+impl Copy for Jbig2Error {}
+
+fn error_rank(e: Jbig2Error) -> u8 {
+    return match e {
+        Jbig2Error.UnexpectedEof => 0,
+        Jbig2Error.InvalidHeader => 1,
+        Jbig2Error.InvalidSegment => 2,
+        Jbig2Error.UnsupportedSegment => 3,
+        Jbig2Error.InvalidData => 4,
+        Jbig2Error.DimensionsExceeded => 5,
+    };
+}
+
+impl cmp.Eq for Jbig2Error {
+    fn eq(&self, other: &Self) -> bool {
+        return error_rank(*self) == error_rank(*other);
+    }
+}
+
+pub struct Jbig2Image {
+    pub width: u32,
+    pub height: u32,
+    pub data: vec.Vec<u8>,
+}
+
+pub struct GlyphDef {
+    pub width: u32,
+    pub height: u32,
+    pub pixels: vec.Vec<u8>,
+}
+
+pub struct GlyphPlacement {
+    pub sym_id: u32,
+    pub x: i32,
+    pub y: i32,
+}
+
+impl Copy for GlyphPlacement {}
+
+struct Bitmap {
+    width: u32,
+    height: u32,
+    stride: usize,
+    data: vec.Vec<u8>,
+}
+
+impl Bitmap {
+    fn empty() -> Bitmap {
+        return Bitmap.{
+            width: 0,
+            height: 0,
+            stride: 0,
+            data: vec.Vec::<u8>.new(),
+        };
+    }
+
+    fn new_filled(width: u32, height: u32, fill_bit: u8) -> Result<Bitmap, Jbig2Error> {
+        if width > MAX_DIM || height > MAX_DIM {
+            return Result.Err(Jbig2Error.DimensionsExceeded);
+        }
+        let stride = ((width as usize) + 7) / 8;
+        let total = stride * (height as usize);
+        if total > MAX_BITMAP_BYTES {
+            return Result.Err(Jbig2Error.DimensionsExceeded);
+        }
+        let mut data = vec.Vec::<u8>.new();
+        extend_fill(&mut data, total, fill_bit);
+        return Result.Ok(Bitmap.{
+            width: width,
+            height: height,
+            stride: stride,
+            data: data,
+        });
+    }
+
+    // A bitmap with new_filled's dimension checks and no pixel storage yet.
+    fn new_lazy(width: u32, height: u32) -> Result<Bitmap, Jbig2Error> {
+        if width > MAX_DIM || height > MAX_DIM {
+            return Result.Err(Jbig2Error.DimensionsExceeded);
+        }
+        let stride = ((width as usize) + 7) / 8;
+        if stride * (height as usize) > MAX_BITMAP_BYTES {
+            return Result.Err(Jbig2Error.DimensionsExceeded);
+        }
+        return Result.Ok(Bitmap.{
+            width: width,
+            height: height,
+            stride: stride,
+            data: vec.Vec::<u8>.new(),
+        });
+    }
+
+    fn clone_bmp(&self) -> Bitmap {
+        let out = vec.Vec.from_slice(self.data.as_slice());
+        return Bitmap.{
+            width: self.width,
+            height: self.height,
+            stride: self.stride,
+            data: out,
+        };
+    }
+
+    fn get_pixel(&self, x: i32, y: i32) -> u8 {
+        if x < 0 || y < 0 {
+            return 0;
+        }
+        let ux = x as% u32;
+        let uy = y as% u32;
+        if ux >= self.width || uy >= self.height {
+            return 0;
+        }
+        let byte_idx = (uy as usize) * self.stride + ((ux as usize) >> 3);
+        let shift = 7 - ((ux & 7) as% u8);
+        return (self.data[byte_idx] >>% shift) & 1;
+    }
+
+    fn set_pixel(&mut self, x: i32, y: i32, val: u8) {
+        if x < 0 || y < 0 {
+            return;
+        }
+        let ux = x as% u32;
+        let uy = y as% u32;
+        if ux >= self.width || uy >= self.height {
+            return;
+        }
+        let byte_idx = (uy as usize) * self.stride + ((ux as usize) >> 3);
+        let shift = 7 - ((ux & 7) as% u8);
+        let mask = 1 << shift;
+        if (val & 1) != 0 {
+            self.data[byte_idx] = self.data[byte_idx] | mask;
+        } else {
+            self.data[byte_idx] = self.data[byte_idx] & (~mask);
+        }
+    }
+
+    fn copy_row(&mut self, dst_y: u32, src_y: u32) {
+        if dst_y == src_y || dst_y >= self.height || src_y >= self.height {
+            return;
+        }
+        let dst_off = (dst_y as usize) * self.stride;
+        let src_off = (src_y as usize) * self.stride;
+        let stride = self.stride;
+        let data = self.data.as_mut_slice();
+        if dst_off + stride > data.len() || src_off + stride > data.len() {
+            return;
+        }
+        let mut i: usize = 0;
+        while i + 16 <= stride {
+            let v = u8x16.load(data, src_off + i);
+            v.store(data, dst_off + i);
+            i = i + 16;
+        }
+        while i < stride {
+            data[dst_off + i] = data[src_off + i];
+            i = i + 1;
+        }
+    }
+}
+
+fn combine_byte(d: u8, s: u8, comb_op: u8) -> u8 {
+    return match comb_op {
+        0 => d | s,
+        1 => d & s,
+        2 => d ^ s,
+        3 => ~(d ^ s),
+        _ => s,
+    };
+}
+
+fn blit_aligned_row(d: &mut [u8], s: &[u8], full_bytes: usize, tail_mask: u8, comb_op: u8)
+    requires(d.len() >= full_bytes && s.len() >= full_bytes) {
+    if comb_op >= 4 {
+        if full_bytes > 0 {
+            d[0..full_bytes].copy_from(&s[0..full_bytes]);
+        }
+    } else if comb_op == 0 {
+        let mut i: usize = 0;
+        while i + 16 <= full_bytes {
+            let vd = u8x16.load(d, i);
+            let vs = u8x16.load(s, i);
+            (vd | vs).store(d, i);
+            i = i + 16;
+        }
+        while i < full_bytes {
+            d[i] = d[i] | s[i];
+            i = i + 1;
+        }
+    } else {
+        // AND, XOR, XNOR (XOR is what page-sized regions usually use) 16 bytes at a time.
+        let mut i: usize = 0;
+        if comb_op == 1 {
+            while i + 16 <= full_bytes {
+                (u8x16.load(d, i) & u8x16.load(s, i)).store(d, i);
+                i = i + 16;
+            }
+        } else if comb_op == 2 {
+            while i + 16 <= full_bytes {
+                (u8x16.load(d, i) ^ u8x16.load(s, i)).store(d, i);
+                i = i + 16;
+            }
+        } else {
+            while i + 16 <= full_bytes {
+                (~(u8x16.load(d, i) ^ u8x16.load(s, i))).store(d, i);
+                i = i + 16;
+            }
+        }
+        while i < full_bytes {
+            d[i] = combine_byte(d[i], s[i], comb_op);
+            i = i + 1;
+        }
+    }
+    if tail_mask != 0 && full_bytes < d.len() && full_bytes < s.len() {
+        let dv = d[full_bytes];
+        let nv = combine_byte(dv, s[full_bytes], comb_op);
+        d[full_bytes] = (dv & (~tail_mask)) | (nv & tail_mask);
+    }
+}
+
+fn composite_bitmap(dst: &mut Bitmap, src: &Bitmap, dst_x: i32, dst_y: i32, comb_op: u8) {
+    if src.width == 0 || src.height == 0 || dst.width == 0 || dst.height == 0 {
+        return;
+    }
+    let dw = dst.width as i64;
+    let dh = dst.height as i64;
+    let sw = src.width as i64;
+    let sh = src.height as i64;
+    let ox = dst_x as i64;
+    let oy = dst_y as i64;
+
+    let x0 = if ox < 0 then 0 else ox;
+    let y0 = if oy < 0 then 0 else oy;
+    let x1 = if ox + sw > dw then dw else ox + sw;
+    let y1 = if oy + sh > dh then dh else oy + sh;
+    if x0 >= x1 || y0 >= y1 {
+        return;
+    }
+
+    let sx0 = (x0 - ox) as% usize;
+    let sy0 = (y0 - oy) as% usize;
+    let dx0 = x0 as% usize;
+    let dy0 = y0 as% usize;
+    let copy_w = (x1 - x0) as% usize;
+    let copy_h = (y1 - y0) as% usize;
+
+    let s_bit = sx0 & 7;
+    let d_bit = dx0 & 7;
+    let sb0 = sx0 >> 3;
+    let db0 = dx0 >> 3;
+    let s_data = src.data.as_slice();
+    let d_data = dst.data.as_mut_slice();
+
+    if s_bit == 0 && d_bit == 0 && copy_w >= 128 {
+        let full_bytes = copy_w >> 3;
+        let tail_bits = copy_w & 7;
+        let tail_mask = if tail_bits != 0 then ((0xFFu32 << ((8 - tail_bits) as% u32)) & 0xFF) as% u8 else 0;
+        let sb_end = sb0 + full_bytes + (if tail_bits != 0 then 1usize else 0);
+        let db_end = db0 + full_bytes + (if tail_bits != 0 then 1usize else 0);
+        for row in 0..copy_h {
+            let s_row_off = (sy0 + row) * src.stride;
+            let d_row_off = (dy0 + row) * dst.stride;
+            blit_aligned_row(
+                &mut d_data[d_row_off + db0..d_row_off + db_end],
+                &s_data[s_row_off + sb0..s_row_off + sb_end],
+                full_bytes,
+                tail_mask,
+                comb_op,
+            );
+        }
+        return;
+    }
+
+    let db_last = (dx0 + copy_w - 1) >> 3;
+    let first_mask = 0xFFu32 >>% (d_bit as% u32);
+    let last_end = ((dx0 + copy_w - 1) & 7) + 1;
+    let last_mask = (0xFFu32 << ((8 - last_end) as% u32)) & 0xFF;
+    // Destination byte k of a row takes source bits from the 16-bit window at source bytes
+    // k + o, k + o + 1 (o = -1 when the source starts later within its byte than the
+    // destination), shifted right by r (left by 8 - r, then right by 8).
+    let o_neg: usize = if s_bit < d_bit then 1 else 0;
+    let r: u32 = if s_bit > d_bit then (8 - (s_bit - d_bit)) as% u32 else if s_bit < d_bit then (d_bit - s_bit) as% u32 else 8;
+    let row_fn: fn(&mut [u8], &[u8], usize, usize, usize, usize, usize, usize, usize, usize, u32, u32, u32) = if comb_op == 0 then composite_rows_t::<0>
+        else if comb_op == 1 then composite_rows_t::<1>
+        else if comb_op == 2 then composite_rows_t::<2>
+        else if comb_op == 3 then composite_rows_t::<3>
+        else composite_rows_t::<4>;
+    row_fn(
+        d_data,
+        s_data,
+        dst.stride,
+        src.stride,
+        dy0 * dst.stride + db0,
+        sy0 * src.stride + sb0,
+        src.stride - sb0,
+        copy_h,
+        db_last - db0 + 1,
+        o_neg,
+        8 - r,
+        first_mask,
+        last_mask,
+    );
+}
+
+// The narrow or unaligned rows of composite_bitmap for combination operator OP (4 =
+// REPLACE). Source bytes past the end of the source row (`s_row_len` bytes from the row
+// start) read as 0; their bits are masked off anyway.
+fn composite_rows_t<const OP: u32>(
+    d: &mut [u8],
+    s: &[u8],
+    d_stride: usize,
+    s_stride: usize,
+    d_off0: usize,
+    s_off0: usize,
+    s_row_len: usize,
+    rows: usize,
+    nbytes: usize,
+    o_neg: usize,
+    l: u32,
+    first_mask: u32,
+    last_mask: u32,
+) {
+    let last = nbytes - 1;
+    let mut d_off = d_off0;
+    let mut s_off = s_off0;
+    for _ in 0..rows {
+        let mut prev: u32 = if o_neg != 0 then 0 else s[s_off] as u32;
+        let mut j = 1 - o_neg;
+        let mut k: usize = 0;
+        loop {
+            let in1 = j < s_row_len;
+            let nb = s[s_off + in1.select(j, 0)] as u32;
+            let next = in1.select(nb, 0);
+            let sv = ((((prev << 8) | next) <<% l) >> 8) & 0xFF;
+            prev = next;
+            let m = (k == 0).select(first_mask, 0xFF) & (k == last).select(last_mask, 0xFF);
+            let dv = d[d_off + k] as u32;
+            let nv = if OP == 0 then dv | (sv & m)
+                else if OP == 1 then dv & (sv | (m ^ 0xFF))
+                else if OP == 2 then dv ^ (sv & m)
+                else if OP == 3 then dv ^ ((sv ^ 0xFF) & m)
+                else (dv & (m ^ 0xFF)) | (sv & m);
+            d[d_off + k] = nv as% u8;
+            k = k + 1;
+            j = j + 1;
+            if k > last {
+                break;
+            }
+        }
+        d_off = d_off + d_stride;
+        s_off = s_off + s_stride;
+    }
+}
+
+fn read_u16_be(data: &[u8], pos: usize) -> Result<u16, Jbig2Error> {
+    if pos > data.len() || data.len() - pos < 2 {
+        return Result.Err(Jbig2Error.UnexpectedEof);
+    }
+    let b0 = data[pos] as u16;
+    let b1 = data[pos + 1] as u16;
+    return Result.Ok((b0 << 8) | b1);
+}
+
+fn read_u32_be(data: &[u8], pos: usize) -> Result<u32, Jbig2Error> {
+    if pos > data.len() || data.len() - pos < 4 {
+        return Result.Err(Jbig2Error.UnexpectedEof);
+    }
+    let b0 = data[pos] as u32;
+    let b1 = data[pos + 1] as u32;
+    let b2 = data[pos + 2] as u32;
+    let b3 = data[pos + 3] as u32;
+    return Result.Ok((b0 << 24) | (b1 << 16) | (b2 << 8) | b3);
+}
+
+fn write_u16_be(out: &mut vec.Vec<u8>, v: u16) {
+    out.push((v >> 8) as% u8);
+    out.push((v & 0xFF) as% u8);
+}
+
+fn write_u32_be(out: &mut vec.Vec<u8>, v: u32) {
+    out.extend_from_slice(&[(v >> 24) as% u8, ((v >> 16) & 0xFF) as% u8, ((v >> 8) & 0xFF) as% u8, (v & 0xFF) as% u8]);
+}
+
+struct RegionInfo {
+    width: u32,
+    height: u32,
+    x: u32,
+    y: u32,
+    comb_op: u8,
+}
+
+impl Copy for RegionInfo {}
+
+fn parse_region_info(data: &[u8], pos: usize) -> Result<RegionInfo, Jbig2Error> {
+    if pos + 17 > data.len() {
+        return Result.Err(Jbig2Error.UnexpectedEof);
+    }
+    let w = read_u32_be(data, pos)?;
+    let h = read_u32_be(data, pos + 4)?;
+    let x = read_u32_be(data, pos + 8)?;
+    let y = read_u32_be(data, pos + 12)?;
+    let comb_op = data[pos + 16] & 7;
+    if comb_op > 4 {
+        return Result.Err(Jbig2Error.InvalidSegment);
+    }
+    return Result.Ok(RegionInfo.{
+        width: w,
+        height: h,
+        x: x,
+        y: y,
+        comb_op: comb_op,
+    });
+}
+
+fn validate_region_dims(w: u32, h: u32) -> Result<(), Jbig2Error> {
+    if w > MAX_DIM || h > MAX_DIM {
+        return Result.Err(Jbig2Error.DimensionsExceeded);
+    }
+    let stride = ((w as usize) + 7) / 8;
+    if stride * (h as usize) > MAX_BITMAP_BYTES {
+        return Result.Err(Jbig2Error.DimensionsExceeded);
+    }
+    return Result.Ok(());
+}
+
+fn generic_num_ctxs(template: u8) -> usize {
+    if template == 0 {
+        return 65536;
+    }
+    if template == 1 {
+        return 8192;
+    }
+    return 1024;
+}
+
+fn generic_sltp_ctx(template: u8) -> usize {
+    if template == 0 {
+        return 0x9B25;
+    }
+    if template == 1 {
+        return 0x0795;
+    }
+    if template == 2 {
+        return 0x00E5;
+    }
+    return 0x0195;
+}
+
+fn generic_context(
+    bmp: &Bitmap,
+    x: i32,
+    y: i32,
+    template: u8,
+    atx: &[i8],
+    aty: &[i8],
+) -> usize {
+    let mut cx: usize = 0;
+    if template == 0 {
+        cx = (cx << 1) | (bmp.get_pixel(x + (atx[3] as i32), y + (aty[3] as i32)) as usize);
+        cx = (cx << 1) | (bmp.get_pixel(x - 1, y - 2) as usize);
+        cx = (cx << 1) | (bmp.get_pixel(x, y - 2) as usize);
+        cx = (cx << 1) | (bmp.get_pixel(x + 1, y - 2) as usize);
+        cx = (cx << 1) | (bmp.get_pixel(x + (atx[2] as i32), y + (aty[2] as i32)) as usize);
+
+        cx = (cx << 1) | (bmp.get_pixel(x + (atx[1] as i32), y + (aty[1] as i32)) as usize);
+        cx = (cx << 1) | (bmp.get_pixel(x - 2, y - 1) as usize);
+        cx = (cx << 1) | (bmp.get_pixel(x - 1, y - 1) as usize);
+        cx = (cx << 1) | (bmp.get_pixel(x, y - 1) as usize);
+        cx = (cx << 1) | (bmp.get_pixel(x + 1, y - 1) as usize);
+        cx = (cx << 1) | (bmp.get_pixel(x + 2, y - 1) as usize);
+        cx = (cx << 1) | (bmp.get_pixel(x + (atx[0] as i32), y + (aty[0] as i32)) as usize);
+
+        cx = (cx << 1) | (bmp.get_pixel(x - 4, y) as usize);
+        cx = (cx << 1) | (bmp.get_pixel(x - 3, y) as usize);
+        cx = (cx << 1) | (bmp.get_pixel(x - 2, y) as usize);
+        cx = (cx << 1) | (bmp.get_pixel(x - 1, y) as usize);
+        return cx;
+    }
+    if template == 1 {
+        cx = (cx << 1) | (bmp.get_pixel(x - 1, y - 2) as usize);
+        cx = (cx << 1) | (bmp.get_pixel(x, y - 2) as usize);
+        cx = (cx << 1) | (bmp.get_pixel(x + 1, y - 2) as usize);
+        cx = (cx << 1) | (bmp.get_pixel(x + 2, y - 2) as usize);
+
+        cx = (cx << 1) | (bmp.get_pixel(x - 2, y - 1) as usize);
+        cx = (cx << 1) | (bmp.get_pixel(x - 1, y - 1) as usize);
+        cx = (cx << 1) | (bmp.get_pixel(x, y - 1) as usize);
+        cx = (cx << 1) | (bmp.get_pixel(x + 1, y - 1) as usize);
+        cx = (cx << 1) | (bmp.get_pixel(x + 2, y - 1) as usize);
+        cx = (cx << 1) | (bmp.get_pixel(x + (atx[0] as i32), y + (aty[0] as i32)) as usize);
+
+        cx = (cx << 1) | (bmp.get_pixel(x - 3, y) as usize);
+        cx = (cx << 1) | (bmp.get_pixel(x - 2, y) as usize);
+        cx = (cx << 1) | (bmp.get_pixel(x - 1, y) as usize);
+        return cx;
+    }
+    if template == 2 {
+        cx = (cx << 1) | (bmp.get_pixel(x - 1, y - 2) as usize);
+        cx = (cx << 1) | (bmp.get_pixel(x, y - 2) as usize);
+        cx = (cx << 1) | (bmp.get_pixel(x + 1, y - 2) as usize);
+
+        cx = (cx << 1) | (bmp.get_pixel(x - 2, y - 1) as usize);
+        cx = (cx << 1) | (bmp.get_pixel(x - 1, y - 1) as usize);
+        cx = (cx << 1) | (bmp.get_pixel(x, y - 1) as usize);
+        cx = (cx << 1) | (bmp.get_pixel(x + 1, y - 1) as usize);
+        cx = (cx << 1) | (bmp.get_pixel(x + (atx[0] as i32), y + (aty[0] as i32)) as usize);
+
+        cx = (cx << 1) | (bmp.get_pixel(x - 2, y) as usize);
+        cx = (cx << 1) | (bmp.get_pixel(x - 1, y) as usize);
+        return cx;
+    }
+    // Template 3
+    cx = (cx << 1) | (bmp.get_pixel(x - 3, y - 1) as usize);
+    cx = (cx << 1) | (bmp.get_pixel(x - 2, y - 1) as usize);
+    cx = (cx << 1) | (bmp.get_pixel(x - 1, y - 1) as usize);
+    cx = (cx << 1) | (bmp.get_pixel(x, y - 1) as usize);
+    cx = (cx << 1) | (bmp.get_pixel(x + 1, y - 1) as usize);
+    cx = (cx << 1) | (bmp.get_pixel(x + (atx[0] as i32), y + (aty[0] as i32)) as usize);
+
+    cx = (cx << 1) | (bmp.get_pixel(x - 4, y) as usize);
+    cx = (cx << 1) | (bmp.get_pixel(x - 3, y) as usize);
+    cx = (cx << 1) | (bmp.get_pixel(x - 2, y) as usize);
+    cx = (cx << 1) | (bmp.get_pixel(x - 1, y) as usize);
+    return cx;
+}
+
+fn is_default_generic_at(template: u8, atx: &[i8], aty: &[i8]) -> bool {
+    if template == 0 {
+        return atx.len() >= 4
+            && aty.len() >= 4
+            && atx[0] == 3
+            && aty[0] == -1
+            && atx[1] == -3
+            && aty[1] == -1
+            && atx[2] == 2
+            && aty[2] == -2
+            && atx[3] == -2
+            && aty[3] == -2;
+    }
+    if atx.len() < 1 || aty.len() < 1 {
+        return false;
+    }
+    if template == 1 {
+        return atx[0] == 3 && aty[0] == -1;
+    }
+    if template == 2 || template == 3 {
+        return atx[0] == 2 && aty[0] == -1;
+    }
+    return false;
+}
+
+fn sliding_generic_context(template: u8, w2: usize, w1: usize, w0: usize) -> usize {
+    if template == 0 {
+        return (w2 << 11) | (w1 << 4) | w0;
+    }
+    if template == 1 {
+        return ((w2 & 0x0F) << 9) | ((w1 & 0x3F) << 3) | (w0 & 0x07);
+    }
+    if template == 2 {
+        return (((w2 >> 1) & 0x07) << 7)
+            | (((w1 >> 1) & 0x1F) << 2)
+            | (w0 & 0x03);
+    }
+    return (((w1 >> 1) & 0x3F) << 4) | w0;
+}
+
+fn decode_generic_row_range(
+    dec: &mut mq.MqDecoder,
+    ctxs: &mut [u8],
+    bmp: &mut Bitmap,
+    start_x: u32,
+    end_x: u32,
+    yi: i32,
+    template: u8,
+    atx: &[i8],
+    aty: &[i8],
+) {
+    for x in start_x..end_x {
+        let xi = x as% i32;
+        let cx = generic_context(bmp, xi, yi, template, atx, aty);
+        let pix = dec.decode_bit(&mut ctxs[cx]);
+        if pix != 0 {
+            bmp.set_pixel(xi, yi, 1);
+        }
+    }
+}
+
+fn encode_generic_row_range(
+    enc: &mut mq.MqEncoder,
+    ctxs: &mut [u8],
+    bmp: &Bitmap,
+    start_x: u32,
+    end_x: u32,
+    yi: i32,
+    template: u8,
+    atx: &[i8],
+    aty: &[i8],
+) {
+    for x in start_x..end_x {
+        let xi = x as% i32;
+        let cx = generic_context(bmp, xi, yi, template, atx, aty);
+        let pix = bmp.get_pixel(xi, yi);
+        enc.encode_bit(&mut ctxs[cx], pix);
+    }
+}
+
+static BE64_BYTES: [u8; 16] = [7, 6, 5, 4, 3, 2, 1, 0, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF];
+
+// Decodes one row of a generic region with the nominal AT pixels of template T (6.2.5.3).
+// `lines` holds zero-padded copies of rows y-2 (at byte `off2`) and y-1 (at `off1`); the
+// row is written at `off0`. Only the MQ fast path (MPS without renormalization, C.3.2) is
+// inline; everything else goes to `decode_slow`. The row bits entering the context come
+// from 64-bit windows, and white runs in context 0 are decoded many pixels at a time.
+fn decode_generic_row_t<const T: u32>(
+    dec: &mut mq.MqDecoder,
+    ctxs: &mut [u8],
+    lines: &mut [u8],
+    off2: u32,
+    off1: u32,
+    off0: u32,
+    w: u32,
+) {
+    // cx' = ((cx << 1) & cmask) | (row2[x + o2] << b2) | (row1[x + o1] << b1) | pix
+    let cmask: u32 = if T == 0 then 0xF7EE else if T == 1 then 0x1DF6 else if T == 2 then 0x037A else 0x03EE;
+    let o2: u32 = if T == 2 then 2 else 3;
+    let b2: u32 = if T == 0 then 11 else if T == 1 then 9 else 7;
+    let o1: u32 = if T == 0 || T == 1 then 4 else 3;
+    let b1: u32 = if T == 0 || T == 3 then 4 else if T == 1 then 3 else 2;
+    let r2 = if T == 3 then 0u32 else lines[off2 as usize] as u32;
+    let r1 = lines[off1 as usize] as u32;
+    let mut cx: u32 = if T == 0 then ((r2 >> 5) << 11) | ((r1 >> 4) << 4)
+        else if T == 1 then ((r2 >> 5) << 9) | ((r1 >> 4) << 3)
+        else if T == 2 then ((r2 >> 6) << 7) | ((r1 >> 5) << 2)
+        else (r1 >> 5) << 4;
+    let q2_off = (off2 << 3) +% o2;
+    let q1_off = (off1 << 3) +% o1;
+    if w == 0 {
+        return;
+    }
+    // White runs skip their stores, so the row starts out zero.
+    lines[(off0 as usize)..((off0 as usize) + (((w as usize) + 7) >> 3))].fill(0);
+
+    // The bytes of a big-endian `u64`, then zeros.
+    let first8 = u8x16.load(&BE64_BYTES, 0);
+    let mut c = dec.c;
+    let mut a = dec.a;
+    let mut x: u32 = 0;
+    loop {
+        // The row bits entering the context from pixel x on, MSB first: row y-1 from bit
+        // x + o1 in `w1`, row y-2 from bit x + o2 in `w2`, valid up to pixel `cend`.
+        let q1 = x +% q1_off;
+        let mut w1 = fax.load_be64(lines, (q1 >> 3) as usize) <<% ((q1 & 7) as u64);
+        let mut w2 = 0u64;
+        if T != 3 {
+            let q2 = x +% q2_off;
+            w2 = fax.load_be64(lines, (q2 >> 3) as usize) <<% ((q2 & 7) as u64);
+        }
+        let cend = (x +% 57).min(w);
+        let cv0 = ctxs[0] as u32;
+        if (cx | (cv0 & 1)) == 0 {
+            // White run: from context 0 with MPS 0, pixel x + j still has context 0 while
+            // the row bits that entered it are 0, and the MQ fast path decodes the MPS
+            // without renormalization while A - j Qe stays >= 0x8000_0000 and > C. So k
+            // pixels are 0 at once, A drops by k Qe, and the context afterwards holds only
+            // the row bits that entered at the run's last pixel.
+            // The first z row bits are 0, so pixels x ..= x + z have context 0.
+            let mut z = (w1 | w2).clz() as% u32;
+            let nv = cend -% x;
+            if z >= nv {
+                // All valid window bits are 0: count on over 16-byte blocks of both rows
+                // (a zero block holds at least 121 zero bits from the bit it starts at).
+                z = nv;
+                let rest = w -% x;
+                while z < rest {
+                    let mut v = u8x16.load(lines, ((x +% z +% q1_off) >> 3) as usize);
+                    if T != 3 {
+                        v = v | u8x16.load(lines, ((x +% z +% q2_off) >> 3) as usize);
+                    }
+                    if v.reduce_or() != 0 {
+                        break;
+                    }
+                    z = z +% 121;
+                }
+            }
+            let n = (z +% 1).min(w -% x);
+            let qe = mq.MQ_PACKED[(cv0 & 0x7F) as usize] as% u32;
+            let lim = if c < a then (a -% 0x8000_0000).min(a -% 1 -% c) else 0u32;
+            let k = if ((n as u64) *% (qe as u64)) <= (lim as u64) then n else lim / qe;
+            if k != 0 {
+                a = a -% k *% qe;
+                x = x +% k;
+                let l1 = x -% 1 +% q1_off;
+                let p1 = (((lines[(l1 >> 3) as usize] as u32) <<% (l1 & 7)) >> 7) & 1;
+                let mut p2 = 0u32;
+                if T != 3 {
+                    let l2 = x -% 1 +% q2_off;
+                    p2 = (((lines[(l2 >> 3) as usize] as u32) <<% (l2 & 7)) >> 7) & 1;
+                }
+                cx = (p2 <<% b2) | (p1 <<% b1);
+                if x >= w {
+                    break;
+                }
+                continue;
+            }
+        }
+        // Pixels one by one up to `cend` or the next context 0. The context is hx | pp, pp
+        // the previous pixel; c0 / c1 are the states of contexts hx and hx | 1, loaded a
+        // pixel ahead so the load does not wait for the previous pixel.
+        let x0 = x;
+        let mut acc = 0u64;
+        let mut hx = cx & 0xFFFF_FFFE;
+        let mut pp = cx & 1;
+        let mut c0 = ctxs[hx as usize] as u32;
+        let mut c1 = ctxs[(hx | 1) as usize] as u32;
+        loop {
+            let cv = (pp != 0).select(c1, c0);
+            let cx = hx | pp;
+            let e = mq.MQ_PACKED[(cv & 0x7F) as usize];
+            let qe = e as% u32;
+            a = a -% qe;
+            let mut pix = cv & 1;
+            if (c >= a) | (a < 0x8000_0000) {
+                // `MqDecoder.decode_slow` with its byte refills (`byte_in`) inline: V8 treats
+                // every register as caller-saved, so a call here would keep the loop's values
+                // in stack slots. MPS_EXCHANGE (C < A - Qe) yields the LPS when A - Qe < Qe,
+                // LPS_EXCHANGE the MPS then.
+                let c_lt_a = c < a;
+                let is_lps = c_lt_a == (a < qe);
+                c = c -% c_lt_a.select(0, a);
+                a = c_lt_a.select(a, qe);
+                ctxs[cx as usize] = is_lps.select((e >> 40) as% u8, (e >> 32) as% u8);
+                pix = pix ^ is_lps.select(1u32, 0);
+                let mut ct = dec.ct;
+                let mut sh = a.clz() as% u32;
+                while sh > ct {
+                    a = a <<% ct;
+                    c = c <<% ct;
+                    sh = sh -% ct;
+                    let bp = dec.pos;
+                    let bn = if bp < dec.data.len() then dec.data[bp] else 0xFFu8;
+                    if dec.b_cur == 0xFF && bn > 0x8F {
+                        ct = 8;
+                        dec.marker_reads = dec.marker_reads +% 1;
+                    } else {
+                        let stuffed = dec.b_cur == 0xFF;
+                        if bp < dec.data.len() {
+                            dec.pos = bp + 1;
+                        }
+                        dec.b_cur = bn;
+                        c = c +% stuffed.select(0xFE00u32 -% ((bn as u32) << 9), 0xFF00u32 -% ((bn as u32) << 8));
+                        ct = stuffed.select(7u32, 8u32);
+                    }
+                }
+                a = a <<% sh;
+                c = c <<% sh;
+                dec.ct = ct -% sh;
+            }
+            acc = (acc << 1) | (pix as u64);
+            let p1 = (w1 >> 63) as% u32;
+            let p2 = (w2 >> 63) as% u32;
+            w1 = w1 << 1;
+            w2 = w2 << 1;
+            // Bit 1 of cmask is set: pp << 1 is the shifted-in previous pixel.
+            hx = ((hx << 1) & cmask) | (p2 <<% b2) | (p1 <<% b1) | (pp << 1);
+            pp = pix;
+            x = x +% 1;
+            if (x >= cend) | ((hx | pp) == 0) {
+                break;
+            }
+            c0 = ctxs[hx as usize] as u32;
+            c1 = ctxs[(hx | 1) as usize] as u32;
+        }
+        cx = hx | pp;
+        // Pixels x0 .. x (1 to 57), first at the top, go to the row in one piece.
+        let bits = (acc <<% ((64 -% (x -% x0)) as u64)) >>% ((x0 & 7) as u64);
+        let at = (off0 +% (x0 >> 3)) as usize;
+        let row = &mut lines[at..at + 16];
+        (u8x16.load(row, 0) | u64x2.splat(bits).bitcast::<u8x16>().lookup(first8)).store(row, 0);
+        if x >= w {
+            break;
+        }
+    }
+    dec.a = a;
+    dec.c = c;
+}
+
+// decode_generic_row_t for arbitrary AT pixels: the fixed template pixels slide as there,
+// and each AT pixel is read per pixel at bit offset x + q_i of `lines` (q_i addresses the
+// line slot holding row y + aty_i, shifted by atx_i).
+fn decode_generic_row_at<const T: u32>(
+    dec: &mut mq.MqDecoder,
+    ctxs: &mut [u8],
+    lines: &mut [u8],
+    off2: u32,
+    off1: u32,
+    off0: u32,
+    qa: u32,
+    qb: u32,
+    qc: u32,
+    qd: u32,
+    w: u32,
+) {
+    // Context bits without the AT pixels: cxf' = ((cxf << 1) & kmask) | row2[x + o2] << b2
+    // | row1[x + o1] << b1 | pix. AT pixel A1 goes to bit `ba`; template 0 puts A2, A3, A4
+    // at bits 10, 11, 15 (6.2.5.3, Figure 3).
+    let kmask: u32 = if T == 0 then 0x63CE else if T == 1 then 0x1DE6 else if T == 2 then 0x0372 else 0x03CE;
+    let o2: u32 = if T == 1 then 3 else 2;
+    let b2: u32 = if T == 0 then 12 else if T == 1 then 9 else 7;
+    let o1: u32 = if T == 0 || T == 1 then 3 else 2;
+    let b1: u32 = if T == 0 || T == 3 then 5 else if T == 1 then 4 else 3;
+    let ba: u32 = if T == 0 || T == 3 then 4 else if T == 1 then 3 else 2;
+    let r2 = if T == 3 then 0u32 else lines[off2 as usize] as u32;
+    let r1 = lines[off1 as usize] as u32;
+    let mut cxf: u32 = if T == 0 then ((r2 >> 6) << 12) | ((r1 >> 5) << 5)
+        else if T == 1 then ((r2 >> 5) << 9) | ((r1 >> 5) << 4)
+        else if T == 2 then ((r2 >> 6) << 7) | ((r1 >> 6) << 3)
+        else (r1 >> 6) << 5;
+    let q2_off = (off2 << 3) +% o2;
+    let q1_off = (off1 << 3) +% o1;
+    if w == 0 {
+        return;
+    }
+
+    let mut c = dec.c;
+    let mut a = dec.a;
+    let mut acc: u32 = 0;
+    let mut x: u32 = 0;
+    loop {
+        let ia = x +% qa;
+        let mut cx = cxf | (((((lines[(ia >> 3) as usize] as u32) <<% (ia & 7)) >> 7) & 1) <<% ba);
+        if T == 0 {
+            let ib = x +% qb;
+            let ic = x +% qc;
+            let id = x +% qd;
+            cx = cx
+                | (((((lines[(ib >> 3) as usize] as u32) <<% (ib & 7)) >> 7) & 1) << 10)
+                | (((((lines[(ic >> 3) as usize] as u32) <<% (ic & 7)) >> 7) & 1) << 11)
+                | (((((lines[(id >> 3) as usize] as u32) <<% (id & 7)) >> 7) & 1) << 15);
+        }
+        let cv = ctxs[cx as usize] as u32;
+        let e = mq.MQ_PACKED[(cv & 0x7F) as usize];
+        a = a -% (e as% u32);
+        let mut pix = cv & 1;
+        if (c >= a) | (a < 0x8000_0000) {
+            dec.a = a;
+            dec.c = c;
+            pix = dec.decode_slow(&mut ctxs[cx as usize], e);
+            a = dec.a;
+            c = dec.c;
+        }
+        acc = (acc << 1) | pix;
+        lines[(off0 +% (x >> 3)) as usize] = ((acc <<% ((~x) & 7)) & 0xFF) as% u8;
+        let q2 = x +% q2_off;
+        let q1 = x +% q1_off;
+        let p2 = if T == 3 then 0u32 else (((lines[(q2 >> 3) as usize] as u32) <<% (q2 & 7)) >> 7) & 1;
+        let p1 = (((lines[(q1 >> 3) as usize] as u32) <<% (q1 & 7)) >> 7) & 1;
+        cxf = ((cxf << 1) & kmask) | (p2 <<% b2) | (p1 <<% b1) | pix;
+        x = x +% 1;
+        if x >= w {
+            break;
+        }
+    }
+    dec.a = a;
+    dec.c = c;
+}
+
+fn copy_bytes(dst: &mut [u8], src: &[u8], n: usize)
+    requires(dst.len() >= n && src.len() >= n) {
+    let mut i: usize = 0;
+    while i + 16 <= n {
+        u8x16.load(src, i).store(dst, i);
+        i = i + 16;
+    }
+    while i < n {
+        dst[i] = src[i];
+        i = i + 1;
+    }
+}
+
+fn copy_row_within(data: &mut [u8], src_off: usize, dst_off: usize, n: usize) {
+    let mut i: usize = 0;
+    while i + 16 <= n {
+        u8x16.load(data, src_off + i).store(data, dst_off + i);
+        i = i + 16;
+    }
+    while i < n {
+        data[dst_off + i] = data[src_off + i];
+        i = i + 1;
+    }
+}
+
+// Left and right zero padding of a line slot: AT pixels reach 128 pixels to either side.
+const SLOT_LPAD: usize = 16;
+const SLOT_RPAD: usize = 17;
+
+// Decodes a whole generic region (6.2.5.7) with the row kernels above. Line slots 0..2 hold
+// rows y-2, y-1 and y in rotating roles; slots 3..6 hold the rows of AT pixels further up,
+// slot 7 stays zero (AT pixels at or after the current pixel).
+fn decode_generic_region_fast(
+    dec: &mut mq.MqDecoder,
+    ctxs: &mut [u8],
+    bmp: &mut Bitmap,
+    template: u8,
+    tpgdon: bool,
+    atx: &[i8],
+    aty: &[i8],
+    nominal_at: bool,
+) {
+    let w = bmp.width;
+    let h = bmp.height;
+    let stride = bmp.stride;
+    let data = bmp.data.as_mut_slice();
+    let slot = SLOT_LPAD + stride + SLOT_RPAD;
+    let n_at: usize = if template == 0 then 4 else 1;
+    let mut lines = zeroed((if nominal_at then 3usize else 8) * slot);
+    let row_fn: fn(&mut mq.MqDecoder, &mut [u8], &mut [u8], u32, u32, u32, u32) = if template == 0 then decode_generic_row_t::<0>
+        else if template == 1 then decode_generic_row_t::<1>
+        else if template == 2 then decode_generic_row_t::<2>
+        else decode_generic_row_t::<3>;
+    let at_fn: fn(&mut mq.MqDecoder, &mut [u8], &mut [u8], u32, u32, u32, u32, u32, u32, u32, u32) = if template == 0 then decode_generic_row_at::<0>
+        else if template == 1 then decode_generic_row_at::<1>
+        else if template == 2 then decode_generic_row_at::<2>
+        else decode_generic_row_at::<3>;
+    let sltp_idx = generic_sltp_ctx(template);
+    let mut ltp: u8 = 0;
+    let mut off2: usize = SLOT_LPAD;
+    let mut off1 = slot + SLOT_LPAD;
+    let mut off0 = 2 * slot + SLOT_LPAD;
+    let mut q: [u32; 4] = [0; 4];
+    for y in 0..h {
+        let row0_off = (y as usize) * stride;
+        if tpgdon {
+            ltp = ltp ^ dec.decode_bit(&mut ctxs[sltp_idx]);
+        }
+        let ls = lines.as_mut_slice();
+        if ltp != 0 {
+            copy_row_within(ls, off1, off0, stride);
+        } else if nominal_at {
+            row_fn(dec, ctxs, ls, off2 as% u32, off1 as% u32, off0 as% u32, w);
+        } else {
+            for i in 0..n_at {
+                let dy = aty[i] as i32;
+                let dx = atx[i] as i32;
+                let mut base = 7 * slot + SLOT_LPAD;
+                if dy == 0 && dx < 0 {
+                    base = off0;
+                } else if dy == -1 {
+                    base = off1;
+                } else if dy == -2 {
+                    base = off2;
+                } else if dy < -2 {
+                    base = (3 + i) * slot + SLOT_LPAD;
+                    let ry = (y as i64) + (dy as i64);
+                    if ry >= 0 {
+                        let src_off = (ry as% usize) * stride;
+                        copy_bytes(&mut ls[base..base + stride], &data[src_off..src_off + stride], stride);
+                    }
+                }
+                q[i] = (((base as% i64) << 3) + (dx as i64)) as% u32;
+            }
+            at_fn(dec, ctxs, ls, off2 as% u32, off1 as% u32, off0 as% u32, q[0], q[1], q[2], q[3], w);
+        }
+        copy_bytes(&mut data[row0_off..row0_off + stride], &ls[off0..off0 + stride], stride);
+        let t = off2;
+        off2 = off1;
+        off1 = off0;
+        off0 = t;
+    }
+}
+
+fn decode_generic_mq_region(
+    dec: &mut mq.MqDecoder,
+    ctxs: &mut [u8],
+    w: u32,
+    h: u32,
+    template: u8,
+    tpgdon: bool,
+    atx: &[i8],
+    aty: &[i8],
+) -> Result<Bitmap, Jbig2Error> {
+    validate_region_dims(w, h)?;
+    let mut bmp = Bitmap.new_filled(w, h, 0)?;
+    if w == 0 || h == 0 {
+        return Result.Ok(bmp);
+    }
+
+    let nominal_at = is_default_generic_at(template, atx, aty);
+    let n_at: usize = if template == 0 then 4 else 1;
+    if atx.len() < n_at || aty.len() < n_at {
+        return Result.Err(Jbig2Error.InvalidData);
+    }
+    // Two call sites keep the kernel driver out of line (inlined into this large function,
+    // its values would share one dispatch loop with everything else here).
+    if tpgdon {
+        decode_generic_region_fast(dec, ctxs, &mut bmp, template, true, atx, aty, nominal_at);
+    } else {
+        decode_generic_region_fast(dec, ctxs, &mut bmp, template, false, atx, aty, nominal_at);
+    }
+    return Result.Ok(bmp);
+}
+
+fn encode_generic_mq_region(
+    enc: &mut mq.MqEncoder,
+    ctxs: &mut [u8],
+    bmp: &Bitmap,
+    template: u8,
+    tpgdon: bool,
+    atx: &[i8],
+    aty: &[i8],
+) {
+    if bmp.width == 0 || bmp.height == 0 {
+        return;
+    }
+    let use_fast = bmp.width >= 16 && is_default_generic_at(template, atx, aty);
+    let sltp_idx = generic_sltp_ctx(template);
+    let mut ltp: u8 = 0;
+    for y in 0..bmp.height {
+        if tpgdon {
+            let mut same = true;
+            if y == 0 {
+                for b in &bmp.data.as_slice()[0..bmp.stride] {
+                    if *b != 0 {
+                        same = false;
+                        break;
+                    }
+                }
+            } else {
+                let cur_off = (y as usize) * bmp.stride;
+                let prev_off = ((y - 1) as usize) * bmp.stride;
+                let data = bmp.data.as_slice();
+                same = data[cur_off..cur_off + bmp.stride].eq(&data[prev_off..prev_off + bmp.stride]);
+            }
+            let same_bit: u8 = if same then 1 else 0;
+            enc.encode_bit(&mut ctxs[sltp_idx], same_bit ^ ltp);
+            ltp = same_bit;
+        }
+        if ltp == 0 {
+            let yi = y as% i32;
+            if use_fast && y >= 2 {
+                let end_x = bmp.width - 4;
+                encode_generic_row_range(enc, ctxs, bmp, 0, 4, yi, template, atx, aty);
+
+                let row0_off = (y as usize) * bmp.stride;
+                let row1_off = ((y - 1) as usize) * bmp.stride;
+                let row2_off = ((y - 2) as usize) * bmp.stride;
+                let mut w2: usize = ((bmp.data[row2_off] >> 1) & 0x1F) as usize;
+                let mut w1: usize = (bmp.data[row1_off] & 0x7F) as usize;
+                let mut w0: usize = ((bmp.data[row0_off] >> 4) & 0x0F) as usize;
+                for x in 4..end_x {
+                    let cx = sliding_generic_context(template, w2, w1, w0);
+                    let byte_idx = row0_off + ((x as usize) >> 3);
+                    let shift = 7 - ((x & 7) as% u8);
+                    let pix = (bmp.data[byte_idx] >>% shift) & 1;
+                    enc.encode_bit(&mut ctxs[cx], pix);
+                    let nx2 = x + 3;
+                    let p2 = ((bmp.data[row2_off + ((nx2 as usize) >> 3)] >>% (7 - ((nx2 & 7) as% u8))) & 1) as usize;
+                    let nx1 = x + 4;
+                    let p1 = ((bmp.data[row1_off + ((nx1 as usize) >> 3)] >>% (7 - ((nx1 & 7) as% u8))) & 1) as usize;
+                    w2 = ((w2 << 1) | p2) & 0x1F;
+                    w1 = ((w1 << 1) | p1) & 0x7F;
+                    w0 = ((w0 << 1) | (pix as usize)) & 0x0F;
+                }
+
+                encode_generic_row_range(enc, ctxs, bmp, end_x, bmp.width, yi, template, atx, aty);
+            } else {
+                encode_generic_row_range(enc, ctxs, bmp, 0, bmp.width, yi, template, atx, aty);
+            }
+        }
+    }
+}
+
+fn refinement_num_ctxs(template: u8) -> usize {
+    if template == 0 {
+        return 8192;
+    }
+    return 1024;
+}
+
+fn refinement_sltp_ctx(template: u8) -> usize {
+    if template == 0 {
+        return 0x0010;
+    }
+    return 0x0008;
+}
+
+fn refinement_context(
+    cur: &Bitmap,
+    ref_bmp: &Bitmap,
+    x: i32,
+    y: i32,
+    rx: i32,
+    ry: i32,
+    template: u8,
+    atx: &[i8],
+    aty: &[i8],
+) -> usize {
+    let mut cx: usize = 0;
+    if template == 0 {
+        cx = (cx << 1) | (cur.get_pixel(x + (atx[0] as i32), y + (aty[0] as i32)) as usize);
+        cx = (cx << 1) | (cur.get_pixel(x, y - 1) as usize);
+        cx = (cx << 1) | (cur.get_pixel(x + 1, y - 1) as usize);
+        cx = (cx << 1) | (cur.get_pixel(x - 1, y) as usize);
+
+        cx = (cx << 1) | (ref_bmp.get_pixel(rx + (atx[1] as i32), ry + (aty[1] as i32)) as usize);
+        cx = (cx << 1) | (ref_bmp.get_pixel(rx, ry - 1) as usize);
+        cx = (cx << 1) | (ref_bmp.get_pixel(rx + 1, ry - 1) as usize);
+        cx = (cx << 1) | (ref_bmp.get_pixel(rx - 1, ry) as usize);
+        cx = (cx << 1) | (ref_bmp.get_pixel(rx, ry) as usize);
+        cx = (cx << 1) | (ref_bmp.get_pixel(rx + 1, ry) as usize);
+        cx = (cx << 1) | (ref_bmp.get_pixel(rx - 1, ry + 1) as usize);
+        cx = (cx << 1) | (ref_bmp.get_pixel(rx, ry + 1) as usize);
+        cx = (cx << 1) | (ref_bmp.get_pixel(rx + 1, ry + 1) as usize);
+        return cx;
+    }
+    // Template 1
+    cx = (cx << 1) | (cur.get_pixel(x - 1, y - 1) as usize);
+    cx = (cx << 1) | (cur.get_pixel(x, y - 1) as usize);
+    cx = (cx << 1) | (cur.get_pixel(x + 1, y - 1) as usize);
+    cx = (cx << 1) | (cur.get_pixel(x - 1, y) as usize);
+
+    cx = (cx << 1) | (ref_bmp.get_pixel(rx, ry - 1) as usize);
+    cx = (cx << 1) | (ref_bmp.get_pixel(rx - 1, ry) as usize);
+    cx = (cx << 1) | (ref_bmp.get_pixel(rx, ry) as usize);
+    cx = (cx << 1) | (ref_bmp.get_pixel(rx + 1, ry) as usize);
+    cx = (cx << 1) | (ref_bmp.get_pixel(rx, ry + 1) as usize);
+    cx = (cx << 1) | (ref_bmp.get_pixel(rx + 1, ry + 1) as usize);
+    return cx;
+}
+
+fn ref_uniform_3x3(ref_bmp: &Bitmap, rx: i32, ry: i32) -> Option<u8> {
+    let center = ref_bmp.get_pixel(rx, ry);
+    for dy in -1..2i32 {
+        for dx in -1..2i32 {
+            if ref_bmp.get_pixel(rx + dx, ry + dy) != center {
+                return Option.None;
+            }
+        }
+    }
+    return Option.Some(center);
+}
+
+fn clamp_ref_coord(v: i64) -> i32 {
+    if v < -256 {
+        return -256;
+    }
+    let hi = (MAX_DIM as i64) + 256;
+    if v > hi {
+        return hi as% i32;
+    }
+    return v as% i32;
+}
+
+// Pixel `q` of a line buffer (bit 7 of byte 0 is pixel 0).
+fn bit_at(lines: &[u8], q: u32) -> u32 {
+    return (((lines[(q >> 3) as usize] as u32) <<% (q & 7)) >> 7) & 1;
+}
+
+// Writes `n` bytes at `dst_off` so that their pixel j is pixel (col0 + j, row) of bmp, and
+// 0 outside bmp (padding bits included).
+fn shifted_row_copy(bmp: &Bitmap, row: i64, col0: i64, dst: &mut [u8], dst_off: usize, n: usize) {
+    if row < 0 || row >= (bmp.height as i64) || bmp.stride == 0 {
+        dst[dst_off..dst_off + n].fill(0);
+        return;
+    }
+    let c = col0;
+    let sh = (c & 7) as% u32;
+    let first = c >> 3;
+    let stride = bmp.stride as% i64;
+    let rem = bmp.width & 7;
+    let tail_mask: u32 = if rem == 0 then 0xFF else (0xFF00u32 >>% rem) & 0xFF;
+    let last = stride - 1;
+    let row_off = (row as% usize) * bmp.stride;
+    let src = &bmp.data[row_off..row_off + bmp.stride];
+    let mut bi = first;
+    for j in 0..n {
+        let i0 = bi;
+        let i1 = bi + 1;
+        let in0 = (i0 >= 0) & (i0 < stride);
+        let in1 = (i1 >= 0) & (i1 < stride);
+        let v0 = (src[in0.select(i0, 0) as% usize] as u32) & (i0 == last).select(tail_mask, 0xFF);
+        let v1 = (src[in1.select(i1, 0) as% usize] as u32) & (i1 == last).select(tail_mask, 0xFF);
+        let win = (in0.select(v0, 0) << 8) | in1.select(v1, 0);
+        dst[dst_off + j] = (((win <<% sh) >> 8) & 0xFF) as% u8;
+        bi = bi + 1;
+    }
+}
+
+// Decodes one row of a refinement region (6.3.5.6) with template T (0 or 1). Bit offsets
+// address pixel x - 1 of: the previous output row (q_c1), the reference rows ry - 1, ry,
+// ry + 1 (q_r0, q_r1, q_r2, already shifted by the reference offset); q_ca and q_ra
+// address the template 0 AT pixels at pixel x. The row is written at byte `off0`.
+// `ltp` != 0 applies TPGRON (6.3.5.6 step 3 c).
+fn decode_refinement_row_t<const T: u32>(
+    dec: &mut mq.MqDecoder,
+    ctxs: &mut [u8],
+    lines: &mut [u8],
+    off0: u32,
+    q_c1: u32,
+    q_r0: u32,
+    q_r1: u32,
+    q_r2: u32,
+    q_ca: u32,
+    q_ra: u32,
+    w: u32,
+    ltp: u32,
+) {
+    if w == 0 {
+        return;
+    }
+    // 3-pixel windows [x - 1, x, x + 1].
+    let mut c1w = (bit_at(lines, q_c1) << 2) | (bit_at(lines, q_c1 +% 1) << 1) | bit_at(lines, q_c1 +% 2);
+    let mut r0w = (bit_at(lines, q_r0) << 2) | (bit_at(lines, q_r0 +% 1) << 1) | bit_at(lines, q_r0 +% 2);
+    let mut r1w = (bit_at(lines, q_r1) << 2) | (bit_at(lines, q_r1 +% 1) << 1) | bit_at(lines, q_r1 +% 2);
+    let mut r2w = (bit_at(lines, q_r2) << 2) | (bit_at(lines, q_r2 +% 1) << 1) | bit_at(lines, q_r2 +% 2);
+    let mut c = dec.c;
+    let mut a = dec.a;
+    let mut acc: u32 = 0;
+    let mut x: u32 = 0;
+    loop {
+        let mut pix: u32 = 0;
+        let uni0 = (r0w | r1w | r2w) == 0;
+        let uni1 = (r0w & r1w & r2w) == 7;
+        if (ltp != 0) & (uni0 | uni1) {
+            pix = uni1.select(1u32, 0);
+        } else {
+            let cx = if T == 0 then (bit_at(lines, q_ca +% x) << 12) | ((c1w & 3) << 10) | ((acc & 1) << 9)
+                | (bit_at(lines, q_ra +% x) << 8) | ((r0w & 3) << 6) | (r1w << 3) | r2w
+                else (c1w << 7) | ((acc & 1) << 6) | ((r0w & 2) << 4) | (r1w << 2) | (r2w & 3);
+            let cv = ctxs[cx as usize] as u32;
+            let e = mq.MQ_PACKED[(cv & 0x7F) as usize];
+            a = a -% (e as% u32);
+            pix = cv & 1;
+            if (c >= a) | (a < 0x8000_0000) {
+                dec.a = a;
+                dec.c = c;
+                pix = dec.decode_slow(&mut ctxs[cx as usize], e);
+                a = dec.a;
+                c = dec.c;
+            }
+        }
+        acc = (acc << 1) | pix;
+        lines[(off0 +% (x >> 3)) as usize] = ((acc <<% ((~x) & 7)) & 0xFF) as% u8;
+        let x3 = x +% 3;
+        c1w = ((c1w << 1) & 7) | bit_at(lines, q_c1 +% x3);
+        r0w = ((r0w << 1) & 7) | bit_at(lines, q_r0 +% x3);
+        r1w = ((r1w << 1) & 7) | bit_at(lines, q_r1 +% x3);
+        r2w = ((r2w << 1) & 7) | bit_at(lines, q_r2 +% x3);
+        x = x +% 1;
+        if x >= w {
+            break;
+        }
+    }
+    dec.a = a;
+    dec.c = c;
+}
+
+// decode_refinement_row_t for template 1, and for template 0 with the nominal AT pixels
+// (-1, -1) of the output and the reference, which are pixel x - 1 of the windows of rows
+// y - 1 and ry - 1. The four line windows are 64-bit, MSB first from pixel x - 1, and are
+// refilled every 55 pixels. q_ca and q_ra are unused.
+fn decode_refinement_row_n<const T: u32>(
+    dec: &mut mq.MqDecoder,
+    ctxs: &mut [u8],
+    lines: &mut [u8],
+    off0: u32,
+    q_c1: u32,
+    q_r0: u32,
+    q_r1: u32,
+    q_r2: u32,
+    q_ca: u32,
+    q_ra: u32,
+    w: u32,
+    ltp: u32,
+) {
+    if w == 0 {
+        return;
+    }
+    let mut c = dec.c;
+    let mut a = dec.a;
+    let mut acc: u32 = 0;
+    let mut x: u32 = 0;
+    loop {
+        let qc = q_c1 +% x;
+        let q0 = q_r0 +% x;
+        let q1 = q_r1 +% x;
+        let q2 = q_r2 +% x;
+        let mut wc = fax.load_be64(lines, (qc >> 3) as usize) <<% ((qc & 7) as u64);
+        let mut w0 = fax.load_be64(lines, (q0 >> 3) as usize) <<% ((q0 & 7) as u64);
+        let mut w1 = fax.load_be64(lines, (q1 >> 3) as usize) <<% ((q1 & 7) as u64);
+        let mut w2 = fax.load_be64(lines, (q2 >> 3) as usize) <<% ((q2 & 7) as u64);
+        // At least 57 window bits are valid; pixel x + j reads bits j ..= j + 2.
+        let cend = (x +% 55).min(w);
+        loop {
+            // 3-pixel windows [x - 1, x, x + 1].
+            let c1w = (wc >> 61) as% u32;
+            let r0w = (w0 >> 61) as% u32;
+            let r1w = (w1 >> 61) as% u32;
+            let r2w = (w2 >> 61) as% u32;
+            let mut pix: u32 = 0;
+            let uni0 = (r0w | r1w | r2w) == 0;
+            let uni1 = (r0w & r1w & r2w) == 7;
+            if (ltp != 0) & (uni0 | uni1) {
+                pix = uni1.select(1u32, 0);
+            } else {
+                let cx = if T == 0 then (c1w << 10) | ((acc & 1) << 9) | (r0w << 6) | (r1w << 3) | r2w
+                    else (c1w << 7) | ((acc & 1) << 6) | ((r0w & 2) << 4) | (r1w << 2) | (r2w & 3);
+                let cv = ctxs[cx as usize] as u32;
+                let e = mq.MQ_PACKED[(cv & 0x7F) as usize];
+                a = a -% (e as% u32);
+                pix = cv & 1;
+                if (c >= a) | (a < 0x8000_0000) {
+                    dec.a = a;
+                    dec.c = c;
+                    pix = dec.decode_slow(&mut ctxs[cx as usize], e);
+                    a = dec.a;
+                    c = dec.c;
+                }
+            }
+            acc = (acc << 1) | pix;
+            lines[(off0 +% (x >> 3)) as usize] = ((acc <<% ((~x) & 7)) & 0xFF) as% u8;
+            wc = wc << 1;
+            w0 = w0 << 1;
+            w1 = w1 << 1;
+            w2 = w2 << 1;
+            x = x +% 1;
+            if x >= cend {
+                break;
+            }
+        }
+        if x >= w {
+            break;
+        }
+    }
+    dec.a = a;
+    dec.c = c;
+}
+
+fn decode_refinement_region(
+    dec: &mut mq.MqDecoder,
+    ctxs: &mut [u8],
+    w: u32,
+    h: u32,
+    ref_bmp: &Bitmap,
+    dx_off: i64,
+    dy_off: i64,
+    template: u8,
+    tpgron: bool,
+    atx: &[i8],
+    aty: &[i8],
+) -> Result<Bitmap, Jbig2Error> {
+    validate_region_dims(w, h)?;
+    let mut cur = Bitmap.new_filled(w, h, 0)?;
+    if w == 0 || h == 0 {
+        return Result.Ok(cur);
+    }
+    if template == 0 && (atx.len() < 2 || aty.len() < 2) {
+        return Result.Err(Jbig2Error.InvalidData);
+    }
+
+    // Reference column of output pixel x. The nominal-AT path has always clamped the offset
+    // once (fast path) where other regions take x - dx_off (out of range reads as 0).
+    let is_fast = (template == 1 || (atx[0] == -1 && aty[0] == -1 && atx[1] == -1 && aty[1] == -1))
+        && dx_off >= -1000000
+        && dx_off <= 1000000
+        && dy_off >= -1000000
+        && dy_off <= 1000000;
+    let col0: i64 = if is_fast then (clamp_ref_coord(-dx_off) as i64) else -dx_off;
+    let cax: i64 = if template == 0 then atx[0] as i64 else 0;
+    let cay: i64 = if template == 0 then aty[0] as i64 else 0;
+    let rax: i64 = if template == 0 then atx[1] as i64 else 0;
+    let ray: i64 = if template == 0 then aty[1] as i64 else 0;
+
+    let stride = cur.stride;
+    let slot = SLOT_LPAD + stride + SLOT_RPAD;
+    let lpad_bits = SLOT_LPAD * 8;
+    // Slots: 0, 1 output rows y and y-1 (rotating); 2, 3, 4 reference rows ry-1, ry, ry+1;
+    // 5 reference AT row; 6 output AT row; 7 zero.
+    let mut lines = zeroed(8 * slot);
+    let nominal_at = template == 1 || (atx[0] == -1 && aty[0] == -1 && atx[1] == -1 && aty[1] == -1);
+    let row_fn: fn(&mut mq.MqDecoder, &mut [u8], &mut [u8], u32, u32, u32, u32, u32, u32, u32, u32, u32) = if template == 1 then decode_refinement_row_n::<1>
+        else if nominal_at then decode_refinement_row_n::<0>
+        else decode_refinement_row_t::<0>;
+    let mut c0_slot: usize = 0;
+    let mut c1_slot: usize = slot;
+    // Slots of reference rows ry - 1, ry, ry + 1; `prev_ry` is the ry they hold.
+    let mut rs0: usize = 2 * slot;
+    let mut rs1: usize = 3 * slot;
+    let mut rs2: usize = 4 * slot;
+    let mut prev_ry: i64 = -1_000_000_000;
+    let sltp_idx = refinement_sltp_ctx(template);
+    let mut ltp: u8 = 0;
+    for y in 0..h {
+        if dec.is_exhausted() {
+            return Result.Err(Jbig2Error.UnexpectedEof);
+        }
+        if tpgron {
+            let sltp_bit = dec.decode_bit(&mut ctxs[sltp_idx]);
+            ltp = ltp ^ sltp_bit;
+        }
+        let ry = clamp_ref_coord((y as i64) - dy_off) as i64;
+        let ls = lines.as_mut_slice();
+        // The kernel reads reference pixels -1 ..= w + 1 of rows ry - 1 ..= ry + 1, and
+        // pixels x + rax of the AT row; only those bytes are filled. Moving down a row
+        // keeps two of the three reference rows.
+        if ry == prev_ry + 1 {
+            let t = rs0;
+            rs0 = rs1;
+            rs1 = rs2;
+            rs2 = t;
+            shifted_row_copy(ref_bmp, ry + 1, col0 - 8, ls, rs2 + SLOT_LPAD - 1, stride + 2);
+        } else if ry != prev_ry {
+            shifted_row_copy(ref_bmp, ry - 1, col0 - 8, ls, rs0 + SLOT_LPAD - 1, stride + 2);
+            shifted_row_copy(ref_bmp, ry, col0 - 8, ls, rs1 + SLOT_LPAD - 1, stride + 2);
+            shifted_row_copy(ref_bmp, ry + 1, col0 - 8, ls, rs2 + SLOT_LPAD - 1, stride + 2);
+        }
+        prev_ry = ry;
+        let mut q_ca: usize = 7 * slot * 8 + lpad_bits;
+        let mut q_ra: usize = 7 * slot * 8 + lpad_bits;
+        if template == 0 && !nominal_at {
+            shifted_row_copy(ref_bmp, ry + ray, col0 + rax, ls, 5 * slot + SLOT_LPAD, stride);
+            q_ra = 5 * slot * 8 + lpad_bits;
+            if cay == 0 && cax < 0 {
+                q_ca = ((((c0_slot * 8 + lpad_bits) as% i64) + cax) as% usize);
+            } else if cay == -1 {
+                q_ca = ((((c1_slot * 8 + lpad_bits) as% i64) + cax) as% usize);
+            } else if cay < -1 {
+                let cy = (y as i64) + cay;
+                if cy >= 0 {
+                    let src_off = (cy as% usize) * stride;
+                    copy_bytes(&mut ls[6 * slot + SLOT_LPAD..6 * slot + SLOT_LPAD + stride], &cur.data[src_off..src_off + stride], stride);
+                }
+                q_ca = ((((6 * slot * 8 + lpad_bits) as% i64) + cax) as% usize);
+            }
+        }
+        let c1_base = c1_slot * 8 + lpad_bits - 1;
+        row_fn(
+            dec,
+            ctxs,
+            ls,
+            (c0_slot + SLOT_LPAD) as% u32,
+            c1_base as% u32,
+            (rs0 * 8 + lpad_bits - 1) as% u32,
+            (rs1 * 8 + lpad_bits - 1) as% u32,
+            (rs2 * 8 + lpad_bits - 1) as% u32,
+            q_ca as% u32,
+            q_ra as% u32,
+            w,
+            ltp as u32,
+        );
+        let row_off = (y as usize) * stride;
+        copy_bytes(&mut cur.data[row_off..row_off + stride], &ls[c0_slot + SLOT_LPAD..c0_slot + SLOT_LPAD + stride], stride);
+        let t = c0_slot;
+        c0_slot = c1_slot;
+        c1_slot = t;
+    }
+    return Result.Ok(cur);
+}
+
+fn ceil_log2(n: usize) -> u8 {
+    if n <= 1 {
+        return 0;
+    }
+    return (math.ilog2_usize(n - 1) + 1) as% u8;
+}
+
+struct StoredRegion {
+    bmp: Bitmap,
+    x: u32,
+    y: u32,
+}
+
+struct DecodeState {
+    has_page_info: bool,
+    page_done: bool,
+    unknown_height: bool,
+    default_pixel: u8,
+    default_comb_op: u8,
+    page_bmp: Bitmap,
+    // The page bitmap is allocated lazily: while set, `page_bmp.data` is empty and every
+    // pixel is `default_pixel`. A first region covering the whole page then becomes the
+    // page instead of being composited onto a freshly filled one.
+    page_pending: bool,
+    sym_dicts: map.HashMap<u32, vec.Vec<Bitmap>>,
+    regions: map.HashMap<u32, StoredRegion>,
+    total_bitmap_bytes: usize,
+}
+
+impl DecodeState {
+    fn new() -> DecodeState {
+        return DecodeState.{
+            has_page_info: false,
+            page_done: false,
+            unknown_height: false,
+            default_pixel: 0,
+            default_comb_op: 0,
+            page_bmp: Bitmap.empty(),
+            page_pending: false,
+            sym_dicts: map.HashMap::<u32, vec.Vec<Bitmap>>.new(),
+            regions: map.HashMap::<u32, StoredRegion>.new(),
+            total_bitmap_bytes: 0,
+        };
+    }
+}
+
+fn track_state_bytes(state: &mut DecodeState, extra: usize) -> Result<(), Jbig2Error> {
+    let cur = state.total_bitmap_bytes as u64;
+    let next = cur + (extra as u64);
+    if next > (MAX_TOTAL_BITMAP_BYTES as u64) {
+        return Result.Err(Jbig2Error.DimensionsExceeded);
+    }
+    state.total_bitmap_bytes = next as% usize;
+    return Result.Ok(());
+}
+
+fn ensure_page_height(state: &mut DecodeState, min_h: u32) -> Result<(), Jbig2Error> {
+    if !state.unknown_height || min_h <= state.page_bmp.height {
+        return Result.Ok(());
+    }
+    if min_h > MAX_DIM {
+        return Result.Err(Jbig2Error.DimensionsExceeded);
+    }
+    let total = state.page_bmp.stride * (min_h as usize);
+    if total > MAX_BITMAP_BYTES {
+        return Result.Err(Jbig2Error.DimensionsExceeded);
+    }
+    let prev_len = state.page_bmp.stride * (state.page_bmp.height as usize);
+    if total > prev_len {
+        track_state_bytes(state, total - prev_len)?;
+    }
+    if !state.page_pending {
+        if total > prev_len {
+            extend_fill(&mut state.page_bmp.data, total - prev_len, state.default_pixel);
+        } else {
+            state.page_bmp.data.truncate(total);
+        }
+    }
+    state.page_bmp.height = min_h;
+    return Result.Ok(());
+}
+
+fn materialize_page(state: &mut DecodeState) {
+    if state.page_pending {
+        let n = state.page_bmp.stride * (state.page_bmp.height as usize);
+        extend_fill(&mut state.page_bmp.data, n, state.default_pixel);
+        state.page_pending = false;
+    }
+}
+
+// Whether compositing bmp at (0, 0) onto a page that is still all `default_pixel` yields
+// bmp itself, padding bits included.
+fn region_replaces_pending_page(state: &DecodeState, info: RegionInfo, bmp: &Bitmap) -> bool {
+    let page = &state.page_bmp;
+    if info.x != 0 || info.y != 0 || bmp.width != page.width || bmp.height != page.height {
+        return false;
+    }
+    if bmp.data.len() != page.stride * (page.height as usize) {
+        return false;
+    }
+    let dp = state.default_pixel;
+    let op = info.comb_op;
+    let op_ok = op == 4 || (dp == 0 && (op == 0 || op == 2)) || (dp != 0 && (op == 1 || op == 3));
+    if !op_ok {
+        return false;
+    }
+    let rem = bmp.width & 7;
+    if rem != 0 {
+        let pad_mask = (0xFFu32 >>% rem) as% u8;
+        let want = if dp != 0 then pad_mask else 0;
+        let stride = bmp.stride;
+        let d = bmp.data.as_slice();
+        let mut off = stride - 1;
+        for _ in 0..bmp.height {
+            if (d[off] & pad_mask) != want {
+                return false;
+            }
+            off = off + stride;
+        }
+    }
+    return true;
+}
+
+fn apply_region_to_page(
+    state: &mut DecodeState,
+    seg_num: u32,
+    seg_type: u8,
+    info: RegionInfo,
+    bmp: Bitmap,
+) -> Result<(), Jbig2Error> {
+    let is_intermediate = seg_type == 36 || seg_type == 4 || seg_type == 40;
+    if is_intermediate {
+        track_state_bytes(state, bmp.data.len())?;
+        let _ = state.regions.insert(seg_num, StoredRegion.{ bmp: bmp, x: info.x, y: info.y });
+        return Result.Ok(());
+    }
+    if !state.has_page_info {
+        return Result.Err(Jbig2Error.InvalidSegment);
+    }
+    let end_y = (info.y as u64) + (info.height as u64);
+    if state.unknown_height && end_y > (state.page_bmp.height as u64) {
+        if end_y > (MAX_DIM as u64) {
+            return Result.Err(Jbig2Error.DimensionsExceeded);
+        }
+        ensure_page_height(state, end_y as% u32)?;
+    }
+    if state.page_pending {
+        if region_replaces_pending_page(state, info, &bmp) {
+            let Bitmap.{ width: _, height: _, stride: _, data } = bmp;
+            state.page_bmp.data = data;
+            state.page_pending = false;
+            return Result.Ok(());
+        }
+        materialize_page(state);
+    }
+    if info.x >= state.page_bmp.width || info.y >= state.page_bmp.height {
+        return Result.Ok(());
+    }
+    composite_bitmap(
+        &mut state.page_bmp,
+        &bmp,
+        info.x as% i32,
+        info.y as% i32,
+        info.comb_op,
+    );
+    return Result.Ok(());
+}
+
+fn collect_referred_symbols(
+    state: &DecodeState,
+    refs: &[u32],
+) -> Result<vec.Vec<&Bitmap>, Jbig2Error> from state {
+    let mut syms = vec.Vec::<&Bitmap>.new();
+    for r in refs {
+        match state.sym_dicts.get(r) {
+            Option.Some(dict_syms) => {
+                for ds in dict_syms {
+                    if syms.len() >= MAX_SYMBOLS {
+                        return Result.Err(Jbig2Error.DimensionsExceeded);
+                    }
+                    syms.push(ds);
+                }
+            }
+            Option.None => {}
+        }
+    }
+    return Result.Ok(syms);
+}
+
+fn require_int(dec: &mut mq.MqDecoder, ctx: &mut intcoder.IntCtx) -> Result<i32, Jbig2Error> {
+    return intcoder.decode_int(dec, ctx).ok_or(Jbig2Error.InvalidData);
+}
+
+fn clamp_draw_coord(v: i64) -> i32 {
+    let lim = (MAX_DIM as i64) * 2;
+    if v < -lim {
+        return (-lim) as% i32;
+    }
+    if v > lim {
+        return lim as% i32;
+    }
+    return v as% i32;
+}
+
+struct TextRegionCtxs {
+    iaid: vec.Vec<u8>,
+    iadt: intcoder.IntCtx,
+    iafs: intcoder.IntCtx,
+    iads: intcoder.IntCtx,
+    iait: intcoder.IntCtx,
+    iari: intcoder.IntCtx,
+    iardw: intcoder.IntCtx,
+    iardh: intcoder.IntCtx,
+    iardx: intcoder.IntCtx,
+    iardy: intcoder.IntCtx,
+    gr: vec.Vec<u8>,
+}
+
+impl TextRegionCtxs {
+    fn new(code_len: u8, sb_refine: bool, sb_r_template: u8) -> TextRegionCtxs {
+        let iaid_size = 1usize << (code_len as usize);
+        let gr_size = if sb_refine then refinement_num_ctxs(sb_r_template) else 0;
+        return TextRegionCtxs.{
+            iaid: zeroed(iaid_size),
+            iadt: intcoder.IntCtx.new(),
+            iafs: intcoder.IntCtx.new(),
+            iads: intcoder.IntCtx.new(),
+            iait: intcoder.IntCtx.new(),
+            iari: intcoder.IntCtx.new(),
+            iardw: intcoder.IntCtx.new(),
+            iardh: intcoder.IntCtx.new(),
+            iardx: intcoder.IntCtx.new(),
+            iardy: intcoder.IntCtx.new(),
+            gr: zeroed(gr_size),
+        };
+    }
+}
+
+fn decode_text_region_body(
+    mq_dec: &mut mq.MqDecoder,
+    reg_w: u32,
+    reg_h: u32,
+    sb_strips: u32,
+    sb_def_pixel: u8,
+    sb_comb_op: u8,
+    transposed: bool,
+    ref_corner: u8,
+    sb_ds_offset: i32,
+    sb_refine: bool,
+    sb_r_template: u8,
+    r_atx: &[i8],
+    r_aty: &[i8],
+    sb_num_instances: u32,
+    syms: &[&Bitmap],
+    code_len: u8,
+    ctxs: &mut TextRegionCtxs,
+) -> Result<Bitmap, Jbig2Error> {
+    validate_region_dims(reg_w, reg_h)?;
+    if sb_num_instances > MAX_TEXT_INSTANCES {
+        return Result.Err(Jbig2Error.DimensionsExceeded);
+    }
+    let mut reg_bmp = Bitmap.new_filled(reg_w, reg_h, sb_def_pixel)?;
+    if sb_num_instances == 0 {
+        return Result.Ok(reg_bmp);
+    }
+    if syms.len() == 0 {
+        return Result.Err(Jbig2Error.InvalidData);
+    }
+    if code_len > 30 || ctxs.iaid.len() < (1usize << (code_len as usize)) {
+        return Result.Err(Jbig2Error.InvalidData);
+    }
+
+    let dt0 = require_int(mq_dec, &mut ctxs.iadt)?;
+    let mut strip_t: i64 = -((dt0 as i64) * (sb_strips as i64));
+    let mut first_s: i64 = 0;
+    let mut n_inst: u32 = 0;
+
+    while n_inst < sb_num_instances {
+        if mq_dec.is_exhausted() {
+            return Result.Err(Jbig2Error.UnexpectedEof);
+        }
+        let dt = require_int(mq_dec, &mut ctxs.iadt)?;
+        strip_t = strip_t + ((dt as i64) * (sb_strips as i64));
+
+        let dfs = require_int(mq_dec, &mut ctxs.iafs)?;
+        first_s = first_s + (dfs as i64);
+        let mut cur_s: i64 = first_s;
+
+        loop {
+            if mq_dec.is_exhausted() {
+                return Result.Err(Jbig2Error.UnexpectedEof);
+            }
+            let t_off = if sb_strips == 1 then 0i64 else (require_int(mq_dec, &mut ctxs.iait)? as i64);
+            let t_i = strip_t + t_off;
+
+            let sym_id = intcoder.decode_iaid(mq_dec, ctxs.iaid.as_mut_slice(), code_len);
+            if (sym_id as usize) >= syms.len() {
+                return Result.Err(Jbig2Error.InvalidData);
+            }
+
+            let mut use_refined = false;
+            let mut refined_bmp = Bitmap.empty();
+            if sb_refine {
+                let r_i = require_int(mq_dec, &mut ctxs.iari)?;
+                if r_i != 0 {
+                    let rdw = require_int(mq_dec, &mut ctxs.iardw)?;
+                    let rdh = require_int(mq_dec, &mut ctxs.iardh)?;
+                    let rdx = require_int(mq_dec, &mut ctxs.iardx)?;
+                    let rdy = require_int(mq_dec, &mut ctxs.iardy)?;
+                    let base = syms[sym_id as usize];
+                    let rw_i = (base.width as i64) + (rdw as i64);
+                    let rh_i = (base.height as i64) + (rdh as i64);
+                    if rw_i < 0 || rh_i < 0 || rw_i > (MAX_DIM as i64) || rh_i > (MAX_DIM as i64) {
+                        return Result.Err(Jbig2Error.InvalidData);
+                    }
+                    let dx_off = ((rdw as i64) >> 1) + (rdx as i64);
+                    let dy_off = ((rdh as i64) >> 1) + (rdy as i64);
+                    refined_bmp = decode_refinement_region(
+                        mq_dec,
+                        ctxs.gr.as_mut_slice(),
+                        rw_i as% u32,
+                        rh_i as% u32,
+                        base,
+                        dx_off,
+                        dy_off,
+                        sb_r_template,
+                        false,
+                        r_atx,
+                        r_aty,
+                    )?;
+                    use_refined = true;
+                }
+            }
+
+            let sym_ref = if use_refined then &refined_bmp else syms[sym_id as usize];
+            let wi = sym_ref.width as i64;
+            let hi = sym_ref.height as i64;
+
+            let mut draw_x: i64 = 0;
+            let mut draw_y: i64 = 0;
+            if !transposed {
+                if ref_corner == 2 || ref_corner == 3 {
+                    cur_s = cur_s + wi - 1;
+                }
+                if ref_corner == 0 || ref_corner == 2 {
+                    draw_y = t_i - (hi - 1);
+                } else {
+                    draw_y = t_i;
+                }
+                if ref_corner == 2 || ref_corner == 3 {
+                    draw_x = cur_s - (wi - 1);
+                } else {
+                    draw_x = cur_s;
+                }
+                composite_bitmap(
+                    &mut reg_bmp,
+                    sym_ref,
+                    clamp_draw_coord(draw_x),
+                    clamp_draw_coord(draw_y),
+                    sb_comb_op,
+                );
+                if ref_corner == 0 || ref_corner == 1 {
+                    cur_s = cur_s + wi - 1;
+                }
+            } else {
+                if ref_corner == 0 || ref_corner == 2 {
+                    cur_s = cur_s + hi - 1;
+                }
+                if ref_corner == 0 || ref_corner == 1 {
+                    draw_x = t_i;
+                } else {
+                    draw_x = t_i - (wi - 1);
+                }
+                if ref_corner == 0 || ref_corner == 2 {
+                    draw_y = cur_s - (hi - 1);
+                } else {
+                    draw_y = cur_s;
+                }
+                composite_bitmap(
+                    &mut reg_bmp,
+                    sym_ref,
+                    clamp_draw_coord(draw_x),
+                    clamp_draw_coord(draw_y),
+                    sb_comb_op,
+                );
+                if ref_corner == 1 || ref_corner == 3 {
+                    cur_s = cur_s + hi - 1;
+                }
+            }
+
+            n_inst = n_inst + 1;
+            if n_inst >= sb_num_instances {
+                break;
+            }
+            let Option.Some(ds) = intcoder.decode_int(mq_dec, &mut ctxs.iads) else {
+                break;
+            };
+            cur_s = cur_s + (ds as i64) + (sb_ds_offset as i64);
+        }
+    }
+
+    return Result.Ok(reg_bmp);
+}
+
+fn process_page_info(data: &[u8], state: &mut DecodeState) -> Result<(), Jbig2Error> {
+    if data.len() < 19 {
+        return Result.Err(Jbig2Error.InvalidSegment);
+    }
+    let w = read_u32_be(data, 0)?;
+    let h = read_u32_be(data, 4)?;
+    let flags = data[16];
+    let default_pixel = (flags >> 2) & 1;
+    let default_comb_op = (flags >> 3) & 3;
+
+    if w == 0 || w > MAX_DIM {
+        return Result.Err(Jbig2Error.DimensionsExceeded);
+    }
+    if h == 0xFFFFFFFF {
+        state.unknown_height = true;
+        state.default_pixel = default_pixel;
+        state.default_comb_op = default_comb_op;
+        state.page_bmp = Bitmap.new_filled(w, 0, default_pixel)?;
+        state.page_pending = false;
+    } else {
+        state.unknown_height = false;
+        state.default_pixel = default_pixel;
+        state.default_comb_op = default_comb_op;
+        let bmp = Bitmap.new_lazy(w, h)?;
+        track_state_bytes(state, bmp.stride * (h as usize))?;
+        state.page_bmp = bmp;
+        state.page_pending = true;
+    }
+    state.has_page_info = true;
+    state.page_done = false;
+    return Result.Ok(());
+}
+
+fn process_generic_region(
+    seg_num: u32,
+    seg_type: u8,
+    data: &[u8],
+    override_height: Option<u32>,
+    state: &mut DecodeState,
+) -> Result<(), Jbig2Error> {
+    if data.len() < 18 {
+        return Result.Err(Jbig2Error.UnexpectedEof);
+    }
+    let mut info = parse_region_info(data, 0)?;
+    match override_height {
+        Option.Some(h) => {
+            if info.height == 0xFFFFFFFF {
+                info.height = h;
+            }
+        }
+        Option.None => {}
+    }
+    validate_region_dims(info.width, info.height)?;
+
+    let flags = data[17];
+    let mmr = (flags & 1) != 0;
+    let template = (flags >> 1) & 3;
+    let tpgdon = (flags & 8) != 0;
+    let ext_template = (flags & 16) != 0;
+
+    if mmr {
+        if info.width == 0 || info.height == 0 {
+            let empty = Bitmap.new_filled(info.width, info.height, 0)?;
+            return apply_region_to_page(state, seg_num, seg_type, info, empty);
+        }
+        let mut params = fax.DEFAULT_PARAMS;
+        params.k = -1;
+        params.columns = info.width;
+        params.rows = info.height;
+        params.black_is_1 = true;
+        let mut decoded = vec.Vec::<u8>.new();
+        match fax.decode(&data[18..data.len()], params) {
+            Result.Ok(v) => { decoded = v; }
+            Result.Err(fax.FaxError.UnexpectedEof) => { return Result.Err(Jbig2Error.UnexpectedEof); }
+            Result.Err(_) => { return Result.Err(Jbig2Error.InvalidData); }
+        }
+        let stride = ((info.width as usize) + 7) / 8;
+        if decoded.len() < stride * (info.height as usize) {
+            return Result.Err(Jbig2Error.UnexpectedEof);
+        }
+        let bmp = Bitmap.{
+            width: info.width,
+            height: info.height,
+            stride: stride,
+            data: decoded,
+        };
+        return apply_region_to_page(state, seg_num, seg_type, info, bmp);
+    }
+
+    if ext_template {
+        return Result.Err(Jbig2Error.UnsupportedSegment);
+    }
+
+    let at_len = if template == 0 then 8usize else 2;
+    if data.len() < 18 + at_len {
+        return Result.Err(Jbig2Error.UnexpectedEof);
+    }
+    let mut atx: [i8; 4] = [0; 4];
+    let mut aty: [i8; 4] = [0; 4];
+    let at_count = if template == 0 then 4usize else 1;
+    for i in 0..at_count {
+        atx[i] = data[18 + i * 2] as% i8;
+        aty[i] = data[19 + i * 2] as% i8;
+    }
+
+    let mq_slice = &data[18 + at_len..data.len()];
+    let mut dec = mq.MqDecoder.new(mq_slice);
+    let mut ctxs = zeroed(generic_num_ctxs(template));
+    let bmp = decode_generic_mq_region(
+        &mut dec,
+        ctxs.as_mut_slice(),
+        info.width,
+        info.height,
+        template,
+        tpgdon,
+        &atx,
+        &aty,
+    )?;
+    return apply_region_to_page(state, seg_num, seg_type, info, bmp);
+}
+
+fn process_symbol_dictionary(
+    seg_num: u32,
+    refs: &[u32],
+    data: &[u8],
+    state: &mut DecodeState,
+) -> Result<(), Jbig2Error> {
+    if data.len() < 2 {
+        return Result.Err(Jbig2Error.UnexpectedEof);
+    }
+    let sd_flags = read_u16_be(data, 0)?;
+    let sd_huff = (sd_flags & 1) != 0;
+    let sd_refagg = ((sd_flags >> 1) & 1) != 0;
+    let sd_template = ((sd_flags >> 10) & 3) as% u8;
+    let sd_ref_template = ((sd_flags >> 12) & 1) as% u8;
+
+    if sd_huff {
+        return Result.Err(Jbig2Error.UnsupportedSegment);
+    }
+
+    let mut pos: usize = 2;
+    let at_count = if sd_template == 0 then 4usize else 1;
+    if data.len() < pos + at_count * 2 {
+        return Result.Err(Jbig2Error.UnexpectedEof);
+    }
+    let mut atx: [i8; 4] = [0; 4];
+    let mut aty: [i8; 4] = [0; 4];
+    for i in 0..at_count {
+        atx[i] = data[pos + i * 2] as% i8;
+        aty[i] = data[pos + i * 2 + 1] as% i8;
+    }
+    pos = pos + at_count * 2;
+
+    let mut r_atx: [i8; 2] = [0; 2];
+    let mut r_aty: [i8; 2] = [0; 2];
+    if sd_refagg && sd_ref_template == 0 {
+        if data.len() < pos + 4 {
+            return Result.Err(Jbig2Error.UnexpectedEof);
+        }
+        r_atx[0] = data[pos] as% i8;
+        r_aty[0] = data[pos + 1] as% i8;
+        r_atx[1] = data[pos + 2] as% i8;
+        r_aty[1] = data[pos + 3] as% i8;
+        pos = pos + 4;
+    }
+
+    if data.len() < pos + 8 {
+        return Result.Err(Jbig2Error.UnexpectedEof);
+    }
+    let sd_num_ex_syms = read_u32_be(data, pos)?;
+    let sd_num_new_syms = read_u32_be(data, pos + 4)?;
+    pos = pos + 8;
+
+    if (sd_num_ex_syms as usize) > MAX_SYMBOLS || (sd_num_new_syms as usize) > MAX_SYMBOLS {
+        return Result.Err(Jbig2Error.DimensionsExceeded);
+    }
+
+    let (ex_syms, ex_bytes) = decode_symbol_dict_entries(
+        state,
+        refs,
+        &data[pos..data.len()],
+        sd_template,
+        sd_refagg,
+        sd_ref_template,
+        &atx,
+        &aty,
+        &r_atx,
+        &r_aty,
+        sd_num_new_syms,
+        sd_num_ex_syms,
+    )?;
+    track_state_bytes(state, ex_bytes)?;
+    let _ = state.sym_dicts.insert(seg_num, ex_syms);
+    return Result.Ok(());
+}
+
+fn decode_agg_sym(
+    mq_dec: &mut mq.MqDecoder,
+    sw_u: u32,
+    sh_u: u32,
+    sd_ref_template: u8,
+    r_atx: &[i8],
+    r_aty: &[i8],
+    n_inst: u32,
+    in_syms: &[&Bitmap],
+    new_syms: &[Bitmap],
+    sd_code_len: u8,
+    tr_ctxs: &mut TextRegionCtxs,
+) -> Result<Bitmap, Jbig2Error> {
+    let mut all_avail = vec.Vec::<&Bitmap>.with_capacity(in_syms.len() + new_syms.len());
+    for sym in in_syms {
+        all_avail.push(*sym);
+    }
+    for sym in new_syms {
+        all_avail.push(sym);
+    }
+    return decode_text_region_body(
+        mq_dec,
+        sw_u,
+        sh_u,
+        1,
+        0,
+        0,
+        false,
+        1,
+        0,
+        true,
+        sd_ref_template,
+        r_atx,
+        r_aty,
+        n_inst,
+        all_avail.as_slice(),
+        sd_code_len,
+        tr_ctxs,
+    );
+}
+
+fn decode_symbol_dict_entries(
+    state: &DecodeState,
+    refs: &[u32],
+    mq_data: &[u8],
+    sd_template: u8,
+    sd_refagg: bool,
+    sd_ref_template: u8,
+    atx: &[i8],
+    aty: &[i8],
+    r_atx: &[i8],
+    r_aty: &[i8],
+    sd_num_new_syms: u32,
+    sd_num_ex_syms: u32,
+) -> Result<(vec.Vec<Bitmap>, usize), Jbig2Error> {
+    let in_syms = collect_referred_symbols(state, refs)?;
+    let total_syms = in_syms.len() + (sd_num_new_syms as usize);
+    if total_syms > MAX_SYMBOLS {
+        return Result.Err(Jbig2Error.DimensionsExceeded);
+    }
+
+    let mut mq_dec = mq.MqDecoder.new(mq_data);
+    let mut iadh = intcoder.IntCtx.new();
+    let mut iadw = intcoder.IntCtx.new();
+    let mut iaex = intcoder.IntCtx.new();
+    let mut iaai = intcoder.IntCtx.new();
+
+    let mut gb_ctxs = zeroed(generic_num_ctxs(sd_template));
+    let sd_code_len = ceil_log2(total_syms);
+    let mut tr_ctxs = TextRegionCtxs.new(sd_code_len, sd_refagg, sd_ref_template);
+
+    let mut new_syms = vec.Vec::<Bitmap>.new();
+    let mut working_bytes: u64 = 0;
+    let mut hc_height: i64 = 0;
+
+    while new_syms.len() < (sd_num_new_syms as usize) {
+        if mq_dec.is_exhausted() {
+            return Result.Err(Jbig2Error.UnexpectedEof);
+        }
+        let dh = require_int(&mut mq_dec, &mut iadh)?;
+        hc_height = hc_height + (dh as i64);
+        if hc_height < 0 || hc_height > (MAX_DIM as i64) {
+            return Result.Err(Jbig2Error.InvalidData);
+        }
+
+        let mut sym_width: i64 = 0;
+        loop {
+            if mq_dec.is_exhausted() {
+                return Result.Err(Jbig2Error.UnexpectedEof);
+            }
+            let Option.Some(dw) = intcoder.decode_int(&mut mq_dec, &mut iadw) else {
+                break;
+            };
+            if new_syms.len() >= (sd_num_new_syms as usize) {
+                return Result.Err(Jbig2Error.InvalidData);
+            }
+            sym_width = sym_width + (dw as i64);
+            if sym_width < 0 || sym_width > (MAX_DIM as i64) {
+                return Result.Err(Jbig2Error.InvalidData);
+            }
+
+            let sw_u = sym_width as% u32;
+            let sh_u = hc_height as% u32;
+
+            if !sd_refagg {
+                let sym_bmp = decode_generic_mq_region(
+                    &mut mq_dec,
+                    gb_ctxs.as_mut_slice(),
+                    sw_u,
+                    sh_u,
+                    sd_template,
+                    false,
+                    atx,
+                    aty,
+                )?;
+                working_bytes = working_bytes + (sym_bmp.data.len() as u64);
+                if (state.total_bitmap_bytes as u64) + working_bytes > (MAX_TOTAL_BITMAP_BYTES as u64) {
+                    return Result.Err(Jbig2Error.DimensionsExceeded);
+                }
+                new_syms.push(sym_bmp);
+            } else {
+                let n_inst = require_int(&mut mq_dec, &mut iaai)?;
+                if n_inst <= 0 {
+                    return Result.Err(Jbig2Error.InvalidData);
+                }
+                if (n_inst as i64) > (MAX_TEXT_INSTANCES as i64) {
+                    return Result.Err(Jbig2Error.DimensionsExceeded);
+                }
+                if n_inst == 1 {
+                    let sym_id = intcoder.decode_iaid(&mut mq_dec, tr_ctxs.iaid.as_mut_slice(), sd_code_len) as usize;
+                    let rdx = require_int(&mut mq_dec, &mut tr_ctxs.iardx)?;
+                    let rdy = require_int(&mut mq_dec, &mut tr_ctxs.iardy)?;
+                    let avail = in_syms.len() + new_syms.len();
+                    if sym_id >= avail {
+                        return Result.Err(Jbig2Error.InvalidData);
+                    }
+                    let ref_bmp = if sym_id < in_syms.len() then in_syms[sym_id] else &new_syms[sym_id - in_syms.len()];
+                    let sym_bmp = decode_refinement_region(
+                        &mut mq_dec,
+                        tr_ctxs.gr.as_mut_slice(),
+                        sw_u,
+                        sh_u,
+                        ref_bmp,
+                        rdx as i64,
+                        rdy as i64,
+                        sd_ref_template,
+                        false,
+                        r_atx,
+                        r_aty,
+                    )?;
+                    working_bytes = working_bytes + (sym_bmp.data.len() as u64);
+                    if (state.total_bitmap_bytes as u64) + working_bytes > (MAX_TOTAL_BITMAP_BYTES as u64) {
+                        return Result.Err(Jbig2Error.DimensionsExceeded);
+                    }
+                    new_syms.push(sym_bmp);
+                } else {
+                    let sym_bmp = decode_agg_sym(
+                        &mut mq_dec,
+                        sw_u,
+                        sh_u,
+                        sd_ref_template,
+                        r_atx,
+                        r_aty,
+                        n_inst as% u32,
+                        in_syms.as_slice(),
+                        new_syms.as_slice(),
+                        sd_code_len,
+                        &mut tr_ctxs,
+                    )?;
+                    working_bytes = working_bytes + (sym_bmp.data.len() as u64);
+                    if (state.total_bitmap_bytes as u64) + working_bytes > (MAX_TOTAL_BITMAP_BYTES as u64) {
+                        return Result.Err(Jbig2Error.DimensionsExceeded);
+                    }
+                    new_syms.push(sym_bmp);
+                }
+            }
+        }
+    }
+
+    let total_cnt = in_syms.len() + new_syms.len();
+    let max_iters = total_cnt *| 2 +| 2;
+    let mut iters: usize = 0;
+    let mut ex_syms = vec.Vec::<Bitmap>.new();
+    let mut ex_bytes: u64 = 0;
+    let mut ex_flag: u8 = 0;
+    let mut idx: usize = 0;
+    while idx < total_cnt {
+        if mq_dec.is_exhausted() {
+            return Result.Err(Jbig2Error.UnexpectedEof);
+        }
+        if iters >= max_iters {
+            return Result.Err(Jbig2Error.InvalidData);
+        }
+        iters = iters + 1;
+        let run = require_int(&mut mq_dec, &mut iaex)?;
+        if run < 0 {
+            return Result.Err(Jbig2Error.InvalidData);
+        }
+        let run_u = run as% usize;
+        if run_u > total_cnt - idx {
+            return Result.Err(Jbig2Error.InvalidData);
+        }
+        if ex_flag != 0 {
+            for k in 0..run_u {
+                let s_idx = idx + k;
+                let eb: Bitmap;
+                if s_idx < in_syms.len() {
+                    eb = in_syms[s_idx].clone_bmp();
+                } else {
+                    let moved = mem.replace(&mut new_syms[s_idx - in_syms.len()], Bitmap.empty());
+                    working_bytes = working_bytes -| (moved.data.len() as u64);
+                    eb = moved;
+                }
+                ex_bytes = ex_bytes + (eb.data.len() as u64);
+                if (state.total_bitmap_bytes as u64) + working_bytes + ex_bytes > (MAX_TOTAL_BITMAP_BYTES as u64) {
+                    return Result.Err(Jbig2Error.DimensionsExceeded);
+                }
+                ex_syms.push(eb);
+            }
+        }
+        idx = idx + run_u;
+        ex_flag = 1 - ex_flag;
+    }
+
+    if ex_syms.len() != (sd_num_ex_syms as usize) {
+        return Result.Err(Jbig2Error.InvalidData);
+    }
+
+    return Result.Ok((ex_syms, ex_bytes as% usize));
+}
+
+fn decode_text_region_from_state(
+    state: &DecodeState,
+    refs: &[u32],
+    mq_data: &[u8],
+    reg_w: u32,
+    reg_h: u32,
+    sb_strips: u32,
+    sb_def_pixel: u8,
+    sb_comb_op: u8,
+    transposed: bool,
+    ref_corner: u8,
+    sb_ds_offset: i32,
+    sb_refine: bool,
+    sb_r_template: u8,
+    r_atx: &[i8],
+    r_aty: &[i8],
+    sb_num_instances: u32,
+) -> Result<Bitmap, Jbig2Error> {
+    let syms = collect_referred_symbols(state, refs)?;
+    let code_len = ceil_log2(syms.len());
+    let mut tr_ctxs = TextRegionCtxs.new(code_len, sb_refine, sb_r_template);
+    let mut mq_dec = mq.MqDecoder.new(mq_data);
+    return decode_text_region_body(
+        &mut mq_dec,
+        reg_w,
+        reg_h,
+        sb_strips,
+        sb_def_pixel,
+        sb_comb_op,
+        transposed,
+        ref_corner,
+        sb_ds_offset,
+        sb_refine,
+        sb_r_template,
+        r_atx,
+        r_aty,
+        sb_num_instances,
+        syms.as_slice(),
+        code_len,
+        &mut tr_ctxs,
+    );
+}
+
+fn process_text_region(
+    seg_num: u32,
+    seg_type: u8,
+    refs: &[u32],
+    data: &[u8],
+    state: &mut DecodeState,
+) -> Result<(), Jbig2Error> {
+    if data.len() < 19 {
+        return Result.Err(Jbig2Error.UnexpectedEof);
+    }
+    let info = parse_region_info(data, 0)?;
+    validate_region_dims(info.width, info.height)?;
+
+    let tr_flags = read_u16_be(data, 17)?;
+    let sb_huff = (tr_flags & 1) != 0;
+    if sb_huff {
+        return Result.Err(Jbig2Error.UnsupportedSegment);
+    }
+    let sb_refine = ((tr_flags >> 1) & 1) != 0;
+    let log_sb_strips = ((tr_flags >> 2) & 3) as u32;
+    let sb_strips = 1 << log_sb_strips;
+    let ref_corner = ((tr_flags >> 4) & 3) as% u8;
+    let transposed = ((tr_flags >> 6) & 1) != 0;
+    let sb_comb_op = ((tr_flags >> 7) & 3) as% u8;
+    let sb_def_pixel = ((tr_flags >> 9) & 1) as% u8;
+    let raw_ds = ((tr_flags >> 10) & 0x1F) as% i32;
+    let sb_ds_offset = if raw_ds >= 16 then raw_ds - 32 else raw_ds;
+    let sb_r_template = ((tr_flags >> 15) & 1) as% u8;
+
+    let mut pos: usize = 19;
+    let mut r_atx: [i8; 2] = [0; 2];
+    let mut r_aty: [i8; 2] = [0; 2];
+    if sb_refine && sb_r_template == 0 {
+        if data.len() < pos + 4 {
+            return Result.Err(Jbig2Error.UnexpectedEof);
+        }
+        r_atx[0] = data[pos] as% i8;
+        r_aty[0] = data[pos + 1] as% i8;
+        r_atx[1] = data[pos + 2] as% i8;
+        r_aty[1] = data[pos + 3] as% i8;
+        pos = pos + 4;
+    }
+
+    if data.len() < pos + 4 {
+        return Result.Err(Jbig2Error.UnexpectedEof);
+    }
+    let sb_num_instances = read_u32_be(data, pos)?;
+    pos = pos + 4;
+
+    let bmp = decode_text_region_from_state(
+        state,
+        refs,
+        &data[pos..data.len()],
+        info.width,
+        info.height,
+        sb_strips,
+        sb_def_pixel,
+        sb_comb_op,
+        transposed,
+        ref_corner,
+        sb_ds_offset,
+        sb_refine,
+        sb_r_template,
+        &r_atx,
+        &r_aty,
+        sb_num_instances,
+    )?;
+
+    return apply_region_to_page(state, seg_num, seg_type, info, bmp);
+}
+
+fn decode_refinement_region_from_state(
+    state: &DecodeState,
+    refs: &[u32],
+    mq_data: &[u8],
+    info: RegionInfo,
+    gr_template: u8,
+    tpgron: bool,
+    atx: &[i8],
+    aty: &[i8],
+) -> Result<Bitmap, Jbig2Error> {
+    let ref_bmp: &Bitmap;
+    let dx_off: i64;
+    let dy_off: i64;
+    if refs.len() > 0 {
+        let Option.Some(stored) = state.regions.get(&refs[0]) else {
+            return Result.Err(Jbig2Error.InvalidSegment);
+        };
+        ref_bmp = &stored.bmp;
+        dx_off = (stored.x as i64) - (info.x as i64);
+        dy_off = (stored.y as i64) - (info.y as i64);
+    } else {
+        if !state.has_page_info {
+            return Result.Err(Jbig2Error.InvalidSegment);
+        }
+        ref_bmp = &state.page_bmp;
+        dx_off = -(info.x as i64);
+        dy_off = -(info.y as i64);
+    }
+
+    let mut mq_dec = mq.MqDecoder.new(mq_data);
+    let mut ctxs = zeroed(refinement_num_ctxs(gr_template));
+    return decode_refinement_region(
+        &mut mq_dec,
+        ctxs.as_mut_slice(),
+        info.width,
+        info.height,
+        ref_bmp,
+        dx_off,
+        dy_off,
+        gr_template,
+        tpgron,
+        atx,
+        aty,
+    );
+}
+
+fn process_refinement_region(
+    seg_num: u32,
+    seg_type: u8,
+    refs: &[u32],
+    data: &[u8],
+    state: &mut DecodeState,
+) -> Result<(), Jbig2Error> {
+    if data.len() < 18 {
+        return Result.Err(Jbig2Error.UnexpectedEof);
+    }
+    let info = parse_region_info(data, 0)?;
+    validate_region_dims(info.width, info.height)?;
+
+    let flags = data[17];
+    let gr_template = flags & 1;
+    let tpgron = (flags & 2) != 0;
+
+    let mut pos: usize = 18;
+    let mut atx: [i8; 2] = [0; 2];
+    let mut aty: [i8; 2] = [0; 2];
+    if gr_template == 0 {
+        if data.len() < pos + 4 {
+            return Result.Err(Jbig2Error.UnexpectedEof);
+        }
+        atx[0] = data[pos] as% i8;
+        aty[0] = data[pos + 1] as% i8;
+        atx[1] = data[pos + 2] as% i8;
+        aty[1] = data[pos + 3] as% i8;
+        pos = pos + 4;
+    }
+
+    materialize_page(state);
+    let bmp = decode_refinement_region_from_state(
+        state,
+        refs,
+        &data[pos..data.len()],
+        info,
+        gr_template,
+        tpgron,
+        &atx,
+        &aty,
+    )?;
+
+    return apply_region_to_page(state, seg_num, seg_type, info, bmp);
+}
+
+struct SegHeader {
+    seg_num: u32,
+    seg_type: u8,
+    refs: vec.Vec<u32>,
+    data_len: u32,
+}
+
+fn parse_segment_header(stream: &[u8], pos: &mut usize) -> Result<SegHeader, Jbig2Error> {
+    let p0 = *pos;
+    if p0 > stream.len() || stream.len() - p0 < 6 {
+        return Result.Err(Jbig2Error.UnexpectedEof);
+    }
+    let seg_num = read_u32_be(stream, p0)?;
+    let flags = stream[p0 + 4];
+    let seg_type = flags & 0x3F;
+    let page_assoc_long = (flags & 0x40) != 0;
+
+    let ref_byte = stream[p0 + 5];
+    let short_cnt = (ref_byte >> 5) & 7;
+    let mut p = p0 + 6;
+    let mut ref_count: u32 = 0;
+    if short_cnt <= 4 {
+        ref_count = short_cnt as u32;
+    } else if short_cnt == 7 {
+        let word = read_u32_be(stream, p0 + 5)?;
+        ref_count = word & 0x1FFFFFFF;
+        if ref_count > 65536 {
+            return Result.Err(Jbig2Error.InvalidSegment);
+        }
+        let ret_bytes = ((ref_count as usize) + 1 + 7) / 8;
+        if 9 + ret_bytes > stream.len() - p0 {
+            return Result.Err(Jbig2Error.UnexpectedEof);
+        }
+        p = p0 + 9 + ret_bytes;
+    } else {
+        return Result.Err(Jbig2Error.InvalidSegment);
+    }
+
+    if ref_count > 65536 {
+        return Result.Err(Jbig2Error.InvalidSegment);
+    }
+
+    let mut ref_item_size: usize = 4;
+    if seg_num <= 256 {
+        ref_item_size = 1;
+    } else if seg_num <= 65536 {
+        ref_item_size = 2;
+    }
+    if (ref_count as usize) * ref_item_size > stream.len() - p {
+        return Result.Err(Jbig2Error.UnexpectedEof);
+    }
+
+    let mut refs = vec.Vec::<u32>.with_capacity(ref_count as usize);
+    for _ in 0..ref_count {
+        let mut r: u32 = 0;
+        if ref_item_size == 1 {
+            r = stream[p] as u32;
+            p = p + 1;
+        } else if ref_item_size == 2 {
+            r = read_u16_be(stream, p)? as u32;
+            p = p + 2;
+        } else {
+            r = read_u32_be(stream, p)?;
+            p = p + 4;
+        }
+        refs.push(r);
+    }
+
+    let page_assoc_size = if page_assoc_long then 4usize else 1;
+    if page_assoc_size + 4 > stream.len() - p {
+        return Result.Err(Jbig2Error.UnexpectedEof);
+    }
+    p = p + page_assoc_size;
+    let data_len = read_u32_be(stream, p)?;
+    p = p + 4;
+
+    *pos = p;
+    return Result.Ok(SegHeader.{
+        seg_num: seg_num,
+        seg_type: seg_type,
+        refs: refs,
+        data_len: data_len,
+    });
+}
+
+fn dispatch_segment(
+    hdr: &SegHeader,
+    seg_data: &[u8],
+    override_height: Option<u32>,
+    state: &mut DecodeState,
+) -> Result<bool, Jbig2Error> {
+    let t = hdr.seg_type;
+    if t == 0 {
+        process_symbol_dictionary(hdr.seg_num, hdr.refs.as_slice(), seg_data, state)?;
+        return Result.Ok(false);
+    }
+    if t == 4 || t == 6 || t == 7 {
+        process_text_region(hdr.seg_num, t, hdr.refs.as_slice(), seg_data, state)?;
+        return Result.Ok(false);
+    }
+    if t == 36 || t == 38 || t == 39 {
+        process_generic_region(hdr.seg_num, t, seg_data, override_height, state)?;
+        return Result.Ok(false);
+    }
+    if t == 40 || t == 42 || t == 43 {
+        process_refinement_region(hdr.seg_num, t, hdr.refs.as_slice(), seg_data, state)?;
+        return Result.Ok(false);
+    }
+    if t == 48 {
+        process_page_info(seg_data, state)?;
+        return Result.Ok(false);
+    }
+    if t == 49 {
+        state.page_done = true;
+        return Result.Ok(false);
+    }
+    if t == 50 {
+        if seg_data.len() < 4 {
+            return Result.Err(Jbig2Error.InvalidSegment);
+        }
+        let y_coord = read_u32_be(seg_data, 0)?;
+        if y_coord >= MAX_DIM {
+            return Result.Err(Jbig2Error.DimensionsExceeded);
+        }
+        ensure_page_height(state, y_coord + 1)?;
+        return Result.Ok(false);
+    }
+    if t == 51 {
+        return Result.Ok(true);
+    }
+    if t == 52 || t == 62 {
+        return Result.Ok(false);
+    }
+    return Result.Err(Jbig2Error.UnsupportedSegment);
+}
+
+fn parse_jbig2_stream(stream: &[u8], state: &mut DecodeState, is_globals: bool) -> Result<(), Jbig2Error> {
+    if stream.len() == 0 {
+        return Result.Ok(());
+    }
+
+    let mut pos: usize = 0;
+    let mut sequential = true;
+
+    // Detect standalone .jb2 file header (`97 4A 42 32 0D 0A 1A 0A`).
+    if stream.len() >= 4
+        && stream[0] == 0x97
+        && stream[1] == 0x4A
+        && stream[2] == 0x42
+        && stream[3] == 0x32 {
+        if stream.len() < 9 {
+            return Result.Err(Jbig2Error.InvalidHeader);
+        }
+        if stream[4] != 0x0D
+            || stream[5] != 0x0A
+            || stream[6] != 0x1A
+            || stream[7] != 0x0A {
+            return Result.Err(Jbig2Error.InvalidHeader);
+        }
+        let fh_flags = stream[8];
+        if (fh_flags & 0xFC) != 0 {
+            return Result.Err(Jbig2Error.InvalidHeader);
+        }
+        sequential = (fh_flags & 1) != 0;
+        let unknown_pages = (fh_flags & 2) != 0;
+        if unknown_pages {
+            pos = 9;
+        } else {
+            if stream.len() < 13 {
+                return Result.Err(Jbig2Error.InvalidHeader);
+            }
+            pos = 13;
+        }
+    }
+
+    if !sequential {
+        // Random-access organization: all headers first, then all data bodies.
+        let mut headers = vec.Vec::<SegHeader>.new();
+        while pos < stream.len() {
+            let hdr = parse_segment_header(stream, &mut pos)?;
+            let is_eof = hdr.seg_type == 51;
+            headers.push(hdr);
+            if is_eof {
+                break;
+            }
+        }
+        for hdr in &headers {
+            if hdr.data_len == 0xFFFFFFFF {
+                return Result.Err(Jbig2Error.InvalidSegment);
+            }
+            let dlen = hdr.data_len as usize;
+            if dlen > stream.len() - pos {
+                return Result.Err(Jbig2Error.UnexpectedEof);
+            }
+            let seg_data = &stream[pos..pos + dlen];
+            pos = pos + dlen;
+            let stop = dispatch_segment(hdr, seg_data, Option.None, state)?;
+            if stop || (!is_globals && state.page_done) {
+                break;
+            }
+        }
+        return Result.Ok(());
+    }
+
+    while pos < stream.len() {
+        let hdr = parse_segment_header(stream, &mut pos)?;
+        if hdr.data_len == 0xFFFFFFFF {
+            if hdr.seg_type != 38 {
+                return Result.Err(Jbig2Error.InvalidSegment);
+            }
+            if stream.len() - pos < 18 {
+                return Result.Err(Jbig2Error.UnexpectedEof);
+            }
+            let gen_flags = stream[pos + 17];
+            let mmr = (gen_flags & 1) != 0;
+            let template = (gen_flags >> 1) & 3;
+            if mmr {
+                return Result.Err(Jbig2Error.InvalidSegment);
+            }
+            let at_bytes = if template == 0 then 8usize else 2;
+            if 18 + at_bytes > stream.len() - pos {
+                return Result.Err(Jbig2Error.UnexpectedEof);
+            }
+            let scan_start = pos + 18 + at_bytes;
+            let mut found = false;
+            let mut marker_pos: usize = 0;
+            let mut scan = scan_start;
+            while scan + 5 < stream.len() {
+                if stream[scan] == 0xFF && stream[scan + 1] == 0xAC {
+                    found = true;
+                    marker_pos = scan;
+                    break;
+                }
+                scan = scan + 1;
+            }
+            if !found {
+                return Result.Err(Jbig2Error.UnexpectedEof);
+            }
+            let row_count = read_u32_be(stream, marker_pos + 2)?;
+            let seg_data = &stream[pos..marker_pos + 2];
+            pos = marker_pos + 6;
+            let stop = dispatch_segment(&hdr, seg_data, Option.Some(row_count), state)?;
+            if stop || (!is_globals && state.page_done) {
+                break;
+            }
+        } else {
+            let dlen = hdr.data_len as usize;
+            if dlen > stream.len() - pos {
+                return Result.Err(Jbig2Error.UnexpectedEof);
+            }
+            let seg_data = &stream[pos..pos + dlen];
+            pos = pos + dlen;
+            let stop = dispatch_segment(&hdr, seg_data, Option.None, state)?;
+            if stop || (!is_globals && state.page_done) {
+                break;
+            }
+        }
+    }
+
+    return Result.Ok(());
+}
+
+pub fn decode_bitmap(data: &[u8], globals: &[u8]) -> Result<Jbig2Image, Jbig2Error> {
+    if data.len() == 0 {
+        return Result.Err(Jbig2Error.UnexpectedEof);
+    }
+    let mut state = DecodeState.new();
+    if globals.len() > 0 {
+        parse_jbig2_stream(globals, &mut state, true)?;
+    }
+    parse_jbig2_stream(data, &mut state, false)?;
+    if !state.has_page_info {
+        return Result.Err(Jbig2Error.InvalidData);
+    }
+    materialize_page(&mut state);
+    let DecodeState.{
+        has_page_info: _,
+        page_done: _,
+        unknown_height: _,
+        default_pixel: _,
+        default_comb_op: _,
+        page_bmp: Bitmap.{ width, height, stride: _, data: bmp_data },
+        page_pending: _,
+        sym_dicts: _,
+        regions: _,
+        total_bitmap_bytes: _,
+    } = state;
+    return Result.Ok(Jbig2Image.{
+        width: width,
+        height: height,
+        data: bmp_data,
+    });
+}
+
+pub fn decode_pdf(data: &[u8], globals: &[u8]) -> Result<vec.Vec<u8>, Jbig2Error> {
+    let img = decode_bitmap(data, globals)?;
+    let Jbig2Image.{ width: _, height: _, data: mut pdf_data } = img;
+    let ones = u8x16.splat(0xFF);
+    for v: &mut u8x16 in pdf_data.as_mut_slice() {
+        *v = *v ^ ones;
+    } tail masked (v, _m) {
+        *v = *v ^ ones;
+    }
+    return Result.Ok(pdf_data);
+}
+
+fn write_segment_header(
+    out: &mut vec.Vec<u8>,
+    seg_num: u32,
+    seg_type: u8,
+    refs: &[u32],
+    page_assoc: u32,
+    data_len: u32,
+) {
+    write_u32_be(out, seg_num);
+    // Page association size = 1 byte (bit 6 = 0) unless > 255.
+    let long_assoc = page_assoc > 255;
+    let flags = (seg_type & 0x3F) | (if long_assoc then 0x40 else 0);
+    out.push(flags);
+
+    let ref_cnt = refs.len();
+    if ref_cnt <= 4 {
+        out.push(((ref_cnt as% u8) << 5) | 0);
+    } else {
+        let word = (7 << 29) | (ref_cnt as% u32);
+        write_u32_be(out, word);
+        let ret_bytes = (ref_cnt + 1 + 7) / 8;
+        out.resize(out.len() + ret_bytes, 0);
+    }
+
+    for r_ref in refs {
+        let r = *r_ref;
+        if seg_num <= 256 {
+            out.push(r as% u8);
+        } else if seg_num <= 65536 {
+            write_u16_be(out, r as% u16);
+        } else {
+            write_u32_be(out, r);
+        }
+    }
+
+    if long_assoc {
+        write_u32_be(out, page_assoc);
+    } else {
+        out.push(page_assoc as% u8);
+    }
+    write_u32_be(out, data_len);
+}
+
+fn write_page_info_segment(out: &mut vec.Vec<u8>, seg_num: u32, width: u32, height: u32) {
+    let empty_refs: [u32; 0] = [];
+    write_segment_header(out, seg_num, 48, &empty_refs, 1, 19);
+    write_u32_be(out, width);
+    write_u32_be(out, height);
+    write_u32_be(out, 0); // x_res
+    write_u32_be(out, 0); // y_res
+    out.push(0);          // flags: default_pixel=0, default_comb_op=OR
+    write_u16_be(out, 0); // striping
+}
+
+fn write_region_info(out: &mut vec.Vec<u8>, w: u32, h: u32, x: u32, y: u32, comb_op: u8) {
+    write_u32_be(out, w);
+    write_u32_be(out, h);
+    write_u32_be(out, x);
+    write_u32_be(out, y);
+    out.push(comb_op & 7);
+}
+
+fn write_end_segments(out: &mut vec.Vec<u8>, page_seg_num: u32, eof_seg_num: u32) {
+    let empty_refs: [u32; 0] = [];
+    write_segment_header(out, page_seg_num, 49, &empty_refs, 1, 0);
+    write_segment_header(out, eof_seg_num, 51, &empty_refs, 0, 0);
+}
+
+pub fn encode_generic_mmr(bitmap: &[u8], width: u32, height: u32) -> Result<vec.Vec<u8>, Jbig2Error> {
+    if width == 0 || height == 0 {
+        return Result.Err(Jbig2Error.InvalidData);
+    }
+    validate_region_dims(width, height)?;
+    let stride = ((width as usize) + 7) / 8;
+    if bitmap.len() < stride * (height as usize) {
+        return Result.Err(Jbig2Error.InvalidData);
+    }
+
+    let mut mmr_bytes = vec.Vec::<u8>.new();
+    match fax.encode_g4(bitmap, width, height, true) {
+        Result.Ok(v) => { mmr_bytes = v; }
+        Result.Err(_) => { return Result.Err(Jbig2Error.InvalidData); }
+    }
+
+    let mut seg_body = vec.Vec::<u8>.new();
+    write_region_info(&mut seg_body, width, height, 0, 0, 4); // REPLACE
+    seg_body.push(1);                                         // MMR=1
+    seg_body.extend_from_slice(mmr_bytes.as_slice());
+
+    let mut out = vec.Vec::<u8>.new();
+    write_page_info_segment(&mut out, 0, width, height);
+    let empty_refs: [u32; 0] = [];
+    write_segment_header(&mut out, 1, 38, &empty_refs, 1, seg_body.len() as% u32);
+    out.extend_from_slice(seg_body.as_slice());
+    write_end_segments(&mut out, 2, 3);
+    return Result.Ok(out);
+}
+
+pub fn encode_generic_mq(
+    bitmap: &[u8],
+    width: u32,
+    height: u32,
+    template: u8,
+) -> Result<vec.Vec<u8>, Jbig2Error> {
+    if width == 0 || height == 0 || template > 3 {
+        return Result.Err(Jbig2Error.InvalidData);
+    }
+    validate_region_dims(width, height)?;
+    let stride = ((width as usize) + 7) / 8;
+    let total = stride * (height as usize);
+    if bitmap.len() < total {
+        return Result.Err(Jbig2Error.InvalidData);
+    }
+
+    let mut bmp_data = vec.Vec::<u8>.new();
+    bmp_data.extend_from_slice(&bitmap[0..total]);
+    let bmp = Bitmap.{
+        width: width,
+        height: height,
+        stride: stride,
+        data: bmp_data,
+    };
+
+    let mut atx: [i8; 4] = [2, 0, 0, 0];
+    let mut aty: [i8; 4] = [-1, 0, 0, 0];
+    if template == 0 {
+        atx = [3, -3, 2, -2];
+        aty = [-1, -1, -2, -2];
+    } else if template == 1 {
+        atx = [3, 0, 0, 0];
+    }
+
+    let mut enc = mq.MqEncoder.new();
+    let mut ctxs = vec.Vec.filled(generic_num_ctxs(template), 0u8);
+    encode_generic_mq_region(&mut enc, ctxs.as_mut_slice(), &bmp, template, true, &atx, &aty);
+    let mq_bytes = enc.flush();
+
+    let mut seg_body = vec.Vec::<u8>.new();
+    write_region_info(&mut seg_body, width, height, 0, 0, 4); // REPLACE
+    let flags = ((template & 3) << 1) | 8;                    // TPGDON=1
+    seg_body.push(flags);
+    let at_count = if template == 0 then 4usize else 1;
+    for i in 0..at_count {
+        seg_body.push(atx[i] as% u8);
+        seg_body.push(aty[i] as% u8);
+    }
+    seg_body.extend_from_slice(mq_bytes.as_slice());
+
+    let mut out = vec.Vec::<u8>.new();
+    write_page_info_segment(&mut out, 0, width, height);
+    let empty_refs: [u32; 0] = [];
+    write_segment_header(&mut out, 1, 38, &empty_refs, 1, seg_body.len() as% u32);
+    out.extend_from_slice(seg_body.as_slice());
+    write_end_segments(&mut out, 2, 3);
+    return Result.Ok(out);
+}
+
+fn glyph_to_bitmap(g: &GlyphDef) -> Result<Bitmap, Jbig2Error> {
+    validate_region_dims(g.width, g.height)?;
+    let expected = (g.width as usize) * (g.height as usize);
+    if g.pixels.len() != expected {
+        return Result.Err(Jbig2Error.InvalidData);
+    }
+    let mut bmp = Bitmap.new_filled(g.width, g.height, 0)?;
+    for y in 0..g.height {
+        let row_off = (y as usize) * (g.width as usize);
+        let yi = y as% i32;
+        for x in 0..g.width {
+            if g.pixels[row_off + (x as usize)] != 0 {
+                bmp.set_pixel(x as% i32, yi, 1);
+            }
+        }
+    }
+    return Result.Ok(bmp);
+}
+
+pub fn encode_text_page(
+    width: u32,
+    height: u32,
+    glyphs: &[GlyphDef],
+    placements: &[GlyphPlacement],
+) -> Result<(vec.Vec<u8>, vec.Vec<u8>), Jbig2Error> {
+    if width == 0 || height == 0 {
+        return Result.Err(Jbig2Error.InvalidData);
+    }
+    validate_region_dims(width, height)?;
+    if glyphs.len() > MAX_SYMBOLS {
+        return Result.Err(Jbig2Error.DimensionsExceeded);
+    }
+
+    let mut glyph_bmps = vec.Vec::<Bitmap>.new();
+    for g in glyphs {
+        glyph_bmps.push(glyph_to_bitmap(g)?);
+    }
+    for p in placements {
+        if (p.sym_id as usize) >= glyphs.len() {
+            return Result.Err(Jbig2Error.InvalidData);
+        }
+    }
+
+    // 1. Build Globals Symbol Dictionary (segment 0).
+    let atx: [i8; 4] = [3, -3, 2, -2];
+    let aty: [i8; 4] = [-1, -1, -2, -2];
+
+    let mut sd_enc = mq.MqEncoder.new();
+    let mut iadh = intcoder.IntCtx.new();
+    let mut iadw = intcoder.IntCtx.new();
+    let mut iaex = intcoder.IntCtx.new();
+    let mut gb_ctxs = vec.Vec.filled(generic_num_ctxs(0), 0u8);
+
+    if glyph_bmps.len() > 0 {
+        let mut prev_h: i32 = 0;
+        let mut prev_w: i32 = 0;
+        for i in 0..glyph_bmps.len() {
+            let h = glyph_bmps[i].height as% i32;
+            let w = glyph_bmps[i].width as% i32;
+            if i == 0 || h != prev_h {
+                if i > 0 {
+                    intcoder.encode_int(&mut sd_enc, &mut iadw, Option.None);
+                }
+                intcoder.encode_int(&mut sd_enc, &mut iadh, Option.Some(h - prev_h));
+                prev_h = h;
+                prev_w = 0;
+            }
+            intcoder.encode_int(&mut sd_enc, &mut iadw, Option.Some(w - prev_w));
+            prev_w = w;
+            encode_generic_mq_region(
+                &mut sd_enc,
+                gb_ctxs.as_mut_slice(),
+                &glyph_bmps[i],
+                0,
+                false,
+                &atx,
+                &aty,
+            );
+        }
+        intcoder.encode_int(&mut sd_enc, &mut iadw, Option.None);
+        intcoder.encode_int(&mut sd_enc, &mut iaex, Option.Some(0));
+        intcoder.encode_int(&mut sd_enc, &mut iaex, Option.Some(glyph_bmps.len() as% i32));
+    }
+    let sd_mq_bytes = sd_enc.flush();
+
+    let mut sd_body = vec.Vec::<u8>.new();
+    write_u16_be(&mut sd_body, 0); // sd_huff=0, sd_refagg=0, sd_template=0
+    for i in 0..4usize {
+        sd_body.push(atx[i] as% u8);
+        sd_body.push(aty[i] as% u8);
+    }
+    write_u32_be(&mut sd_body, glyph_bmps.len() as% u32);
+    write_u32_be(&mut sd_body, glyph_bmps.len() as% u32);
+    sd_body.extend_from_slice(sd_mq_bytes.as_slice());
+
+    let mut globals = vec.Vec::<u8>.new();
+    let empty_refs: [u32; 0] = [];
+    write_segment_header(&mut globals, 0, 0, &empty_refs, 0, sd_body.len() as% u32);
+    globals.extend_from_slice(sd_body.as_slice());
+
+    // 2. Sort placements by (y, x) and encode Immediate Text Region (segment 2).
+    let mut sorted = vec.Vec::<GlyphPlacement>.new();
+    sorted.extend_from_slice(placements);
+    slice.sort_by(
+        sorted.as_mut_slice(),
+        fn(a: &GlyphPlacement, b: &GlyphPlacement) -> bool {
+            return a.y < b.y || (a.y == b.y && a.x < b.x);
+        },
+    );
+    let plen = sorted.len();
+
+    let code_len = ceil_log2(glyph_bmps.len());
+    let mut iaid_ctxs = vec.Vec.filled(1 << (code_len as usize), 0u8);
+    let mut iadt = intcoder.IntCtx.new();
+    let mut iafs = intcoder.IntCtx.new();
+    let mut iads = intcoder.IntCtx.new();
+    let mut tr_enc = mq.MqEncoder.new();
+
+    if plen > 0 {
+        let mut strip_t: i32 = 0;
+        let mut first_s: i32 = 0;
+        intcoder.encode_int(&mut tr_enc, &mut iadt, Option.Some(0)); // dt0 = 0 => initial strip_t = 0
+
+        let mut i: usize = 0;
+        while i < plen {
+            let cur_y = sorted[i].y;
+            let dt = cur_y - strip_t;
+            intcoder.encode_int(&mut tr_enc, &mut iadt, Option.Some(dt));
+            strip_t = cur_y;
+
+            let first_x = sorted[i].x;
+            intcoder.encode_int(&mut tr_enc, &mut iafs, Option.Some(first_x - first_s));
+            first_s = first_x;
+            let mut cur_s = first_x;
+
+            let sym0 = sorted[i].sym_id;
+            intcoder.encode_iaid(&mut tr_enc, iaid_ctxs.as_mut_slice(), code_len, sym0);
+            cur_s = cur_s + (glyphs[sym0 as usize].width as% i32) - 1;
+            i = i + 1;
+
+            while i < plen && sorted[i].y == cur_y {
+                let next_x = sorted[i].x;
+                intcoder.encode_int(&mut tr_enc, &mut iads, Option.Some(next_x - cur_s));
+                cur_s = next_x;
+                let sym_k = sorted[i].sym_id;
+                intcoder.encode_iaid(&mut tr_enc, iaid_ctxs.as_mut_slice(), code_len, sym_k);
+                cur_s = cur_s + (glyphs[sym_k as usize].width as% i32) - 1;
+                i = i + 1;
+            }
+
+            if i < plen {
+                intcoder.encode_int(&mut tr_enc, &mut iads, Option.None);
+            }
+        }
+    }
+    let tr_mq_bytes = tr_enc.flush();
+
+    let mut tr_body = vec.Vec::<u8>.new();
+    write_region_info(&mut tr_body, width, height, 0, 0, 0); // OR
+    // sb_huff=0, sb_refine=0, log_sb_strips=0, ref_corner=TOPLEFT (1 << 4 = 0x10), transposed=0, sb_comb_op=0, sb_def_pixel=0
+    write_u16_be(&mut tr_body, 0x0010);
+    write_u32_be(&mut tr_body, plen as% u32);
+    tr_body.extend_from_slice(tr_mq_bytes.as_slice());
+
+    let mut page_stream = vec.Vec::<u8>.new();
+    write_page_info_segment(&mut page_stream, 1, width, height);
+    let tr_refs: [u32; 1] = [0];
+    write_segment_header(&mut page_stream, 2, 6, &tr_refs, 1, tr_body.len() as% u32);
+    page_stream.extend_from_slice(tr_body.as_slice());
+    write_end_segments(&mut page_stream, 3, 4);
+
+    return Result.Ok((globals, page_stream));
+}
+
+fn make_pattern_bitmap(w: u32, h: u32, pat: u8) -> Bitmap {
+    let mut bmp = Bitmap.new_filled(w, h, 0).unwrap();
+    for y in 0..h {
+        for x in 0..w {
+            let mut v: u8 = 0;
+            if pat == 0 {
+                if ((x + y) & 1) == 0 {
+                    v = 1;
+                }
+            } else if pat == 1 {
+                if (x % 5) == 0 || (y % 4) == 0 {
+                    v = 1;
+                }
+            } else {
+                if (x * 3 + y * 5) % 11 < 4 {
+                    v = 1;
+                }
+            }
+            if v != 0 {
+                bmp.set_pixel(x as% i32, y as% i32, 1);
+            }
+        }
+    }
+    return bmp;
+}
+
+test fn mmr_generic_region_roundtrips() {
+    let empty_u8: [u8; 0] = [];
+    let widths: [u32; 4] = [1, 7, 16, 37];
+    let height = 14u32;
+    for i in 0..widths.len() {
+        let w = widths[i];
+        let bmp = make_pattern_bitmap(w, height, (i % 3) as% u8);
+        let enc = encode_generic_mmr(bmp.data.as_slice(), w, height).unwrap();
+        let dec = decode_bitmap(enc.as_slice(), &empty_u8).unwrap();
+        debug.assert(dec.width == w && dec.height == height, "MMR dimensions");
+        debug.assert(dec.data.as_slice().eq(bmp.data.as_slice()), "MMR roundtrip pixels");
+    }
+}
+
+test fn mq_generic_region_templates_and_comb_ops() {
+    let empty_u8: [u8; 0] = [];
+    let w = 29u32;
+    let h = 19u32;
+    let bmp = make_pattern_bitmap(w, h, 1);
+    for tmpl in 0..4u8 {
+        let enc = encode_generic_mq(bmp.data.as_slice(), w, h, tmpl).unwrap();
+        let dec = decode_bitmap(enc.as_slice(), &empty_u8).unwrap();
+        debug.assert(dec.width == w && dec.height == h, "MQ generic dims");
+        debug.assert(dec.data.as_slice().eq(bmp.data.as_slice()), "MQ generic template roundtrip");
+    }
+
+    // Test combination operators OR (0), XOR (2), REPLACE (4) in a multi-region page.
+    let mut r1_bmp = Bitmap.new_filled(8, 4, 0).unwrap();
+    for x in 0..4i32 {
+        for y in 0..4i32 {
+            r1_bmp.set_pixel(x, y, 1); // left half black: 0xF0 per row
+        }
+    }
+    let mut r2_bmp = Bitmap.new_filled(8, 4, 0).unwrap();
+    for x in 2..6i32 {
+        for y in 0..4i32 {
+            r2_bmp.set_pixel(x, y, 1); // middle 4 bits black: 0x3C per row
+        }
+    }
+
+    let r1_mmr = fax.encode_g4(r1_bmp.data.as_slice(), 8, 4, true).unwrap();
+    let r2_mmr = fax.encode_g4(r2_bmp.data.as_slice(), 8, 4, true).unwrap();
+
+    let ops: [u8; 3] = [0, 2, 4];
+    let expected_bytes: [u8; 3] = [0xFC, 0xCC, 0x3C];
+    for oi in 0..ops.len() {
+        let op = ops[oi];
+        let mut s = vec.Vec::<u8>.new();
+        write_page_info_segment(&mut s, 0, 8, 4);
+
+        let empty_refs: [u32; 0] = [];
+        let mut b1 = vec.Vec::<u8>.new();
+        write_region_info(&mut b1, 8, 4, 0, 0, 4);
+        b1.push(1);
+        b1.extend_from_slice(r1_mmr.as_slice());
+        write_segment_header(&mut s, 1, 38, &empty_refs, 1, b1.len() as% u32);
+        s.extend_from_slice(b1.as_slice());
+
+        let mut b2 = vec.Vec::<u8>.new();
+        write_region_info(&mut b2, 8, 4, 0, 0, op);
+        b2.push(1);
+        b2.extend_from_slice(r2_mmr.as_slice());
+        write_segment_header(&mut s, 2, 38, &empty_refs, 1, b2.len() as% u32);
+        s.extend_from_slice(b2.as_slice());
+        write_end_segments(&mut s, 3, 4);
+
+        let dec = decode_bitmap(s.as_slice(), &empty_u8).unwrap();
+        for row in 0..4usize {
+            debug.assert(dec.data[row] == expected_bytes[oi], "comb_op pixel result");
+        }
+    }
+}
+
+fn make_glyph(w: u32, h: u32, kind: u8) -> GlyphDef {
+    let mut px = vec.Vec::<u8>.new();
+    for y in 0..h {
+        for x in 0..w {
+            let mut v: u8 = 0;
+            if kind == 0 {
+                if x == 0 || x == w - 1 || y == 0 || y == h - 1 {
+                    v = 1;
+                }
+            } else if kind == 1 {
+                if x == y || x + y == w - 1 {
+                    v = 1;
+                }
+            } else {
+                if y == h / 2 || x == w / 2 {
+                    v = 1;
+                }
+            }
+            px.push(v);
+        }
+    }
+    return GlyphDef.{ width: w, height: h, pixels: px };
+}
+
+test fn text_page_encode_and_pdf_decode_roundtrip() {
+    let mut glyphs = vec.Vec::<GlyphDef>.new();
+    glyphs.push(make_glyph(6, 8, 0));
+    glyphs.push(make_glyph(5, 5, 1));
+    glyphs.push(make_glyph(7, 8, 2));
+
+    let placements: [GlyphPlacement; 4] = [
+        GlyphPlacement.{ sym_id: 0, x: 2, y: 3 },
+        GlyphPlacement.{ sym_id: 2, x: 12, y: 3 },
+        GlyphPlacement.{ sym_id: 1, x: 5, y: 15 },
+        GlyphPlacement.{ sym_id: 0, x: 20, y: 14 },
+    ];
+
+    let w = 32u32;
+    let h = 26u32;
+    let (globals, page_stream) = encode_text_page(w, h, glyphs.as_slice(), &placements).unwrap();
+
+    let dec = decode_bitmap(page_stream.as_slice(), globals.as_slice()).unwrap();
+    debug.assert(dec.width == w && dec.height == h, "text page dims");
+
+    let mut expected = Bitmap.new_filled(w, h, 0).unwrap();
+    for p in &placements {
+        let gbmp = glyph_to_bitmap(&glyphs[p.sym_id as usize]).unwrap();
+        composite_bitmap(&mut expected, &gbmp, p.x, p.y, 0);
+    }
+    debug.assert(dec.data.as_slice().eq(expected.data.as_slice()), "text page bitmap match");
+
+    let pdf_bytes = decode_pdf(page_stream.as_slice(), globals.as_slice()).unwrap();
+    debug.assert(pdf_bytes.len() == dec.data.len(), "PDF byte count");
+    for i in 0..pdf_bytes.len() {
+        debug.assert(pdf_bytes[i] == (dec.data[i] ^ 0xFF), "PDF polarity XOR 0xFF");
+    }
+}
+
+test fn generic_refinement_region_roundtrip() {
+    let w = 16u32;
+    let h = 12u32;
+    let ref_bmp = make_pattern_bitmap(w, h, 0);
+    let mut target_bmp = ref_bmp.clone_bmp();
+    // Flip a few pixels so refinement actually encodes differences.
+    target_bmp.set_pixel(3, 4, target_bmp.get_pixel(3, 4) ^ 1);
+    target_bmp.set_pixel(10, 7, target_bmp.get_pixel(10, 7) ^ 1);
+    target_bmp.set_pixel(14, 11, target_bmp.get_pixel(14, 11) ^ 1);
+
+    // Encode target_bmp via refinement of ref_bmp (template 0, tpgron=true).
+    let r_atx: [i8; 2] = [-1, -1];
+    let r_aty: [i8; 2] = [-1, -1];
+    let mut gr_enc = mq.MqEncoder.new();
+    let mut gr_ctxs = vec.Vec.filled(refinement_num_ctxs(0), 0u8);
+    let sltp_idx = refinement_sltp_ctx(0);
+    let mut ltp: u8 = 0;
+    for y in 0..h {
+        let yi = y as% i32;
+        // Test TPGRON active on even rows where uniform, off on odd rows.
+        let want_ltp: u8 = if (y & 1) == 0 then 1 else 0;
+        gr_enc.encode_bit(&mut gr_ctxs[sltp_idx], want_ltp ^ ltp);
+        ltp = want_ltp;
+        for x in 0..w {
+            let xi = x as% i32;
+            if ltp != 0 {
+                match ref_uniform_3x3(&ref_bmp, xi, yi) {
+                    Option.Some(v) => {
+                        if v == target_bmp.get_pixel(xi, yi) {
+                            continue;
+                        }
+                    }
+                    Option.None => {}
+                }
+            }
+            let cx = refinement_context(&target_bmp, &ref_bmp, xi, yi, xi, yi, 0, &r_atx, &r_aty);
+            gr_enc.encode_bit(&mut gr_ctxs[cx], target_bmp.get_pixel(xi, yi));
+        }
+    }
+    let gr_mq = gr_enc.flush();
+
+    // Build stream: Page Info (seg 0), Intermediate Generic MMR ref_bmp (seg 1, type 36),
+    // Immediate Refinement Region (seg 2, type 42 referring to seg 1), EndPage (3), EOF (4).
+    let ref_mmr = fax.encode_g4(ref_bmp.data.as_slice(), w, h, true).unwrap();
+    let mut s = vec.Vec::<u8>.new();
+    write_page_info_segment(&mut s, 0, w, h);
+
+    let empty_refs: [u32; 0] = [];
+    let mut b1 = vec.Vec::<u8>.new();
+    write_region_info(&mut b1, w, h, 0, 0, 4);
+    b1.push(1);
+    b1.extend_from_slice(ref_mmr.as_slice());
+    write_segment_header(&mut s, 1, 36, &empty_refs, 1, b1.len() as% u32);
+    s.extend_from_slice(b1.as_slice());
+
+    let mut b2 = vec.Vec::<u8>.new();
+    write_region_info(&mut b2, w, h, 0, 0, 4);
+    b2.extend_from_slice(&[2u8, r_atx[0] as% u8, r_aty[0] as% u8, r_atx[1] as% u8, r_aty[1] as% u8]); // template=0, TPGRON=1
+    b2.extend_from_slice(gr_mq.as_slice());
+    let refs2: [u32; 1] = [1];
+    write_segment_header(&mut s, 2, 42, &refs2, 1, b2.len() as% u32);
+    s.extend_from_slice(b2.as_slice());
+    write_end_segments(&mut s, 3, 4);
+
+    let empty_u8: [u8; 0] = [];
+    let dec = decode_bitmap(s.as_slice(), &empty_u8).unwrap();
+    debug.assert(dec.data.as_slice().eq(target_bmp.data.as_slice()), "refinement roundtrip");
+}
+
+test fn standalone_header_and_error_paths() {
+    let empty_u8: [u8; 0] = [];
+    let w = 10u32;
+    let h = 6u32;
+    let bmp = make_pattern_bitmap(w, h, 2);
+    let body = encode_generic_mq(bmp.data.as_slice(), w, h, 1).unwrap();
+
+    // Prepend 13-byte standalone .jb2 file header (sequential=1, known num_pages=1).
+    let mut jb2 = vec.Vec::<u8>.new();
+    let magic: [u8; 8] = [0x97, 0x4A, 0x42, 0x32, 0x0D, 0x0A, 0x1A, 0x0A];
+    jb2.extend_from_slice(&magic);
+    jb2.push(0x01); // sequential, known pages
+    write_u32_be(&mut jb2, 1);
+    jb2.extend_from_slice(body.as_slice());
+    let dec = decode_bitmap(jb2.as_slice(), &empty_u8).unwrap();
+    debug.assert(dec.data.as_slice().eq(bmp.data.as_slice()), "standalone .jb2 roundtrip");
+
+    // Truncated stream -> UnexpectedEof
+    debug.assert(
+        match decode_bitmap(&empty_u8, &empty_u8) {
+            Result.Err(Jbig2Error.UnexpectedEof) => true,
+            _ => false,
+        },
+        "empty input -> UnexpectedEof",
+    );
+    debug.assert(
+        match decode_bitmap(&body[0..10usize], &empty_u8) {
+            Result.Err(Jbig2Error.UnexpectedEof) => true,
+            _ => false,
+        },
+        "truncated segment -> UnexpectedEof",
+    );
+
+    // Invalid .jb2 file header
+    let bad_hdr: [u8; 9] = [0x97, 0x4A, 0x42, 0x32, 0x00, 0x00, 0x00, 0x00, 0x01];
+    debug.assert(
+        match decode_bitmap(&bad_hdr, &empty_u8) {
+            Result.Err(Jbig2Error.InvalidHeader) => true,
+            _ => false,
+        },
+        "bad magic -> InvalidHeader",
+    );
+
+    // Invalid segment header (short_cnt == 5)
+    let mut bad_seg = vec.Vec::<u8>.new();
+    write_u32_be(&mut bad_seg, 0);
+    bad_seg.extend_from_slice(&[48u8, 0xA0, 0]); // short_cnt = 5 (invalid)
+    write_u32_be(&mut bad_seg, 0);
+    debug.assert(
+        match decode_bitmap(bad_seg.as_slice(), &empty_u8) {
+            Result.Err(Jbig2Error.InvalidSegment) => true,
+            _ => false,
+        },
+        "invalid ref count -> InvalidSegment",
+    );
+
+    // Unsupported segment (type 20 = Halftone region)
+    let mut unsup = vec.Vec::<u8>.new();
+    write_page_info_segment(&mut unsup, 0, 8, 8);
+    let empty_refs: [u32; 0] = [];
+    write_segment_header(&mut unsup, 1, 20, &empty_refs, 1, 0);
+    debug.assert(
+        match decode_bitmap(unsup.as_slice(), &empty_u8) {
+            Result.Err(Jbig2Error.UnsupportedSegment) => true,
+            _ => false,
+        },
+        "halftone segment -> UnsupportedSegment",
+    );
+
+    // Oversized dimensions -> DimensionsExceeded
+    let mut big = vec.Vec::<u8>.new();
+    write_page_info_segment(&mut big, 0, 65536, 65536);
+    debug.assert(
+        match decode_bitmap(big.as_slice(), &empty_u8) {
+            Result.Err(Jbig2Error.DimensionsExceeded) => true,
+            _ => false,
+        },
+        "oversized page -> DimensionsExceeded",
+    );
+}
+
+test fn advanced_segments_and_edge_cases() {
+    let empty_u8: [u8; 0] = [];
+    let empty_refs: [u32; 0] = [];
+
+    // 1. Unknown page height (0xFFFFFFFF) + unknown generic region length (0xFFFFFFFF with 0xFF 0xAC) + End of Stripe (50).
+    let w = 12u32;
+    let h = 10u32;
+    let bmp = make_pattern_bitmap(w, h, 0);
+    let atx: [i8; 4] = [2, 0, 0, 0];
+    let aty: [i8; 4] = [-1, 0, 0, 0];
+    let mut enc = mq.MqEncoder.new();
+    let mut ctxs = vec.Vec.filled(generic_num_ctxs(2), 0u8);
+    encode_generic_mq_region(&mut enc, ctxs.as_mut_slice(), &bmp, 2, true, &atx, &aty);
+    let mq_bytes = enc.flush();
+
+    let mut s = vec.Vec::<u8>.new();
+    // Page Info with height = 0xFFFFFFFF and striping flag
+    write_segment_header(&mut s, 0, 48, &empty_refs, 1, 19);
+    write_u32_be(&mut s, w);
+    write_u32_be(&mut s, 0xFFFFFFFF);
+    write_u32_be(&mut s, 0);
+    write_u32_be(&mut s, 0);
+    s.push(0);
+    write_u16_be(&mut s, 0x800A);
+
+    // Immediate Generic Region (38) with data_len = 0xFFFFFFFF and reg_h = 0xFFFFFFFF
+    write_segment_header(&mut s, 1, 38, &empty_refs, 1, 0xFFFFFFFF);
+    write_region_info(&mut s, w, 0xFFFFFFFF, 0, 0, 4);
+    s.extend_from_slice(&[(2u8 << 1) | 8, atx[0] as% u8, aty[0] as% u8]); // template 2, TPGDON=1
+    s.extend_from_slice(mq_bytes.as_slice());
+    s.push(0xFF);
+    s.push(0xAC);
+    write_u32_be(&mut s, h); // actual row count
+
+    // End of Stripe (50) for y = 9
+    write_segment_header(&mut s, 2, 50, &empty_refs, 1, 4);
+    write_u32_be(&mut s, h - 1);
+    write_end_segments(&mut s, 3, 4);
+
+    let dec1 = decode_bitmap(s.as_slice(), &empty_u8).unwrap();
+    debug.assert(dec1.width == w && dec1.height == h, "unknown height + stripe dims");
+    debug.assert(dec1.data.as_slice().eq(bmp.data.as_slice()), "unknown seg len + 0xFF 0xAC pixels");
+
+    // 2. Random-access .jb2 file (fh_flags = 0x00: random-access, known pages=1).
+    let mut ra = vec.Vec::<u8>.new();
+    let magic: [u8; 8] = [0x97, 0x4A, 0x42, 0x32, 0x0D, 0x0A, 0x1A, 0x0A];
+    ra.extend_from_slice(&magic);
+    ra.push(0x00); // random-access, known pages
+    write_u32_be(&mut ra, 1);
+
+    let mut body1 = vec.Vec::<u8>.new();
+    write_region_info(&mut body1, w, h, 0, 0, 4);
+    body1.push(1); // MMR
+    let mmr = fax.encode_g4(bmp.data.as_slice(), w, h, true).unwrap();
+    body1.extend_from_slice(mmr.as_slice());
+
+    // All headers first
+    write_segment_header(&mut ra, 0, 48, &empty_refs, 1, 19);
+    write_segment_header(&mut ra, 1, 38, &empty_refs, 1, body1.len() as% u32);
+    write_end_segments(&mut ra, 2, 3);
+    // Then all data bodies (Page Info body, Generic body)
+    write_u32_be(&mut ra, w);
+    write_u32_be(&mut ra, h);
+    write_u32_be(&mut ra, 0);
+    write_u32_be(&mut ra, 0);
+    ra.push(0);
+    write_u16_be(&mut ra, 0);
+    ra.extend_from_slice(body1.as_slice());
+    let dec2 = decode_bitmap(ra.as_slice(), &empty_u8).unwrap();
+    debug.assert(dec2.data.as_slice().eq(bmp.data.as_slice()), "random-access .jb2 roundtrip");
+
+    // 3. Generic refinement template 1 directly on page bitmap (refs = []).
+    let mut target = bmp.clone_bmp();
+    target.set_pixel(1, 2, target.get_pixel(1, 2) ^ 1);
+    target.set_pixel(8, 9, target.get_pixel(8, 9) ^ 1);
+    let mut gr_enc = mq.MqEncoder.new();
+    let mut gr_ctxs = vec.Vec.filled(refinement_num_ctxs(1), 0u8);
+    let dummy_at: [i8; 2] = [0, 0];
+    for y in 0..h {
+        let yi = y as% i32;
+        for x in 0..w {
+            let xi = x as% i32;
+            let cx = refinement_context(&target, &bmp, xi, yi, xi, yi, 1, &dummy_at, &dummy_at);
+            gr_enc.encode_bit(&mut gr_ctxs[cx], target.get_pixel(xi, yi));
+        }
+    }
+    let gr_mq = gr_enc.flush();
+
+    let mut rs = vec.Vec::<u8>.new();
+    write_page_info_segment(&mut rs, 0, w, h);
+    write_segment_header(&mut rs, 1, 38, &empty_refs, 1, body1.len() as% u32);
+    rs.extend_from_slice(body1.as_slice());
+    let mut gr_body = vec.Vec::<u8>.new();
+    write_region_info(&mut gr_body, w, h, 0, 0, 4); // REPLACE
+    gr_body.push(1);                                // template=1, TPGRON=0
+    gr_body.extend_from_slice(gr_mq.as_slice());
+    write_segment_header(&mut rs, 2, 42, &empty_refs, 1, gr_body.len() as% u32);
+    rs.extend_from_slice(gr_body.as_slice());
+    write_end_segments(&mut rs, 3, 4);
+    let dec3 = decode_bitmap(rs.as_slice(), &empty_u8).unwrap();
+    debug.assert(dec3.data.as_slice().eq(target.data.as_slice()), "refinement template 1 on page");
+
+    // 4. Empty text placements (0 instances) should produce blank page cleanly.
+    let g = make_glyph(4, 4, 0);
+    let gs: [GlyphDef; 1] = [g];
+    let no_pl: [GlyphPlacement; 0] = [];
+    let (g_bytes, p_bytes) = encode_text_page(16, 16, &gs, &no_pl).unwrap();
+    let dec4 = decode_bitmap(p_bytes.as_slice(), g_bytes.as_slice()).unwrap();
+    let blank = Bitmap.new_filled(16, 16, 0).unwrap();
+    debug.assert(dec4.data.as_slice().eq(blank.data.as_slice()), "0-instance text page");
+}
+
+fn default_generic_at(template: u8) -> ([i8; 4], [i8; 4]) {
+    if template == 0 {
+        let ax: [i8; 4] = [3, -3, 2, -2];
+        let ay: [i8; 4] = [-1, -1, -2, -2];
+        return (ax, ay);
+    }
+    if template == 1 {
+        let ax: [i8; 4] = [3, 0, 0, 0];
+        let ay: [i8; 4] = [-1, 0, 0, 0];
+        return (ax, ay);
+    }
+    let ax: [i8; 4] = [2, 0, 0, 0];
+    let ay: [i8; 4] = [-1, 0, 0, 0];
+    return (ax, ay);
+}
+
+fn ref_encode_generic_mq_region(
+    bmp: &Bitmap,
+    template: u8,
+    tpgdon: bool,
+    atx: &[i8],
+    aty: &[i8],
+) -> vec.Vec<u8> {
+    let mut enc = mq.MqEncoder.new();
+    let mut ctxs = vec.Vec.filled(generic_num_ctxs(template), 0u8);
+    let sltp_idx = generic_sltp_ctx(template);
+    let mut ltp: u8 = 0;
+    for y in 0..bmp.height {
+        if tpgdon {
+            let mut same = true;
+            if y == 0 {
+                for b in &bmp.data.as_slice()[0..bmp.stride] {
+                    if *b != 0 {
+                        same = false;
+                        break;
+                    }
+                }
+            } else {
+                let cur_off = (y as usize) * bmp.stride;
+                let prev_off = ((y - 1) as usize) * bmp.stride;
+                let data = bmp.data.as_slice();
+                same = data[cur_off..cur_off + bmp.stride].eq(&data[prev_off..prev_off + bmp.stride]);
+            }
+            let same_bit: u8 = if same then 1 else 0;
+            enc.encode_bit(&mut ctxs[sltp_idx], same_bit ^ ltp);
+            ltp = same_bit;
+        }
+        if ltp == 0 {
+            let yi = y as% i32;
+            encode_generic_row_range(&mut enc, ctxs.as_mut_slice(), bmp, 0, bmp.width, yi, template, atx, aty);
+        }
+    }
+    return enc.flush();
+}
+
+fn ref_decode_generic_mq_region(
+    mq_bytes: &[u8],
+    w: u32,
+    h: u32,
+    template: u8,
+    tpgdon: bool,
+    atx: &[i8],
+    aty: &[i8],
+) -> Bitmap {
+    let mut dec = mq.MqDecoder.new(mq_bytes);
+    let mut ctxs = vec.Vec.filled(generic_num_ctxs(template), 0u8);
+    let mut bmp = Bitmap.new_filled(w, h, 0).unwrap();
+    let sltp_idx = generic_sltp_ctx(template);
+    let mut ltp: u8 = 0;
+    for y in 0..h {
+        if tpgdon {
+            let sltp_bit = dec.decode_bit(&mut ctxs[sltp_idx]);
+            ltp = ltp ^ sltp_bit;
+        }
+        if ltp != 0 {
+            if y > 0 {
+                bmp.copy_row(y, y - 1);
+            }
+        } else {
+            let yi = y as% i32;
+            decode_generic_row_range(&mut dec, ctxs.as_mut_slice(), &mut bmp, 0, w, yi, template, atx, aty);
+        }
+    }
+    return bmp;
+}
+
+test fn sliding_window_generic_context_matches_reference() {
+    let widths: [u32; 10] = [1, 3, 7, 8, 9, 15, 16, 17, 37, 64];
+    let heights: [u32; 10] = [1, 2, 3, 2, 4, 5, 3, 6, 20, 32];
+    let pats: [u8; 2] = [2, 1];
+    let tpgdons: [bool; 2] = [false, true];
+
+    for di in 0..widths.len() {
+        let w = widths[di];
+        let h = heights[di];
+        for pi in 0..pats.len() {
+            let bmp = make_pattern_bitmap(w, h, pats[pi]);
+            for tpgdon_ref in &tpgdons {
+                let tpgdon = *tpgdon_ref;
+                for tmpl in 0..4u8 {
+                    let (atx, aty) = default_generic_at(tmpl);
+
+                    let mut fast_enc = mq.MqEncoder.new();
+                    let mut fast_enc_ctxs = vec.Vec.filled(generic_num_ctxs(tmpl), 0u8);
+                    encode_generic_mq_region(
+                        &mut fast_enc,
+                        fast_enc_ctxs.as_mut_slice(),
+                        &bmp,
+                        tmpl,
+                        tpgdon,
+                        &atx,
+                        &aty,
+                    );
+                    let fast_bytes = fast_enc.flush();
+                    let ref_bytes = ref_encode_generic_mq_region(&bmp, tmpl, tpgdon, &atx, &aty);
+                    debug.assert(
+                        fast_bytes.as_slice().eq(ref_bytes.as_slice()),
+                        "fast vs reference encoded MQ bytes",
+                    );
+
+                    let mut fast_dec = mq.MqDecoder.new(fast_bytes.as_slice());
+                    let mut fast_dec_ctxs = vec.Vec.filled(generic_num_ctxs(tmpl), 0u8);
+                    let fast_bmp = decode_generic_mq_region(
+                        &mut fast_dec,
+                        fast_dec_ctxs.as_mut_slice(),
+                        w,
+                        h,
+                        tmpl,
+                        tpgdon,
+                        &atx,
+                        &aty,
+                    ).unwrap();
+                    let ref_bmp = ref_decode_generic_mq_region(
+                        ref_bytes.as_slice(),
+                        w,
+                        h,
+                        tmpl,
+                        tpgdon,
+                        &atx,
+                        &aty,
+                    );
+                    debug.assert(
+                        fast_bmp.data.as_slice().eq(ref_bmp.data.as_slice()),
+                        "fast vs reference decoded bitmap",
+                    );
+                    debug.assert(
+                        fast_bmp.data.as_slice().eq(bmp.data.as_slice()),
+                        "fast decoded bitmap matches original",
+                    );
+                }
+            }
+        }
+    }
+}
+
+test fn jbig2_refinement_offset_aggregate_and_dos_guards() {
+    let empty_u8: [u8; 0] = [];
+    let empty_refs: [u32; 0] = [];
+
+    // 1. Refinement region with non-zero (info.x, info.y) referencing stored region at non-zero (stored.x, stored.y).
+    let ref_w = 16u32;
+    let ref_h = 16u32;
+    let ref_bmp = make_pattern_bitmap(ref_w, ref_h, 0);
+    let ref_x = 4u32;
+    let ref_y = 2u32;
+    let reg_x = 8u32;
+    let reg_y = 5u32;
+    let reg_w = 8u32;
+    let reg_h = 8u32;
+    // Target equals slice of ref_bmp starting at (reg_x - ref_x, reg_y - ref_y) = (4, 3), with 1 flipped pixel.
+    let mut target = Bitmap.new_filled(reg_w, reg_h, 0).unwrap();
+    for y in 0..reg_h {
+        for x in 0..reg_w {
+            let v = ref_bmp.get_pixel((x + reg_x - ref_x) as% i32, (y + reg_y - ref_y) as% i32);
+            if v != 0 {
+                target.set_pixel(x as% i32, y as% i32, 1);
+            }
+        }
+    }
+    target.set_pixel(2, 3, target.get_pixel(2, 3) ^ 1);
+
+    let dx_off = (ref_x as i64) - (reg_x as i64);
+    let dy_off = (ref_y as i64) - (reg_y as i64);
+    let r_atx: [i8; 2] = [-1, -1];
+    let r_aty: [i8; 2] = [-1, -1];
+    let mut gr_enc = mq.MqEncoder.new();
+    let mut gr_ctxs = vec.Vec.filled(refinement_num_ctxs(0), 0u8);
+    for y in 0..reg_h {
+        let yi = y as% i32;
+        let ry = ((y as i64) - dy_off) as% i32;
+        for x in 0..reg_w {
+            let xi = x as% i32;
+            let rx = ((x as i64) - dx_off) as% i32;
+            let cx = refinement_context(&target, &ref_bmp, xi, yi, rx, ry, 0, &r_atx, &r_aty);
+            gr_enc.encode_bit(&mut gr_ctxs[cx], target.get_pixel(xi, yi));
+        }
+    }
+    let gr_mq = gr_enc.flush();
+
+    let mut s = vec.Vec::<u8>.new();
+    write_page_info_segment(&mut s, 0, 20, 16);
+    let ref_mmr = fax.encode_g4(ref_bmp.data.as_slice(), ref_w, ref_h, true).unwrap();
+    let mut b1 = vec.Vec::<u8>.new();
+    write_region_info(&mut b1, ref_w, ref_h, ref_x, ref_y, 4);
+    b1.push(1);
+    b1.extend_from_slice(ref_mmr.as_slice());
+    write_segment_header(&mut s, 1, 36, &empty_refs, 1, b1.len() as% u32);
+    s.extend_from_slice(b1.as_slice());
+
+    let mut b2 = vec.Vec::<u8>.new();
+    write_region_info(&mut b2, reg_w, reg_h, reg_x, reg_y, 4);
+    b2.extend_from_slice(&[0u8, r_atx[0] as% u8, r_aty[0] as% u8, r_atx[1] as% u8, r_aty[1] as% u8]);
+    b2.extend_from_slice(gr_mq.as_slice());
+    let refs2: [u32; 1] = [1];
+    write_segment_header(&mut s, 2, 42, &refs2, 1, b2.len() as% u32);
+    s.extend_from_slice(b2.as_slice());
+    write_end_segments(&mut s, 3, 4);
+
+    let dec = decode_bitmap(s.as_slice(), &empty_u8).unwrap();
+    let mut expected = Bitmap.new_filled(20, 16, 0).unwrap();
+    composite_bitmap(&mut expected, &target, reg_x as% i32, reg_y as% i32, 4);
+    debug.assert(dec.data.as_slice().eq(expected.data.as_slice()), "nonzero offset refinement region");
+
+    // 2. Aggregate symbol in symbol dictionary (sd_refagg = true, n_inst = 2).
+    let sym0 = glyph_to_bitmap(&make_glyph(4, 5, 0)).unwrap();
+    let mut sd_enc = mq.MqEncoder.new();
+    let mut iadh = intcoder.IntCtx.new();
+    let mut iadw = intcoder.IntCtx.new();
+    let mut iaai = intcoder.IntCtx.new();
+    let mut iaex = intcoder.IntCtx.new();
+    let mut gb_ctxs = vec.Vec.filled(generic_num_ctxs(0), 0u8);
+    let sd_atx: [i8; 4] = [3, -3, 2, -2];
+    let sd_aty: [i8; 4] = [-1, -1, -2, -2];
+    let r_at0: [i8; 2] = [-1, -1];
+    let mut agg_tr = TextRegionCtxs.new(1, true, 0); // total_syms=2 -> code_len=1, sd_ref_template=0
+
+    // Encode base symbol 0 via generic coder (n_inst invalid when sd_refagg=1? Wait: in SDREFAGG=1 all symbols encode iaai -> here first is a plain 1-inst? Actually with sd_refagg=1, first symbol can have n_inst=1 referencing an input symbol, OR put base sym0 in seg 1 and aggregate sym in seg 2!).
+    // Seg 1: sym0 via plain symbol dict (sd_refagg = false).
+    let mut sd0_enc = mq.MqEncoder.new();
+    let mut iadh0 = intcoder.IntCtx.new();
+    let mut iadw0 = intcoder.IntCtx.new();
+    let mut iaex0 = intcoder.IntCtx.new();
+    intcoder.encode_int(&mut sd0_enc, &mut iadh0, Option.Some(5));
+    intcoder.encode_int(&mut sd0_enc, &mut iadw0, Option.Some(4));
+    encode_generic_mq_region(&mut sd0_enc, gb_ctxs.as_mut_slice(), &sym0, 0, false, &sd_atx, &sd_aty);
+    intcoder.encode_int(&mut sd0_enc, &mut iadw0, Option.None);
+    intcoder.encode_int(&mut sd0_enc, &mut iaex0, Option.Some(0));
+    intcoder.encode_int(&mut sd0_enc, &mut iaex0, Option.Some(1));
+    let sd0_mq = sd0_enc.flush();
+
+    // Seg 2: aggregate symbol dict (refs=[1], sd_refagg=true, n_inst=2 placing sym0 at (0,0) and (6,0)).
+    intcoder.encode_int(&mut sd_enc, &mut iadh, Option.Some(5));        // height 5
+    intcoder.encode_int(&mut sd_enc, &mut iadw, Option.Some(10));       // width 10
+    intcoder.encode_int(&mut sd_enc, &mut iaai, Option.Some(2));        // n_inst = 2
+    intcoder.encode_int(&mut sd_enc, &mut agg_tr.iadt, Option.Some(0)); // dt0
+    intcoder.encode_int(&mut sd_enc, &mut agg_tr.iadt, Option.Some(0)); // dt
+    intcoder.encode_int(&mut sd_enc, &mut agg_tr.iafs, Option.Some(0)); // fs
+    // Instance 0: sym_id=0, iari=0
+    intcoder.encode_iaid(&mut sd_enc, agg_tr.iaid.as_mut_slice(), 1, 0);
+    intcoder.encode_int(&mut sd_enc, &mut agg_tr.iari, Option.Some(0));
+    intcoder.encode_int(&mut sd_enc, &mut agg_tr.iads, Option.Some(2)); // gap ds=2 -> x = 0 + 3 + 2 + 1? wait: (4-1)+2 +1? cur_s advances by wi-1=3, +ds(2)=5 -> wait let's just match placement!
+    intcoder.encode_iaid(&mut sd_enc, agg_tr.iaid.as_mut_slice(), 1, 0);
+    intcoder.encode_int(&mut sd_enc, &mut agg_tr.iari, Option.Some(0));
+    intcoder.encode_int(&mut sd_enc, &mut iadw, Option.None);    // end height class
+    intcoder.encode_int(&mut sd_enc, &mut iaex, Option.Some(1)); // exclude sym0 (1)
+    intcoder.encode_int(&mut sd_enc, &mut iaex, Option.Some(1)); // export agg sym (1)
+    let sd_mq = sd_enc.flush();
+
+    let mut s_agg = vec.Vec::<u8>.new();
+    write_page_info_segment(&mut s_agg, 0, 16, 8);
+    // SymDict 1
+    let mut b_sd0 = vec.Vec::<u8>.new();
+    write_u16_be(&mut b_sd0, 0x0000);
+    b_sd0.extend_from_slice(&[sd_atx[0] as% u8, sd_aty[0] as% u8, sd_atx[1] as% u8, sd_aty[1] as% u8, sd_atx[2] as% u8, sd_aty[2] as% u8, sd_atx[3] as% u8, sd_aty[3] as% u8]);
+    write_u32_be(&mut b_sd0, 1);
+    write_u32_be(&mut b_sd0, 1);
+    b_sd0.extend_from_slice(sd0_mq.as_slice());
+    write_segment_header(&mut s_agg, 1, 0, &empty_refs, 1, b_sd0.len() as% u32);
+    s_agg.extend_from_slice(b_sd0.as_slice());
+
+    // SymDict 2 (sd_refagg = 1, bit 1 = 0x0002)
+    let mut b_sd1 = vec.Vec::<u8>.new();
+    write_u16_be(&mut b_sd1, 0x0002);
+    b_sd1.extend_from_slice(&[sd_atx[0] as% u8, sd_aty[0] as% u8, sd_atx[1] as% u8, sd_aty[1] as% u8, sd_atx[2] as% u8, sd_aty[2] as% u8, sd_atx[3] as% u8, sd_aty[3] as% u8]);
+    b_sd1.extend_from_slice(&[r_at0[0] as% u8, r_at0[1] as% u8, r_at0[0] as% u8, r_at0[1] as% u8]);
+    write_u32_be(&mut b_sd1, 1);
+    write_u32_be(&mut b_sd1, 1);
+    b_sd1.extend_from_slice(sd_mq.as_slice());
+    let refs_sd: [u32; 1] = [1];
+    write_segment_header(&mut s_agg, 2, 0, &refs_sd, 1, b_sd1.len() as% u32);
+    s_agg.extend_from_slice(b_sd1.as_slice());
+
+    // Text region 3 referencing SymDict 2, drawing agg sym at (0, 0).
+    let mut tr_enc = mq.MqEncoder.new();
+    let mut tr_c = TextRegionCtxs.new(0, false, 0);
+    intcoder.encode_int(&mut tr_enc, &mut tr_c.iadt, Option.Some(0));
+    intcoder.encode_int(&mut tr_enc, &mut tr_c.iadt, Option.Some(0));
+    intcoder.encode_int(&mut tr_enc, &mut tr_c.iafs, Option.Some(0));
+    intcoder.encode_int(&mut tr_enc, &mut tr_c.iads, Option.None);
+    let tr_mq = tr_enc.flush();
+    let mut b_tr = vec.Vec::<u8>.new();
+    write_region_info(&mut b_tr, 16, 8, 0, 0, 4);
+    write_u16_be(&mut b_tr, 1 << 4); // ref_corner = 1 (TOPLEFT)
+    write_u32_be(&mut b_tr, 1);
+    b_tr.extend_from_slice(tr_mq.as_slice());
+    let refs_tr: [u32; 1] = [2];
+    write_segment_header(&mut s_agg, 3, 6, &refs_tr, 1, b_tr.len() as% u32);
+    s_agg.extend_from_slice(b_tr.as_slice());
+    write_end_segments(&mut s_agg, 4, 5);
+
+    let dec_agg = decode_bitmap(s_agg.as_slice(), &empty_u8).unwrap();
+    let mut exp_agg = Bitmap.new_filled(16, 8, 0).unwrap();
+    composite_bitmap(&mut exp_agg, &sym0, 0, 0, 0);
+    composite_bitmap(&mut exp_agg, &sym0, 5, 0, 0);
+    debug.assert(dec_agg.data.as_slice().eq(exp_agg.data.as_slice()), "aggregate symbol sd_refagg n_inst=2");
+
+    // 3. DoS guards: data_len = 0xFFFFFFFE and End-of-Stripe y = 0xFFFFFFFF return Err without trapping.
+    let mut bad_dlen = vec.Vec::<u8>.new();
+    write_segment_header(&mut bad_dlen, 0, 48, &empty_refs, 1, 0xFFFFFFFE);
+    debug.assert(
+        match decode_bitmap(bad_dlen.as_slice(), &empty_u8) {
+            Result.Err(Jbig2Error.UnexpectedEof) => true,
+            _ => false,
+        },
+        "data_len=0xFFFFFFFE returns UnexpectedEof without 32-bit overflow",
+    );
+
+    let mut bad_eos = vec.Vec::<u8>.new();
+    write_segment_header(&mut bad_eos, 0, 50, &empty_refs, 1, 4);
+    write_u32_be(&mut bad_eos, 0xFFFFFFFF);
+    debug.assert(
+        match decode_bitmap(bad_eos.as_slice(), &empty_u8) {
+            Result.Err(Jbig2Error.DimensionsExceeded) => true,
+            _ => false,
+        },
+        "End-of-Stripe y=0xFFFFFFFF returns DimensionsExceeded",
+    );
+}
+
+fn ref_composite_bitmap(dst: &mut Bitmap, src: &Bitmap, dst_x: i32, dst_y: i32, comb_op: u8) {
+    if src.width == 0 || src.height == 0 || dst.width == 0 || dst.height == 0 {
+        return;
+    }
+    let dw = dst.width as i64;
+    let dh = dst.height as i64;
+    let sw = src.width as i64;
+    let sh = src.height as i64;
+    let ox = dst_x as i64;
+    let oy = dst_y as i64;
+
+    let x0 = if ox < 0 then 0 else ox;
+    let y0 = if oy < 0 then 0 else oy;
+    let x1 = if ox + sw > dw then dw else ox + sw;
+    let y1 = if oy + sh > dh then dh else oy + sh;
+    if x0 >= x1 || y0 >= y1 {
+        return;
+    }
+    for dy in y0..y1 {
+        let sy = (dy - oy) as% i32;
+        let dy_i = dy as% i32;
+        for dx in x0..x1 {
+            let sx = (dx - ox) as% i32;
+            let dx_i = dx as% i32;
+            let sp = src.get_pixel(sx, sy);
+            let dp = dst.get_pixel(dx_i, dy_i);
+            let res = match comb_op {
+                0 => dp | sp,
+                1 => dp & sp,
+                2 => dp ^ sp,
+                3 => (dp ^ sp) ^ 1,
+                _ => sp,
+            };
+            dst.set_pixel(dx_i, dy_i, res);
+        }
+    }
+}
+
+test fn composite_bitmap_matches_bit_reference() {
+    let widths: [u32; 7] = [1, 5, 8, 13, 16, 65, 137];
+    let ops: [u8; 5] = [0, 1, 2, 3, 4];
+    let xs: [i32; 10] = [-11, -3, 0, 1, 5, 7, 8, 9, 17, 135];
+
+    for w_ref in &widths {
+        let w = *w_ref;
+        let src = make_pattern_bitmap(w, 6, 2);
+        let init_dst = make_pattern_bitmap(140, 10, 1);
+        for op_ref in &ops {
+            let op = *op_ref;
+            for ox_ref in &xs {
+                let ox = *ox_ref;
+                let mut d_fast = init_dst.clone_bmp();
+                let mut d_ref = init_dst.clone_bmp();
+                composite_bitmap(&mut d_fast, &src, ox, -1, op);
+                ref_composite_bitmap(&mut d_ref, &src, ox, -1, op);
+                debug.assert(d_fast.data.as_slice().eq(d_ref.data.as_slice()), "composite_bitmap negative-y matches bit ref");
+
+                let mut d_fast2 = init_dst.clone_bmp();
+                let mut d_ref2 = init_dst.clone_bmp();
+                composite_bitmap(&mut d_fast2, &src, ox, 3, op);
+                ref_composite_bitmap(&mut d_ref2, &src, ox, 3, op);
+                debug.assert(d_fast2.data.as_slice().eq(d_ref2.data.as_slice()), "composite_bitmap positive-y matches bit ref");
+            }
+        }
+    }
+    // Wide byte-aligned rows take the 16-byte loops of every operator.
+    let wide = make_pattern_bitmap(333, 4, 2);
+    let wide_dst = make_pattern_bitmap(400, 6, 1);
+    let wxs: [i32; 4] = [0, 8, 16, 64];
+    for op_ref in &ops {
+        for ox_ref in &wxs {
+            let mut d_fast = wide_dst.clone_bmp();
+            let mut d_ref = wide_dst.clone_bmp();
+            composite_bitmap(&mut d_fast, &wide, *ox_ref, 1, *op_ref);
+            ref_composite_bitmap(&mut d_ref, &wide, *ox_ref, 1, *op_ref);
+            debug.assert(d_fast.data.as_slice().eq(d_ref.data.as_slice()), "wide aligned composite_bitmap matches bit ref");
+        }
+    }
+}
+
+test fn refinement_fast_matches_reference() {
+    let ref_bmp = make_pattern_bitmap(40, 20, 2);
+    let atx: [i8; 2] = [-1, -1];
+    let aty: [i8; 2] = [-1, -1];
+    let widths: [u32; 5] = [1, 7, 9, 17, 35];
+    let offsets: [i64; 3] = [-3, 0, 5];
+    let tpgrons: [bool; 2] = [false, true];
+
+    for w_ref in &widths {
+        let w = *w_ref;
+        let h = 10u32;
+        let target = make_pattern_bitmap(w, h, 1);
+        for tmpl in 0..2u8 {
+            for off_ref in &offsets {
+                let dx_off = *off_ref;
+                let dy_off: i64 = if dx_off < 0 then 2 else -1;
+                for tp_ref in &tpgrons {
+                    let tpgron = *tp_ref;
+                    let mut enc = mq.MqEncoder.new();
+                    let mut enc_ctxs = vec.Vec.filled(refinement_num_ctxs(tmpl), 0u8);
+                    let sltp_idx = refinement_sltp_ctx(tmpl);
+                    let mut ltp: u8 = 0;
+                    for y in 0..h {
+                        let yi = y as% i32;
+                        let ry = ((y as i64) - dy_off) as% i32;
+                        if tpgron {
+                            let mut same: u8 = 1;
+                            for x in 0..w {
+                                let xi = x as% i32;
+                                let rx = ((x as i64) - dx_off) as% i32;
+                                match ref_uniform_3x3(&ref_bmp, rx, ry) {
+                                    Option.Some(v) => {
+                                        if v != target.get_pixel(xi, yi) {
+                                            same = 0;
+                                        }
+                                    }
+                                    Option.None => {}
+                                }
+                            }
+                            enc.encode_bit(&mut enc_ctxs[sltp_idx], same ^ ltp);
+                            ltp = same;
+                        }
+                        for x in 0..w {
+                            let xi = x as% i32;
+                            let rx = ((x as i64) - dx_off) as% i32;
+                            if ltp != 0 {
+                                match ref_uniform_3x3(&ref_bmp, rx, ry) {
+                                    Option.Some(_) => { continue; }
+                                    Option.None => {}
+                                }
+                            }
+                            let cx = refinement_context(&target, &ref_bmp, xi, yi, rx, ry, tmpl, &atx, &aty);
+                            enc.encode_bit(&mut enc_ctxs[cx], target.get_pixel(xi, yi));
+                        }
+                    }
+                    let encoded = enc.flush();
+
+                    let mut dec = mq.MqDecoder.new(encoded.as_slice());
+                    let mut dec_ctxs = vec.Vec.filled(refinement_num_ctxs(tmpl), 0u8);
+                    let got = decode_refinement_region(
+                        &mut dec,
+                        dec_ctxs.as_mut_slice(),
+                        w,
+                        h,
+                        &ref_bmp,
+                        dx_off,
+                        dy_off,
+                        tmpl,
+                        tpgron,
+                        &atx,
+                        &aty,
+                    ).unwrap();
+                    debug.assert(got.data.as_slice().eq(target.data.as_slice()), "fast refinement matches reference");
+                }
+            }
+        }
+    }
+}
+
+fn test_rand(s: &mut u64) -> u64 {
+    let mut x = *s;
+    x = x ^ (x << 13);
+    x = x ^ (x >> 7);
+    x = x ^ (x << 17);
+    *s = x;
+    return x;
+}
+
+fn test_rand_bytes(s: &mut u64, n: usize) -> vec.Vec<u8> {
+    let mut v = vec.Vec::<u8>.new();
+    for _ in 0..n {
+        // Skew toward runs so contexts reach both MPS-heavy and LPS-heavy states.
+        let r = test_rand(s);
+        v.push(if (r & 0x300) == 0 then 0xFF else (r & 0xFF) as% u8);
+    }
+    return v;
+}
+
+fn test_rand_at(s: &mut u64) -> i8 {
+    let r = test_rand(s);
+    let m = r % 5;
+    let v = (r >> 8) as% i32;
+    if m == 0 {
+        return ((v & 0xFF) - 128) as% i8;
+    } else if m == 1 {
+        return if (v & 1) == 0 then -128 else 127;
+    } else if m == 2 {
+        return ((v % 5) - 2) as% i8;
+    } else if m == 3 {
+        return ((v % 3) - 3) as% i8;
+    }
+    return ((v % 9) - 4) as% i8;
+}
+
+// Per-pixel refinement decoding with the original reference column rules: the nominal-AT
+// path clamps the column offset once, the other paths clamp per pixel.
+fn ref_decode_refinement_region(
+    mq_bytes: &[u8],
+    w: u32,
+    h: u32,
+    ref_bmp: &Bitmap,
+    dx_off: i64,
+    dy_off: i64,
+    template: u8,
+    tpgron: bool,
+    atx: &[i8],
+    aty: &[i8],
+) -> Option<Bitmap> {
+    let mut dec = mq.MqDecoder.new(mq_bytes);
+    let mut ctxs = vec.Vec.filled(refinement_num_ctxs(template), 0u8);
+    let mut cur = Bitmap.new_filled(w, h, 0).unwrap();
+    let is_fast = (template == 1 || (atx[0] == -1 && aty[0] == -1 && atx[1] == -1 && aty[1] == -1))
+        && dx_off >= -1000000
+        && dx_off <= 1000000
+        && dy_off >= -1000000
+        && dy_off <= 1000000;
+    let rx0 = clamp_ref_coord(-dx_off);
+    let sltp_idx = refinement_sltp_ctx(template);
+    let mut ltp: u8 = 0;
+    for y in 0..h {
+        if dec.is_exhausted() {
+            return Option.None;
+        }
+        if tpgron {
+            let sltp_bit = dec.decode_bit(&mut ctxs[sltp_idx]);
+            ltp = ltp ^ sltp_bit;
+        }
+        let ry = clamp_ref_coord((y as i64) - dy_off);
+        let yi = y as% i32;
+        for x in 0..w {
+            let xi = x as% i32;
+            let rx = if is_fast then rx0 + xi else clamp_ref_coord((x as i64) - dx_off);
+            if ltp != 0 {
+                match ref_uniform_3x3(ref_bmp, rx, ry) {
+                    Option.Some(v) => {
+                        if v != 0 {
+                            cur.set_pixel(xi, yi, 1);
+                        }
+                        continue;
+                    }
+                    Option.None => {}
+                }
+            }
+            let cx = refinement_context(&cur, ref_bmp, xi, yi, rx, ry, template, atx, aty);
+            if dec.decode_bit(&mut ctxs[cx]) != 0 {
+                cur.set_pixel(xi, yi, 1);
+            }
+        }
+    }
+    return Option.Some(cur);
+}
+
+test fn region_kernels_match_per_pixel_reference_on_random_data() {
+    let mut s: u64 = 0x9E3779B97F4A7C15;
+    // Generic regions: every template, nominal and random AT pixels (non-causal ones
+    // included), widths around byte boundaries.
+    let widths: [u32; 9] = [1, 2, 7, 8, 9, 31, 33, 64, 141];
+    for wi in 0..9usize {
+        let w = widths[wi];
+        for template in 0..4u8 {
+            for round in 0..4u32 {
+                let h = 1 + ((test_rand(&mut s) % 23) as% u32);
+                let mut atx: [i8; 4] = [3, -3, 2, -2];
+                let mut aty: [i8; 4] = [-1, -1, -2, -2];
+                if template == 1 {
+                    atx[0] = 3;
+                } else if template >= 2 {
+                    atx[0] = 2;
+                }
+                if round > 0 {
+                    for i in 0..4usize {
+                        atx[i] = test_rand_at(&mut s);
+                        aty[i] = if round == 3 then -(((test_rand(&mut s) % 4) as% i8)) else test_rand_at(&mut s);
+                    }
+                }
+                let tpgdon = (round & 1) == 0;
+                let bytes = test_rand_bytes(&mut s, 24 + ((w * h) as usize) / 6);
+                let want = ref_decode_generic_mq_region(bytes.as_slice(), w, h, template, tpgdon, &atx, &aty);
+                let mut dec = mq.MqDecoder.new(bytes.as_slice());
+                let mut ctxs = vec.Vec.filled(generic_num_ctxs(template), 0u8);
+                let got = decode_generic_mq_region(&mut dec, ctxs.as_mut_slice(), w, h, template, tpgdon, &atx, &aty).unwrap();
+                debug.assert(got.data.as_slice().eq(want.data.as_slice()), "generic region matches per-pixel reference");
+            }
+        }
+    }
+
+    // Refinement regions: both templates, random AT, offsets that keep the reference inside,
+    // push it partly or fully outside, and hit the clamped-offset paths.
+    let ref_bmp = make_pattern_bitmap(300, 14, 2);
+    let offs: [i64; 9] = [0, -3, 5, 1, -1, -260, 500, -2000000, 2000000];
+    let rwidths: [u32; 6] = [1, 7, 9, 17, 40, 290];
+    for wi in 0..6usize {
+        let w = rwidths[wi];
+        for template in 0..2u8 {
+            for oi in 0..9usize {
+                for round in 0..3u32 {
+                    let h = 1 + ((test_rand(&mut s) % 9) as% u32);
+                    let dx_off = offs[oi];
+                    let dy_off = offs[(oi + (round as usize) * 4) % 4] - 1;
+                    let mut atx: [i8; 2] = [-1, -1];
+                    let mut aty: [i8; 2] = [-1, -1];
+                    if round > 0 {
+                        for i in 0..2usize {
+                            atx[i] = test_rand_at(&mut s);
+                            aty[i] = test_rand_at(&mut s);
+                        }
+                    }
+                    let tpgron = round != 1;
+                    let bytes = test_rand_bytes(&mut s, 24 + ((w * h) as usize) / 6);
+                    let want = ref_decode_refinement_region(bytes.as_slice(), w, h, &ref_bmp, dx_off, dy_off, template, tpgron, &atx, &aty);
+                    let mut dec = mq.MqDecoder.new(bytes.as_slice());
+                    let mut ctxs = vec.Vec.filled(refinement_num_ctxs(template), 0u8);
+                    let got = decode_refinement_region(&mut dec, ctxs.as_mut_slice(), w, h, &ref_bmp, dx_off, dy_off, template, tpgron, &atx, &aty);
+                    match want {
+                        Option.Some(b) => {
+                            match got {
+                                Result.Ok(g) => {
+                                    debug.assert(g.data.as_slice().eq(b.data.as_slice()), "refinement region matches per-pixel reference");
+                                }
+                                Result.Err(_) => {
+                                    debug.assert(false, "refinement region decodes like the reference");
+                                }
+                            }
+                        }
+                        Option.None => {
+                            debug.assert(got.is_err(), "refinement region fails like the reference");
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// A mostly white bitmap: `density` black pixels per 1024, some short horizontal strokes, and
+// for `kind` 1 black pixels in the last column and on the 57- and 121-pixel window edges, for
+// `kind` 2 one more black pixel per row that sweeps across the row.
+fn make_sparse_bitmap(s: &mut u64, w: u32, h: u32, density: u64, kind: u32) -> Bitmap {
+    let mut bmp = Bitmap.new_filled(w, h, 0).unwrap();
+    for y in 0..h {
+        for x in 0..w {
+            let r = test_rand(s);
+            if (r & 1023) < density {
+                let len = ((r >> 20) % 6) as% u32;
+                for d in 0..(len + 1) {
+                    bmp.set_pixel((x + d) as% i32, y as% i32, 1);
+                }
+            }
+        }
+        if kind == 1 && (y % 3) == 1 {
+            bmp.set_pixel((w - 1) as% i32, y as% i32, 1);
+            bmp.set_pixel(57, y as% i32, 1);
+            bmp.set_pixel(121 + (y as% i32), y as% i32, 1);
+        }
+        if kind == 2 {
+            bmp.set_pixel(((37 + 13 * y) % w) as% i32, y as% i32, 1);
+        }
+    }
+    return bmp;
+}
+
+test fn generic_white_runs_match_reference() {
+    let mut s: u64 = 0x243F6A8885A308D3;
+    let widths: [u32; 12] = [1, 5, 57, 58, 59, 64, 120, 121, 122, 200, 333, 700];
+    let densities: [u64; 4] = [0, 1, 6, 40];
+    for wi in 0..12usize {
+        let w = widths[wi];
+        for template in 0..4u8 {
+            let (atx, aty) = default_generic_at(template);
+            for di in 0..4usize {
+                for kind in 0..3u32 {
+                    let h = if kind == 2 then 41u32 else 3 + ((test_rand(&mut s) % 9) as% u32);
+                    let bmp = make_sparse_bitmap(&mut s, w, h, densities[di], kind);
+                    let tpgdon = ((di as% u32) + kind) % 2 == 1;
+                    let bytes = ref_encode_generic_mq_region(&bmp, template, tpgdon, &atx, &aty);
+                    let mut dec = mq.MqDecoder.new(bytes.as_slice());
+                    let mut ctxs = vec.Vec.filled(generic_num_ctxs(template), 0u8);
+                    let got = decode_generic_mq_region(&mut dec, ctxs.as_mut_slice(), w, h, template, tpgdon, &atx, &aty).unwrap();
+                    debug.assert(got.data.as_slice().eq(bmp.data.as_slice()), "sparse generic region decodes to the original");
+                    // A truncated stream decodes fill bits like the per-pixel reference.
+                    let cut = &bytes.as_slice()[0..bytes.len() / 2];
+                    let want = ref_decode_generic_mq_region(cut, w, h, template, tpgdon, &atx, &aty);
+                    let mut dec2 = mq.MqDecoder.new(cut);
+                    let mut ctxs2 = vec.Vec.filled(generic_num_ctxs(template), 0u8);
+                    let got2 = decode_generic_mq_region(&mut dec2, ctxs2.as_mut_slice(), w, h, template, tpgdon, &atx, &aty).unwrap();
+                    debug.assert(got2.data.as_slice().eq(want.data.as_slice()), "truncated sparse generic region matches the reference");
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,575 @@
+// PDF 1.7 document security, encryption, permission, and structural feature inspection.
+// Pure PDF/COS processing — zero OS/IO syscalls.
+
+import chars;
+import cos.doc;
+import cos.encrypt;
+import cos.types;
+import cos.writer;
+import error;
+import std.debug;
+import std.idx;
+import std.mem;
+import std.string;
+import std.vec;
+
+pub const PERM_PRINT: u32 = 1;
+pub const PERM_MODIFY: u32 = 2;
+pub const PERM_COPY: u32 = 4;
+pub const PERM_ANNOTATE: u32 = 8;
+pub const PERM_FILL_FORMS: u32 = 16;
+pub const PERM_ACCESSIBILITY: u32 = 32;
+pub const PERM_ASSEMBLE: u32 = 64;
+pub const PERM_PRINT_HQ: u32 = 128;
+pub const PERM_ALL: u32 = 255;
+
+pub const DOC_FLAG_ENCRYPTED: u32 = 1;
+pub const DOC_FLAG_ENCRYPT_METADATA: u32 = 2;
+pub const DOC_FLAG_LINEARIZED: u32 = 4;
+pub const DOC_FLAG_ACROFORM: u32 = 8;
+pub const DOC_FLAG_XFA: u32 = 16;
+pub const DOC_FLAG_JAVASCRIPT: u32 = 32;
+
+pub struct SecurityInfo {
+    pub file_size: u32,
+    pub encrypt_v: u32,
+    pub encrypt_r: u32,
+    pub key_bits: u32,
+    pub permissions_p: i32,
+    pub perm_flags: u32,
+    pub doc_flags: u32,
+    pub pdf_version: string.String,
+    pub cipher_name: string.String,
+}
+
+fn is_pdf_delim_or_ws(b: u8) -> bool {
+    return chars.is_whitespace(b) || chars.is_delimiter(b);
+}
+
+fn has_linearized_token(pdf_bytes: &[u8]) -> bool {
+    let limit = if pdf_bytes.len() < 1024 then pdf_bytes.len() else 1024;
+    let tok = mem.str_bytes("/Linearized");
+    if limit < tok.len() {
+        return false;
+    }
+    let end = limit - tok.len() + 1;
+    for i in 0..end {
+        if pdf_bytes[i..(i + tok.len())].eq(tok) {
+            let after = i + tok.len();
+            if after == limit || is_pdf_delim_or_ws(pdf_bytes[after]) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+fn dict_get_resolved(
+    d: &mut doc.PdfDocument,
+    dict_id: idx.Id<types.ObjSlot>,
+    key: &str,
+) -> Result<Option<idx.Id<types.ObjSlot>>, error.PdfError> {
+    let Option.Some(raw) = d.store.dict_get(dict_id, key) else {
+        return Result.Ok(Option.None);
+    };
+    let rid = d.resolve_obj_id(raw)?;
+    return match d.store.get(rid) {
+        types.CosObj.Null => Result.Ok(Option.None),
+        _ => Result.Ok(Option.Some(rid)),
+    };
+}
+
+fn dict_get_int_resolved(
+    d: &mut doc.PdfDocument,
+    dict_id: idx.Id<types.ObjSlot>,
+    key: &str,
+) -> Result<Option<i64>, error.PdfError> {
+    let Option.Some(rid) = dict_get_resolved(d, dict_id, key)? else {
+        return Result.Ok(Option.None);
+    };
+    return match d.store.get(rid) {
+        types.CosObj.Int(n) => Result.Ok(Option.Some(*n)),
+        _ => Result.Ok(Option.None),
+    };
+}
+
+fn dict_get_bool_resolved(
+    d: &mut doc.PdfDocument,
+    dict_id: idx.Id<types.ObjSlot>,
+    key: &str,
+) -> Result<Option<bool>, error.PdfError> {
+    let Option.Some(rid) = dict_get_resolved(d, dict_id, key)? else {
+        return Result.Ok(Option.None);
+    };
+    return match d.store.get(rid) {
+        types.CosObj.Bool(b) => Result.Ok(Option.Some(*b)),
+        _ => Result.Ok(Option.None),
+    };
+}
+
+fn dict_get_name_resolved(
+    d: &mut doc.PdfDocument,
+    dict_id: idx.Id<types.ObjSlot>,
+    key: &str,
+) -> Result<Option<string.String>, error.PdfError> {
+    let Option.Some(rid) = dict_get_resolved(d, dict_id, key)? else {
+        return Result.Ok(Option.None);
+    };
+    return match d.store.get(rid) {
+        types.CosObj.Name(s) => Result.Ok(Option.Some(string.String.from_str(s.as_str()))),
+        _ => Result.Ok(Option.None),
+    };
+}
+
+fn decode_perm_flags(permissions_p: i32) -> u32 {
+    let p_u32 = permissions_p as% u32;
+    let mut flags: u32 = 0;
+    if (p_u32 & 0x0004) != 0 { flags = flags | PERM_PRINT; }
+    if (p_u32 & 0x0008) != 0 { flags = flags | PERM_MODIFY; }
+    if (p_u32 & 0x0010) != 0 { flags = flags | PERM_COPY; }
+    if (p_u32 & 0x0020) != 0 { flags = flags | PERM_ANNOTATE; }
+    if (p_u32 & 0x0100) != 0 { flags = flags | PERM_FILL_FORMS; }
+    if (p_u32 & 0x0200) != 0 { flags = flags | PERM_ACCESSIBILITY; }
+    if (p_u32 & 0x0400) != 0 { flags = flags | PERM_ASSEMBLE; }
+    if (p_u32 & 0x0800) != 0 { flags = flags | PERM_PRINT_HQ; }
+    return flags;
+}
+
+fn inspect_cf_cfm(
+    d: &mut doc.PdfDocument,
+    cf_id: idx.Id<types.ObjSlot>,
+    filter_name: &str,
+) -> Result<Option<string.String>, error.PdfError> {
+    if filter_name.eq("Identity") {
+        return Result.Ok(Option.None);
+    }
+    let Option.Some(sub_id) = dict_get_resolved(d, cf_id, filter_name)? else {
+        return Result.Ok(Option.None);
+    };
+    return dict_get_name_resolved(d, sub_id, "CFM");
+}
+
+fn determine_cipher_name(
+    d: &mut doc.PdfDocument,
+    enc_id: idx.Id<types.ObjSlot>,
+    encrypt_v: u32,
+    key_bits: u32,
+) -> Result<string.String, error.PdfError> {
+    let mut cfm_opt: Option<string.String> = Option.None;
+    match dict_get_resolved(d, enc_id, "CF")? {
+        Option.Some(cf_id) => {
+            match dict_get_name_resolved(d, enc_id, "StmF")? {
+                Option.Some(stmf) => {
+                    cfm_opt = inspect_cf_cfm(d, cf_id, stmf.as_str())?;
+                }
+                Option.None => {}
+            }
+            if cfm_opt.is_none() {
+                match dict_get_name_resolved(d, enc_id, "StrF")? {
+                    Option.Some(strf) => {
+                        cfm_opt = inspect_cf_cfm(d, cf_id, strf.as_str())?;
+                    }
+                    Option.None => {}
+                }
+            }
+        }
+        Option.None => {}
+    }
+
+    match cfm_opt {
+        Option.Some(cfm) => {
+            match cfm.as_str() {
+                "AESV3" => { return Result.Ok(string.String.from_str("AES-256")); }
+                "AESV2" => { return Result.Ok(string.String.from_str("AES-128")); }
+                "V2" => {
+                    return Result.Ok(string.String.from_str(if key_bits <= 40 then "RC4-40" else "RC4-128"));
+                }
+                _ => {}
+            }
+        }
+        Option.None => {}
+    }
+
+    if encrypt_v == 5 {
+        return Result.Ok(string.String.from_str("AES-256"));
+    }
+    if key_bits <= 40 {
+        return Result.Ok(string.String.from_str("RC4-40"));
+    }
+    return Result.Ok(string.String.from_str("RC4-128"));
+}
+
+rec fn action_contains_javascript(
+    d: &mut doc.PdfDocument,
+    act_raw: idx.Id<types.ObjSlot>,
+    depth: u32,
+) -> Result<bool, error.PdfError> {
+    if depth > 16 {
+        return Result.Ok(false);
+    }
+    let act_id = d.resolve_obj_id(act_raw)?;
+    if !d.store.is_dict(act_id) {
+        let mut arr_items = vec.Vec::<idx.Id<types.ObjSlot>>.new();
+        match d.store.get(act_id) {
+            types.CosObj.Array(arr) => {
+                for item in arr {
+                    arr_items.push(*item);
+                }
+            }
+            _ => { return Result.Ok(false); }
+        }
+        for item in &arr_items {
+            if action_contains_javascript(d, *item, depth + 1)? {
+                return Result.Ok(true);
+            }
+        }
+        return Result.Ok(false);
+    }
+
+    match dict_get_name_resolved(d, act_id, "S")? {
+        Option.Some(sname) => {
+            if sname.as_str().eq("JavaScript") {
+                return Result.Ok(true);
+            }
+        }
+        Option.None => {}
+    }
+    match d.store.dict_get(act_id, "Next") {
+        Option.Some(next_raw) => {
+            if action_contains_javascript(d, next_raw, depth + 1)? {
+                return Result.Ok(true);
+            }
+        }
+        Option.None => {}
+    }
+    return Result.Ok(false);
+}
+
+fn aa_dict_contains_javascript(
+    d: &mut doc.PdfDocument,
+    aa_raw: idx.Id<types.ObjSlot>,
+) -> Result<bool, error.PdfError> {
+    let aa_id = d.resolve_obj_id(aa_raw)?;
+    let mut vals = vec.Vec::<idx.Id<types.ObjSlot>>.new();
+    match d.store.get(aa_id) {
+        types.CosObj.Dict(es) => {
+            for e in es {
+                vals.push(e.val);
+            }
+        }
+        _ => { return Result.Ok(false); }
+    }
+    for val in &vals {
+        if action_contains_javascript(d, *val, 0)? {
+            return Result.Ok(true);
+        }
+    }
+    return Result.Ok(false);
+}
+
+pub fn inspect_security_from_doc(
+    d: &mut doc.PdfDocument,
+) -> Result<SecurityInfo, error.PdfError> {
+    let pdf_bytes = d.src_bytes();
+    let file_size = pdf_bytes.len() as% u32;
+    let is_linearized = has_linearized_token(pdf_bytes);
+    let mut pdf_version = f"{d.version_major}.{d.version_minor}";
+
+    let mut encrypt_v: u32 = 0;
+    let mut encrypt_r: u32 = 0;
+    let mut key_bits: u32 = 0;
+    let mut permissions_p: i32 = -1;
+    let mut perm_flags: u32 = PERM_ALL;
+    let mut doc_flags: u32 = if is_linearized then DOC_FLAG_LINEARIZED else 0;
+    let mut cipher_name = string.String.from_str("None");
+
+    match types.entries_get(d.xref_table.trailer_dict.as_slice(), "Encrypt") {
+        Option.Some(enc_raw) => {
+            let enc_id = d.resolve_obj_id(enc_raw)?;
+            let mut is_enc_dict = false;
+            match d.store.get(enc_id) {
+                types.CosObj.Dict(_) => { is_enc_dict = true; }
+                _ => {}
+            }
+            if is_enc_dict {
+                doc_flags = doc_flags | DOC_FLAG_ENCRYPTED;
+                match dict_get_int_resolved(d, enc_id, "V")? {
+                    Option.Some(v) => {
+                        if v >= 0 { encrypt_v = v as% u32; }
+                    }
+                    Option.None => {}
+                }
+                match dict_get_int_resolved(d, enc_id, "R")? {
+                    Option.Some(r) => {
+                        if r >= 0 { encrypt_r = r as% u32; }
+                    }
+                    Option.None => {}
+                }
+                match dict_get_int_resolved(d, enc_id, "Length")? {
+                    Option.Some(len_v) => {
+                        if len_v >= 0 {
+                            key_bits = len_v as% u32;
+                        }
+                    }
+                    Option.None => {
+                        key_bits = if encrypt_v == 1
+                            then 40
+                            else if encrypt_v >= 2 && encrypt_v <= 4
+                            then 128
+                            else if encrypt_v == 5
+                            then 256
+                            else 0;
+                    }
+                }
+                match dict_get_int_resolved(d, enc_id, "P")? {
+                    Option.Some(pv) => {
+                        permissions_p = pv as% i32;
+                    }
+                    Option.None => {
+                        permissions_p = -1;
+                    }
+                }
+                let enc_meta = match dict_get_bool_resolved(d, enc_id, "EncryptMetadata")? {
+                    Option.Some(b) => b,
+                    Option.None => true,
+                };
+                if enc_meta {
+                    doc_flags = doc_flags | DOC_FLAG_ENCRYPT_METADATA;
+                }
+                perm_flags = decode_perm_flags(permissions_p);
+                cipher_name = determine_cipher_name(d, enc_id, encrypt_v, key_bits)?;
+            }
+        }
+        Option.None => {}
+    }
+
+    match d.trailer_ref("Root") {
+        Option.Some(root_ref) => {
+            let cat_id = d.get_object(root_ref.num)?;
+            match dict_get_name_resolved(d, cat_id, "Version")? {
+                Option.Some(cat_ver) => {
+                    if !cat_ver.is_empty() {
+                        pdf_version = cat_ver;
+                    }
+                }
+                Option.None => {}
+            }
+
+            match dict_get_resolved(d, cat_id, "AcroForm")? {
+                Option.Some(af_id) => {
+                    doc_flags = doc_flags | DOC_FLAG_ACROFORM;
+                    if dict_get_resolved(d, af_id, "XFA")?.is_some() {
+                        doc_flags = doc_flags | DOC_FLAG_XFA;
+                    }
+                }
+                Option.None => {}
+            }
+
+            let mut has_js = false;
+            match dict_get_resolved(d, cat_id, "Names")? {
+                Option.Some(names_id) => {
+                    if dict_get_resolved(d, names_id, "JavaScript")?.is_some() {
+                        has_js = true;
+                    }
+                }
+                Option.None => {}
+            }
+            if !has_js {
+                match d.store.dict_get(cat_id, "OpenAction") {
+                    Option.Some(oa_raw) => {
+                        if action_contains_javascript(d, oa_raw, 0)? {
+                            has_js = true;
+                        }
+                    }
+                    Option.None => {}
+                }
+            }
+            if !has_js {
+                match d.store.dict_get(cat_id, "AA") {
+                    Option.Some(aa_raw) => {
+                        if aa_dict_contains_javascript(d, aa_raw)? {
+                            has_js = true;
+                        }
+                    }
+                    Option.None => {}
+                }
+            }
+            if has_js {
+                doc_flags = doc_flags | DOC_FLAG_JAVASCRIPT;
+            }
+        }
+        Option.None => {}
+    }
+
+    return Result.Ok(SecurityInfo.{
+        file_size: file_size,
+        encrypt_v: encrypt_v,
+        encrypt_r: encrypt_r,
+        key_bits: key_bits,
+        permissions_p: permissions_p,
+        perm_flags: perm_flags,
+        doc_flags: doc_flags,
+        pdf_version: pdf_version,
+        cipher_name: cipher_name,
+    });
+}
+
+pub fn inspect_security_maybe_pw(
+    pdf_bytes: &[u8],
+    password: Option<&[u8]>,
+) -> Result<SecurityInfo, error.PdfError> {
+    let mut d = doc.open_maybe_with_password(vec.Vec.from_slice(pdf_bytes), password)?;
+    return inspect_security_from_doc(&mut d);
+}
+
+pub fn inspect_security(pdf_bytes: &[u8]) -> Result<SecurityInfo, error.PdfError> {
+    return inspect_security_maybe_pw(pdf_bytes, Option.None);
+}
+
+test fn security_info_unencrypted_ciphers_and_feature_flags() {
+    // 1. Plain PDF 1.7 unencrypted with no features
+    let plain = doc.create_hello_pdf("Security Check");
+    let info_plain = inspect_security(plain.as_slice()).unwrap();
+    debug.assert(info_plain.file_size == (plain.len() as% u32), "plain file_size");
+    debug.assert(info_plain.encrypt_v == 0 && info_plain.encrypt_r == 0 && info_plain.key_bits == 0, "plain unencrypted fields");
+    debug.assert(info_plain.permissions_p == -1 && info_plain.perm_flags == PERM_ALL, "plain PERM_ALL");
+    debug.assert(info_plain.doc_flags == 0, "plain doc_flags == 0");
+    debug.assert(info_plain.pdf_version.as_str().eq("1.7"), "plain pdf_version 1.7");
+    debug.assert(info_plain.cipher_name.as_str().eq("None"), "plain cipher None");
+
+    // 2. RC4-128 (V=2, R=3) with print + accessibility bits only (0x0004 | 0x0200 | 0xFFFFF000 = -3580i32)
+    let pw = mem.str_bytes("sec-pw");
+    let p_rc4: i32 = -3580; // bits: 0x0004 (PRINT) + 0x0200 (ACCESSIBILITY)
+    let enc_rc4 = encrypt.encrypt_pdf(plain.as_slice(), pw, pw, p_rc4, false).unwrap();
+    let info_rc4 = inspect_security_maybe_pw(enc_rc4.as_slice(), Option.Some(pw)).unwrap();
+    debug.assert((info_rc4.doc_flags & DOC_FLAG_ENCRYPTED) != 0, "rc4 encrypted flag");
+    debug.assert((info_rc4.doc_flags & DOC_FLAG_ENCRYPT_METADATA) != 0, "rc4 encrypt_metadata default true");
+    debug.assert(info_rc4.encrypt_v == 2 && info_rc4.encrypt_r == 3 && info_rc4.key_bits == 128, "rc4 V=2 R=3 128-bit");
+    debug.assert(info_rc4.permissions_p == p_rc4, "rc4 permissions_p");
+    debug.assert(info_rc4.perm_flags == (PERM_PRINT | PERM_ACCESSIBILITY), "rc4 perm_flags PRINT | ACCESSIBILITY");
+    debug.assert(info_rc4.cipher_name.as_str().eq("RC4-128"), "rc4 cipher_name");
+
+    // 3. AES-128 (V=4, R=4) with print + modify + copy + print_hq (0x081C | 0xFFFFF000 = -2020i32)
+    let p_aes128: i32 = -2020;
+    let enc_aes128 = encrypt.encrypt_pdf(plain.as_slice(), pw, pw, p_aes128, true).unwrap();
+    let info_aes128 = inspect_security_maybe_pw(enc_aes128.as_slice(), Option.Some(pw)).unwrap();
+    debug.assert((info_aes128.doc_flags & DOC_FLAG_ENCRYPTED) != 0, "aes128 encrypted");
+    debug.assert((info_aes128.doc_flags & DOC_FLAG_ENCRYPT_METADATA) != 0, "aes128 encrypt_metadata");
+    debug.assert(info_aes128.encrypt_v == 4 && info_aes128.encrypt_r == 4 && info_aes128.key_bits == 128, "aes128 V=4 R=4 128-bit");
+    debug.assert(info_aes128.perm_flags == (PERM_PRINT | PERM_MODIFY | PERM_COPY | PERM_PRINT_HQ), "aes128 perm_flags");
+    debug.assert(info_aes128.cipher_name.as_str().eq("AES-128"), "aes128 cipher_name");
+
+    // 4. AES-256 (V=5, R=6)
+    let enc_aes256 = encrypt.encrypt_pdf_aes256(plain.as_slice(), pw, pw, -4).unwrap();
+    let info_aes256 = inspect_security_maybe_pw(enc_aes256.as_slice(), Option.Some(pw)).unwrap();
+    debug.assert((info_aes256.doc_flags & DOC_FLAG_ENCRYPTED) != 0, "aes256 encrypted");
+    debug.assert(info_aes256.encrypt_v == 5 && info_aes256.encrypt_r == 6 && info_aes256.key_bits == 256, "aes256 V=5 R=6 256-bit");
+    debug.assert(info_aes256.perm_flags == PERM_ALL, "aes256 perm_flags PERM_ALL");
+    debug.assert(info_aes256.cipher_name.as_str().eq("AES-256"), "aes256 cipher_name");
+
+    // 5. Structural feature flags: Linearized, AcroForm, XFA, JavaScript, Catalog /Version
+    let mut s = types.CosStore.new();
+    let mut objs = vec.Vec::<writer.IndirectObj>.new();
+    let r_cat = types.ObjRef.{ num: 1, gen: 0 };
+    let r_pages = types.ObjRef.{ num: 2, gen: 0 };
+    let r_af = types.ObjRef.{ num: 3, gen: 0 };
+    let r_xfa = types.ObjRef.{ num: 4, gen: 0 };
+    let r_oa = types.ObjRef.{ num: 5, gen: 0 };
+
+    let mut cat = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut cat, "Type", s.add_name("Catalog"));
+    types.entries_set(&mut cat, "Version", s.add_name("1.7"));
+    types.entries_set(&mut cat, "Pages", s.add_ref(r_pages));
+    types.entries_set(&mut cat, "AcroForm", s.add_ref(r_af));
+    types.entries_set(&mut cat, "OpenAction", s.add_ref(r_oa));
+    objs.push(writer.IndirectObj.{ obj_ref: r_cat, id: s.add_dict(cat) });
+
+    let mut pages = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut pages, "Type", s.add_name("Pages"));
+    types.entries_set(&mut pages, "Kids", s.add_array(vec.Vec::<idx.Id<types.ObjSlot>>.new()));
+    types.entries_set(&mut pages, "Count", s.add_int(0));
+    objs.push(writer.IndirectObj.{ obj_ref: r_pages, id: s.add_dict(pages) });
+
+    let mut af = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut af, "Fields", s.add_array(vec.Vec::<idx.Id<types.ObjSlot>>.new()));
+    types.entries_set(&mut af, "XFA", s.add_ref(r_xfa));
+    objs.push(writer.IndirectObj.{ obj_ref: r_af, id: s.add_dict(af) });
+
+    objs.push(writer.IndirectObj.{
+        obj_ref: r_xfa,
+        id: s.add_stream(vec.Vec::<types.DictEntry>.new(), vec.Vec.from_slice(mem.str_bytes("<xdp/>"))),
+    });
+
+    let mut oa = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut oa, "S", s.add_name("JavaScript"));
+    types.entries_set(&mut oa, "JS", s.add_str(mem.str_bytes("app.alert('hi');")));
+    objs.push(writer.IndirectObj.{ obj_ref: r_oa, id: s.add_dict(oa) });
+
+    let feat_base = writer.write_pdf(&s, objs.as_slice(), r_cat, Option.None);
+    // Inject a %Linearized comment within first 1024 bytes after %PDF-1.7? Better: prepend /Linearized in an early dummy dict or header comment.
+    // Wait: writer writes "%PDF-1.7\n1 0 obj..." so let's build a linearized-header copy with a comment "% /Linearized 1\n" right after "%PDF-1.4\n" keeping offsets valid via incremental/shifted or test /Names /JavaScript separately:
+    let info_feat = inspect_security(feat_base.as_slice()).unwrap();
+    debug.assert(info_feat.pdf_version.as_str().eq("1.7"), "catalog /Version preferred");
+    debug.assert((info_feat.doc_flags & DOC_FLAG_ACROFORM) != 0, "AcroForm flag");
+    debug.assert((info_feat.doc_flags & DOC_FLAG_XFA) != 0, "XFA flag");
+    debug.assert((info_feat.doc_flags & DOC_FLAG_JAVASCRIPT) != 0, "JavaScript OpenAction flag");
+    debug.assert((info_feat.doc_flags & DOC_FLAG_LINEARIZED) == 0, "not linearized yet");
+
+    // Verify /Linearized token + /Names /JavaScript + /AA
+    let mut s2 = types.CosStore.new();
+    let mut objs2 = vec.Vec::<writer.IndirectObj>.new();
+    let mut cat2 = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut cat2, "Type", s2.add_name("Catalog"));
+    types.entries_set(&mut cat2, "Pages", s2.add_ref(r_pages));
+    let mut names2 = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut names2, "JavaScript", s2.add_dict(vec.Vec::<types.DictEntry>.new()));
+    types.entries_set(&mut cat2, "Names", s2.add_dict(names2));
+    // Build minimal raw linearized-like PDF with /Linearized in first 1024 bytes
+    let mut lin_pdf = vec.Vec::<u8>.new();
+    lin_pdf.extend_from_slice(mem.str_bytes("%PDF-1.4\n"));
+    let obj99_off = lin_pdf.len();
+    lin_pdf.extend_from_slice(mem.str_bytes("99 0 obj\n<< /Linearized 1 /L 200 >>\nendobj\n"));
+    let obj1_off = lin_pdf.len();
+    lin_pdf.extend_from_slice(mem.str_bytes("1 0 obj\n"));
+    let cat2_id = s2.add_dict(cat2);
+    writer.write_obj(&s2, cat2_id, &mut lin_pdf);
+    lin_pdf.extend_from_slice(mem.str_bytes("\nendobj\n"));
+    let obj2_off = lin_pdf.len();
+    lin_pdf.extend_from_slice(mem.str_bytes("2 0 obj\n<< /Type /Pages /Kids [] /Count 0 >>\nendobj\n"));
+    let xref_off = lin_pdf.len();
+    let o1_s = format_10d(obj1_off);
+    let o2_s = format_10d(obj2_off);
+    let o99_s = format_10d(obj99_off);
+    let mut xref_buf = string.String.new();
+    xref_buf.push_str("xref\n0 3\n0000000000 65535 f \n");
+    xref_buf.push_str(o1_s.as_str());
+    xref_buf.push_str(" 00000 n \n");
+    xref_buf.push_str(o2_s.as_str());
+    xref_buf.push_str(" 00000 n \n99 1\n");
+    xref_buf.push_str(o99_s.as_str());
+    xref_buf.push_str(" 00000 n \ntrailer\n<< /Size 100 /Root 1 0 R >>\nstartxref\n");
+    lin_pdf.extend_from_slice(xref_buf.as_bytes());
+    lin_pdf.extend_from_slice(f"{xref_off}".as_bytes());
+    lin_pdf.extend_from_slice(mem.str_bytes("\n%%EOF\n"));
+
+    let info_lin = inspect_security(lin_pdf.as_slice()).unwrap();
+    debug.assert(info_lin.pdf_version.as_str().eq("1.4"), "lin pdf_version 1.4");
+    debug.assert((info_lin.doc_flags & DOC_FLAG_LINEARIZED) != 0, "Linearized flag");
+    debug.assert((info_lin.doc_flags & DOC_FLAG_JAVASCRIPT) != 0, "Names JavaScript flag");
+    let _ = objs2;
+}
+
+fn format_10d(v: usize) -> string.String {
+    let raw = f"{v}";
+    let rb = raw.as_bytes();
+    let mut out = vec.Vec::<u8>.with_capacity(10);
+    let pad = if rb.len() < 10 then 10 - rb.len() else 0;
+    for _ in 0..pad {
+        out.push(chars.ZERO);
+    }
+    out.extend_from_slice(rb);
+    return match string.String.from_utf8(out) {
+        Result.Ok(s) => s,
+        Result.Err(_) => raw,
+    };
+}

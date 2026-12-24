@@ -1,0 +1,506 @@
+// PDF 1.7 (§7.11.4, §7.7.4) File Attachments (/Names -> /EmbeddedFiles, /Filespec, /EmbeddedFile).
+
+import chars;
+import cos.doc;
+import cos.encrypt;
+import cos.types;
+import cos.writer;
+import doc.form;
+import doc.ops;
+import error;
+import flate.deflate;
+import std.debug;
+import std.idx;
+import std.map;
+import std.mem;
+import std.string;
+import std.vec;
+
+pub struct EmbeddedFile {
+    pub name: string.String,
+    pub mime_type: string.String,
+    pub description: string.String,
+    pub data: vec.Vec<u8>,
+}
+
+fn unescape_pdf_name(raw: &str) -> string.String {
+    let bytes = mem.str_bytes(raw);
+    let mut out = vec.Vec::<u8>.with_capacity(bytes.len());
+    let mut i: usize = 0;
+    while i < bytes.len() {
+        if bytes[i] == chars.HASH && i + 2 < bytes.len() {
+            let h1_opt = chars.hex_val(bytes[i + 1]);
+            let h2_opt = chars.hex_val(bytes[i + 2]);
+            match (h1_opt, h2_opt) {
+                (Option.Some(h1), Option.Some(h2)) => {
+                    let b = (h1 << 4) | h2;
+                    if b != 0 {
+                        out.push(b);
+                        i = i + 3;
+                        continue;
+                    }
+                }
+                _ => {}
+            }
+        }
+        out.push(bytes[i]);
+        i = i + 1;
+    }
+    return match string.String.from_utf8(out) {
+        Result.Ok(s) => s,
+        Result.Err(_) => string.String.from_str(raw),
+    };
+}
+
+fn read_text_entry(
+    d: &mut doc.PdfDocument,
+    dict_id: idx.Id<types.ObjSlot>,
+    key: &str,
+) -> Result<Option<string.String>, error.PdfError> {
+    let Option.Some(raw_id) = d.store.dict_get(dict_id, key) else {
+        return Result.Ok(Option.None);
+    };
+    let val_id = d.resolve_obj_id(raw_id)?;
+    return match d.store.get(val_id) {
+        types.CosObj.Str(bytes) => Result.Ok(Option.Some(ops.decode_pdf_text_string(bytes.as_slice()))),
+        _ => Result.Ok(Option.None),
+    };
+}
+
+fn read_filespec_entry(
+    d: &mut doc.PdfDocument,
+    key_name: &str,
+    val_id_raw: idx.Id<types.ObjSlot>,
+) -> Result<Option<EmbeddedFile>, error.PdfError> {
+    let fs_id = d.resolve_obj_id(val_id_raw)?;
+    match d.store.get(fs_id) {
+        types.CosObj.Dict(_) => {}
+        _ => { return Result.Ok(Option.None); }
+    }
+
+    let mut filename = string.String.new();
+    match read_text_entry(d, fs_id, "UF")? {
+        Option.Some(s) => { filename = s; }
+        Option.None => {
+            match read_text_entry(d, fs_id, "F")? {
+                Option.Some(s) => { filename = s; }
+                Option.None => { filename = string.String.from_str(key_name); }
+            }
+        }
+    }
+    if filename.is_empty() && key_name.len() > 0 {
+        filename = string.String.from_str(key_name);
+    }
+
+    let description = read_text_entry(d, fs_id, "Desc")?.unwrap_or(string.String.new());
+
+    let Option.Some(ef_dict_raw) = d.store.dict_get(fs_id, "EF") else {
+        return Result.Ok(Option.None);
+    };
+    let ef_dict_id = d.resolve_obj_id(ef_dict_raw)?;
+
+    let stream_raw: idx.Id<types.ObjSlot>;
+    match d.store.dict_get(ef_dict_id, "UF") {
+        Option.Some(id) => { stream_raw = id; }
+        Option.None => {
+            let Option.Some(id) = d.store.dict_get(ef_dict_id, "F") else {
+                return Result.Ok(Option.None);
+            };
+            stream_raw = id;
+        }
+    }
+    let stream_id = d.resolve_obj_id(stream_raw)?;
+
+    let mut mime = string.String.new();
+    match d.store.dict_get(stream_id, "Subtype") {
+        Option.Some(sub_raw) => {
+            let sub_id = d.resolve_obj_id(sub_raw)?;
+            match d.store.get(sub_id) {
+                types.CosObj.Name(s) => {
+                    mime = unescape_pdf_name(s.as_str());
+                }
+                _ => {}
+            }
+        }
+        Option.None => {}
+    }
+
+    let data = d.decode_stream(stream_id)?;
+    return Result.Ok(
+        Option.Some(
+            EmbeddedFile.{
+                name: filename,
+                mime_type: mime,
+                description: description,
+                data: data,
+            },
+        ),
+    );
+}
+
+fn read_embedded_files(
+    d: &mut doc.PdfDocument,
+    ef_raw: idx.Id<types.ObjSlot>,
+    out: &mut vec.Vec<EmbeddedFile>,
+) -> Result<(), error.PdfError> {
+    let mut pairs = vec.Vec::<(idx.Id<types.ObjSlot>, idx.Id<types.ObjSlot>)>.new();
+    let mut visited = map.HashMap::<u32, bool>.new();
+    ops.collect_tree_pairs(d, ef_raw, "Names", &mut visited, &mut pairs, 0)?;
+    for pair in &pairs {
+        let key_id = d.resolve_obj_id(pair.0)?;
+        let key_name = match d.store.get(key_id) {
+            types.CosObj.Str(bytes) => ops.decode_pdf_text_string(bytes.as_slice()),
+            types.CosObj.Name(s) => string.String.from_str(s.as_str()),
+            _ => string.String.new(),
+        };
+        match read_filespec_entry(d, key_name.as_str(), pair.1)? {
+            Option.Some(ef) => { out.push(ef); }
+            Option.None => {}
+        }
+    }
+    return Result.Ok(());
+}
+
+pub fn read_attachments_from_doc(
+    d: &mut doc.PdfDocument,
+) -> Result<vec.Vec<EmbeddedFile>, error.PdfError> {
+    let mut out = vec.Vec::<EmbeddedFile>.new();
+
+    let Option.Some(root_ref) = d.trailer_ref("Root") else {
+        return Result.Ok(out);
+    };
+    let cat_id = d.get_object(root_ref.num)?;
+
+    let Option.Some(names_raw) = d.store.dict_get(cat_id, "Names") else {
+        return Result.Ok(out);
+    };
+    let names_id = d.resolve_obj_id(names_raw)?;
+
+    let Option.Some(ef_raw) = d.store.dict_get(names_id, "EmbeddedFiles") else {
+        return Result.Ok(out);
+    };
+
+    read_embedded_files(d, ef_raw, &mut out)?;
+    return Result.Ok(out);
+}
+
+pub fn read_attachments_maybe_pw(
+    pdf_bytes: &[u8],
+    pw: Option<&[u8]>,
+) -> Result<vec.Vec<EmbeddedFile>, error.PdfError> {
+    let mut d = doc.open_maybe_with_password(vec.Vec.from_slice(pdf_bytes), pw)?;
+    return read_attachments_from_doc(&mut d);
+}
+
+pub fn read_attachments(pdf_bytes: &[u8]) -> Result<vec.Vec<EmbeddedFile>, error.PdfError> {
+    return read_attachments_maybe_pw(pdf_bytes, Option.None);
+}
+
+fn rebuild_pdf_with_attachments(
+    pdf_bytes: &[u8],
+    pw: Option<&[u8]>,
+    items: &[EmbeddedFile],
+) -> Result<vec.Vec<u8>, error.PdfError> {
+    let mut copied = ops.copy_all_pages_catalog_maybe_pw(pdf_bytes, pw, ops.KEEP_CATALOG_VIEW | ops.KEEP_CATALOG_LABELS | ops.KEEP_CATALOG_STRUCT)?;
+    let cat_id = ops.find_dst_obj_id(copied.objs.as_slice(), copied.cat_ref.num).ok_or(error.PdfError.ObjectNotFound)?;
+
+    // Preserve /OCProperties and non-/EmbeddedFiles entries in /Root -> /Names.
+    let mut src_doc = doc.open_maybe_with_password(vec.Vec.from_slice(pdf_bytes), pw)?;
+    let src_pages = ops.collect_doc_pages(&mut src_doc)?;
+    let mut obj_map = map.HashMap::<u32, u32>.new();
+    let limit = if src_pages.len() < copied.page_refs.len() then src_pages.len() else copied.page_refs.len();
+    for i in 0..limit {
+        let _ = obj_map.insert(src_pages[i].page_num, copied.page_refs[i].num);
+    }
+
+    let mut other_names = vec.Vec::<types.DictEntry>.new();
+    let mut oc_props_copied: Option<idx.Id<types.ObjSlot>> = Option.None;
+    match src_doc.trailer_ref("Root") {
+        Option.Some(src_root_ref) => {
+            let _ = obj_map.insert(src_root_ref.num, copied.cat_ref.num);
+            let src_cat_id = src_doc.get_object(src_root_ref.num)?;
+            match src_doc.store.dict_get(src_cat_id, "OCProperties") {
+                Option.Some(oc_raw) => {
+                    let copied_oc = ops.copy_obj_tree(
+                        &mut src_doc,
+                        oc_raw,
+                        &mut copied.store,
+                        &mut copied.objs,
+                        &mut obj_map,
+                        &mut copied.next_obj_num,
+                        0,
+                    )?;
+                    oc_props_copied = Option.Some(copied_oc);
+                }
+                Option.None => {}
+            }
+            match src_doc.store.dict_get(src_cat_id, "Names") {
+                Option.Some(names_raw) => {
+                    let names_id = src_doc.resolve_obj_id(names_raw)?;
+                    let mut src_names_entries = vec.Vec::<types.DictEntry>.new();
+                    match src_doc.store.get(names_id) {
+                        types.CosObj.Dict(es) => {
+                            src_names_entries = types.clone_dict_entries(es.as_slice());
+                        }
+                        _ => {}
+                    }
+                    let ef_key = mem.str_bytes("EmbeddedFiles");
+                    for entry in &src_names_entries {
+                        if !mem.str_bytes(entry.key.as_str()).eq(ef_key) {
+                            let val_copied = ops.copy_obj_tree(
+                                &mut src_doc,
+                                entry.val,
+                                &mut copied.store,
+                                &mut copied.objs,
+                                &mut obj_map,
+                                &mut copied.next_obj_num,
+                                0,
+                            )?;
+                            types.entries_set(&mut other_names, entry.key.as_str(), val_copied);
+                        }
+                    }
+                }
+                Option.None => {}
+            }
+        }
+        Option.None => {}
+    }
+
+    match oc_props_copied {
+        Option.Some(oc_id) => {
+            match copied.store.get_mut(cat_id) {
+                types.CosObj.Dict(es) => {
+                    types.entries_set(es, "OCProperties", oc_id);
+                }
+                _ => {}
+            }
+        }
+        Option.None => {}
+    }
+
+    if items.len() > 0 {
+        let mut names_arr = vec.Vec::<idx.Id<types.ObjSlot>>.with_capacity(items.len() * 2);
+        for ef in items {
+            let compressed = deflate.zlib_compress(ef.data.as_slice());
+
+            let mut params_dict = vec.Vec::<types.DictEntry>.new();
+            types.entries_set(&mut params_dict, "Size", copied.store.add_int(ef.data.len() as% i64));
+
+            let mut st_dict = vec.Vec::<types.DictEntry>.new();
+            types.entries_set(&mut st_dict, "Type", copied.store.add_name("EmbeddedFile"));
+            if !ef.mime_type.is_empty() {
+                let clean_mime = unescape_pdf_name(ef.mime_type.as_str());
+                types.entries_set(&mut st_dict, "Subtype", copied.store.add_name(clean_mime.as_str()));
+            }
+            types.entries_set(&mut st_dict, "Filter", copied.store.add_name("FlateDecode"));
+            types.entries_set(&mut st_dict, "Params", copied.store.add_dict(params_dict));
+            types.entries_set(&mut st_dict, "Length", copied.store.add_int(compressed.len() as% i64));
+
+            let st_id = copied.store.add_stream(st_dict, compressed);
+            let st_ref = writer.alloc_indirect(&mut copied.objs, &mut copied.next_obj_num, st_id);
+
+            let mut ef_map = vec.Vec::<types.DictEntry>.new();
+            types.entries_set(&mut ef_map, "F", copied.store.add_ref(st_ref));
+            types.entries_set(&mut ef_map, "UF", copied.store.add_ref(st_ref));
+
+            let encoded_name = ops.encode_pdf_text_string(ef.name.as_str());
+            let mut fs_dict = vec.Vec::<types.DictEntry>.new();
+            types.entries_set(&mut fs_dict, "Type", copied.store.add_name("Filespec"));
+            types.entries_set(&mut fs_dict, "F", copied.store.add_str_vec(vec.Vec.from_slice(encoded_name.as_slice())));
+            types.entries_set(&mut fs_dict, "UF", copied.store.add_str_vec(vec.Vec.from_slice(encoded_name.as_slice())));
+            if !ef.description.is_empty() {
+                let encoded_desc = ops.encode_pdf_text_string(ef.description.as_str());
+                types.entries_set(&mut fs_dict, "Desc", copied.store.add_str_vec(encoded_desc));
+            }
+            types.entries_set(&mut fs_dict, "EF", copied.store.add_dict(ef_map));
+
+            let fs_id = copied.store.add_dict(fs_dict);
+            let fs_ref = writer.alloc_indirect(&mut copied.objs, &mut copied.next_obj_num, fs_id);
+
+            names_arr.push(copied.store.add_str_vec(encoded_name));
+            names_arr.push(copied.store.add_ref(fs_ref));
+        }
+
+        let mut ef_tree_dict = vec.Vec::<types.DictEntry>.new();
+        types.entries_set(&mut ef_tree_dict, "Names", copied.store.add_array(names_arr));
+        let ef_tree_ref = writer.alloc_indirect(&mut copied.objs, &mut copied.next_obj_num, copied.store.add_dict(ef_tree_dict));
+        types.entries_set(&mut other_names, "EmbeddedFiles", copied.store.add_ref(ef_tree_ref));
+    }
+
+    if !other_names.is_empty() {
+        let names_dict_id = copied.store.add_dict(other_names);
+        match copied.store.get_mut(cat_id) {
+            types.CosObj.Dict(es) => {
+                types.entries_set(es, "Names", names_dict_id);
+            }
+            _ => {}
+        }
+    }
+
+    return Result.Ok(writer.write_pdf(&copied.store, copied.objs.as_slice(), copied.cat_ref, copied.info_ref));
+}
+
+pub fn add_attachment_maybe_pw(
+    pdf_bytes: &[u8],
+    pw: Option<&[u8]>,
+    name: &str,
+    mime_type: &str,
+    description: &str,
+    data: &[u8],
+) -> Result<vec.Vec<u8>, error.PdfError> {
+    let mut existing = read_attachments_maybe_pw(pdf_bytes, pw)?;
+    let name_bytes = mem.str_bytes(name);
+    let mut replaced = false;
+    for entry in &mut existing {
+        if mem.str_bytes(entry.name.as_str()).eq(name_bytes) {
+            *entry = EmbeddedFile.{
+                name: string.String.from_str(name),
+                mime_type: string.String.from_str(mime_type),
+                description: string.String.from_str(description),
+                data: vec.Vec.from_slice(data),
+            };
+            replaced = true;
+            break;
+        }
+    }
+    if !replaced {
+        existing.push(
+            EmbeddedFile.{
+                name: string.String.from_str(name),
+                mime_type: string.String.from_str(mime_type),
+                description: string.String.from_str(description),
+                data: vec.Vec.from_slice(data),
+            },
+        );
+    }
+    return rebuild_pdf_with_attachments(pdf_bytes, pw, existing.as_slice());
+}
+
+pub fn add_attachment(
+    pdf_bytes: &[u8],
+    name: &str,
+    mime_type: &str,
+    description: &str,
+    data: &[u8],
+) -> Result<vec.Vec<u8>, error.PdfError> {
+    return add_attachment_maybe_pw(pdf_bytes, Option.None, name, mime_type, description, data);
+}
+
+pub fn delete_attachment_maybe_pw(
+    pdf_bytes: &[u8],
+    pw: Option<&[u8]>,
+    name: &str,
+) -> Result<vec.Vec<u8>, error.PdfError> {
+    let existing = read_attachments_maybe_pw(pdf_bytes, pw)?;
+    let name_bytes = mem.str_bytes(name);
+    let mut remaining = vec.Vec::<EmbeddedFile>.with_capacity(existing.len());
+    let mut found = false;
+    for ef in &existing {
+        if mem.str_bytes(ef.name.as_str()).eq(name_bytes) && !found {
+            found = true;
+        } else {
+            remaining.push(
+                EmbeddedFile.{
+                    name: string.String.from_str(ef.name.as_str()),
+                    mime_type: string.String.from_str(ef.mime_type.as_str()),
+                    description: string.String.from_str(ef.description.as_str()),
+                    data: vec.Vec.from_slice(ef.data.as_slice()),
+                },
+            );
+        }
+    }
+    if !found {
+        return Result.Err(error.PdfError.ObjectNotFound);
+    }
+    return rebuild_pdf_with_attachments(pdf_bytes, pw, remaining.as_slice());
+}
+
+pub fn delete_attachment(
+    pdf_bytes: &[u8],
+    name: &str,
+) -> Result<vec.Vec<u8>, error.PdfError> {
+    return delete_attachment_maybe_pw(pdf_bytes, Option.None, name);
+}
+
+test fn attach_roundtrip_replace_delete_and_encrypted() {
+    let mut base = doc.create_hello_pdf("Attach Base");
+    let meta = ops.DocMetadata.{
+        title: string.String.from_str("Attach Title"),
+        author: string.String.from_str("Alice"),
+        subject: string.String.new(),
+        keywords: string.String.new(),
+        creator: string.String.from_str("clef-pdf"),
+        producer: string.String.new(),
+    };
+    base = ops.set_metadata(base.as_slice(), &meta).unwrap();
+    let ol_items: [ops.OutlineItem; 1] = [
+        ops.OutlineItem.{ title: string.String.from_str("Chapter 1"), page_index: 0, level: 0 },
+    ];
+    base = ops.add_outlines(base.as_slice(), &ol_items).unwrap();
+    let flds: [form.FormField; 1] = [
+        form.text_field("note", 0, ops.Rect.{ llx: 50.0, lly: 50.0, urx: 200.0, ury: 74.0 }, "KeepMe"),
+    ];
+    base = form.add_form_fields(base.as_slice(), &flds).unwrap();
+
+    debug.assert(read_attachments(base.as_slice()).unwrap().is_empty(), "initially no attachments");
+
+    // 1. Add text + binary (with NUL bytes) attachments
+    let txt_data = mem.str_bytes("Hello attachment!\nLine 2");
+    let bin_data: [u8; 6] = [0x00, 0xFF, 0x00, 0x41, 0x00, 0x7F];
+    let p1 = add_attachment(base.as_slice(), "notes.txt", "text/plain", "Readme notes", txt_data).unwrap();
+    let p2 = add_attachment(p1.as_slice(), "blob.bin", "application/octet-stream", "Binary payload", &bin_data).unwrap();
+
+    let list2 = read_attachments(p2.as_slice()).unwrap();
+    debug.assert(list2.len() == 2, "2 attachments read back");
+    debug.assert(mem.str_bytes(list2[0].name.as_str()).eq(mem.str_bytes("notes.txt")), "att0 name");
+    debug.assert(mem.str_bytes(list2[0].mime_type.as_str()).eq(mem.str_bytes("text/plain")), "att0 mime");
+    debug.assert(mem.str_bytes(list2[0].description.as_str()).eq(mem.str_bytes("Readme notes")), "att0 desc");
+    debug.assert(list2[0].data.as_slice().eq(txt_data), "att0 data");
+    debug.assert(mem.str_bytes(list2[1].name.as_str()).eq(mem.str_bytes("blob.bin")), "att1 name");
+    debug.assert(mem.str_bytes(list2[1].mime_type.as_str()).eq(mem.str_bytes("application/octet-stream")), "att1 mime");
+    debug.assert(list2[1].data.as_slice().eq(&bin_data), "att1 binary data with NULs");
+
+    // Verify metadata, outlines, and forms preserved
+    let rmeta = ops.read_metadata(p2.as_slice()).unwrap();
+    debug.assert(mem.str_bytes(rmeta.title.as_str()).eq(mem.str_bytes("Attach Title")), "metadata preserved");
+    let rol = ops.read_outlines(p2.as_slice()).unwrap();
+    debug.assert(rol.len() == 1 && mem.str_bytes(rol[0].title.as_str()).eq(mem.str_bytes("Chapter 1")), "outlines preserved");
+    let rflds = form.read_form_fields(p2.as_slice()).unwrap();
+    debug.assert(rflds.len() == 1 && mem.str_bytes(rflds[0].name.as_str()).eq(mem.str_bytes("note")), "forms preserved");
+
+    // 2. Replace existing by name
+    let new_txt = mem.str_bytes("Updated notes content");
+    let p3 = add_attachment(p2.as_slice(), "notes.txt", "text/markdown", "Updated desc", new_txt).unwrap();
+    let list3 = read_attachments(p3.as_slice()).unwrap();
+    debug.assert(list3.len() == 2, "still 2 attachments after replace");
+    debug.assert(mem.str_bytes(list3[0].mime_type.as_str()).eq(mem.str_bytes("text/markdown")), "replaced mime");
+    debug.assert(mem.str_bytes(list3[0].description.as_str()).eq(mem.str_bytes("Updated desc")), "replaced desc");
+    debug.assert(list3[0].data.as_slice().eq(new_txt), "replaced data");
+    debug.assert(list3[1].data.as_slice().eq(&bin_data), "other attachment intact");
+
+    // 3. Delete 1 attachment; delete missing errors cleanly
+    let p4 = delete_attachment(p3.as_slice(), "notes.txt").unwrap();
+    let list4 = read_attachments(p4.as_slice()).unwrap();
+    debug.assert(list4.len() == 1 && mem.str_bytes(list4[0].name.as_str()).eq(mem.str_bytes("blob.bin")), "1 attachment after delete");
+
+    match delete_attachment(p4.as_slice(), "does-not-exist.txt") {
+        Result.Err(error.PdfError.ObjectNotFound) => {}
+        _ => { debug.assert(false, "expected ObjectNotFound on missing attachment delete"); }
+    }
+
+    let p5 = delete_attachment(p4.as_slice(), "blob.bin").unwrap();
+    debug.assert(read_attachments(p5.as_slice()).unwrap().is_empty(), "0 attachments after deleting last");
+
+    // 4. Encrypted PDF roundtrip
+    let pw = mem.str_bytes("attach-pw");
+    let enc = encrypt.encrypt_pdf(p2.as_slice(), pw, pw, -4, true).unwrap();
+    let enc_list = read_attachments_maybe_pw(enc.as_slice(), Option.Some(pw)).unwrap();
+    debug.assert(enc_list.len() == 2 && enc_list[1].data.as_slice().eq(&bin_data), "read attachments from encrypted PDF");
+
+    let enc_added = add_attachment_maybe_pw(enc.as_slice(), Option.Some(pw), "extra.json", "application/json", "", mem.str_bytes("{}")).unwrap();
+    let enc_list2 = read_attachments(enc_added.as_slice()).unwrap();
+    debug.assert(enc_list2.len() == 3 && mem.str_bytes(enc_list2[2].name.as_str()).eq(mem.str_bytes("extra.json")), "add attachment on encrypted PDF");
+
+    let enc_del = delete_attachment(enc_added.as_slice(), "extra.json").unwrap();
+    debug.assert(read_attachments(enc_del.as_slice()).unwrap().len() == 2, "delete attachment roundtrip");
+}

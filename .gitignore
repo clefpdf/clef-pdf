@@ -1,0 +1,13 @@
+.tools
+.tmp
+bin/
+obj/
+artifacts/
+engine/local.env
+clef_pdf
+spec/*.pdf
+corpus/fetched/
+corpus/local/
+corpus/synthetic/
+corpus/reports/
+.DS_Store

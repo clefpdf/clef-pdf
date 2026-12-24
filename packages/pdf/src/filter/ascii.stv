@@ -1,0 +1,247 @@
+import chars;
+import std.debug;
+import std.mem;
+import std.vec;
+
+pub enum FilterError {
+    UnexpectedEof,
+    InvalidData,
+    UnsupportedPredictor,
+    InvalidParams,
+    FlateFailed,
+}
+
+impl Copy for FilterError {}
+
+const DEFAULT_ASCII_MAX_OUT: usize = 128 * 1024 * 1024;
+
+pub fn ascii_hex_decode_with_limit(data: &[u8], max_out: usize) -> Result<vec.Vec<u8>, FilterError> {
+    let mut out = vec.Vec::<u8>.new();
+    let mut high = 0u8;
+    let mut has_high = false;
+
+    for i in 0..data.len() {
+        let b = data[i];
+        if b == chars.GT {
+            break;
+        }
+        if chars.is_whitespace(b) {
+            continue;
+        }
+        match chars.hex_val(b) {
+            Option.Some(n) => {
+                if has_high {
+                    if out.len() >= max_out {
+                        return Result.Err(FilterError.InvalidData);
+                    }
+                    out.push((high << 4) | n);
+                    has_high = false;
+                } else {
+                    high = n;
+                    has_high = true;
+                }
+            }
+            Option.None => {
+                return Result.Err(FilterError.InvalidData);
+            }
+        }
+    }
+
+    if has_high {
+        if out.len() >= max_out {
+            return Result.Err(FilterError.InvalidData);
+        }
+        out.push(high << 4);
+    }
+
+    return Result.Ok(out);
+}
+
+pub fn ascii_hex_decode(data: &[u8]) -> Result<vec.Vec<u8>, FilterError> {
+    return ascii_hex_decode_with_limit(data, DEFAULT_ASCII_MAX_OUT);
+}
+
+pub fn ascii_hex_encode(data: &[u8]) -> vec.Vec<u8> {
+    let mut out = vec.Vec::<u8>.with_capacity(data.len() * 2 + 1);
+    for i in 0..data.len() {
+        let b = data[i];
+        out.push(chars.hex_upper(b >> 4));
+        out.push(chars.hex_upper(b & 0x0F));
+    }
+    out.push(chars.GT);
+    return out;
+}
+
+fn decode_ascii85_tuple(digits: &[u8; 5], emit_bytes: usize, out: &mut vec.Vec<u8>, max_out: usize) -> Result<(), FilterError> {
+    let mut val: u64 = 0;
+    for i in 0..5usize {
+        val = val * 85 + (digits[i] as u64);
+    }
+    if val > 0xFFFF_FFFF {
+        return Result.Err(FilterError.InvalidData);
+    }
+    if emit_bytes > max_out - out.len() {
+        return Result.Err(FilterError.InvalidData);
+    }
+    if emit_bytes >= 1 {
+        out.push(((val >> 24) & 0xFF) as% u8);
+    }
+    if emit_bytes >= 2 {
+        out.push(((val >> 16) & 0xFF) as% u8);
+    }
+    if emit_bytes >= 3 {
+        out.push(((val >> 8) & 0xFF) as% u8);
+    }
+    if emit_bytes >= 4 {
+        out.push((val & 0xFF) as% u8);
+    }
+    return Result.Ok(());
+}
+
+pub fn ascii85_decode_with_limit(data: &[u8], max_out: usize) -> Result<vec.Vec<u8>, FilterError> {
+    let mut out = vec.Vec::<u8>.new();
+    let mut digits: [u8; 5] = [0; 5];
+    let mut count: usize = 0;
+    let mut i: usize = 0;
+
+    while i < data.len() {
+        let b = data[i];
+        i = i + 1;
+
+        if chars.is_whitespace(b) {
+            continue;
+        }
+        if b == chars.TILDE {
+            if i >= data.len() {
+                return Result.Err(FilterError.UnexpectedEof);
+            }
+            if data[i] != chars.GT {
+                return Result.Err(FilterError.InvalidData);
+            }
+            break;
+        }
+        if b == chars.LOWER_Z {
+            if count != 0 {
+                return Result.Err(FilterError.InvalidData);
+            }
+            if 4 > max_out - out.len() {
+                return Result.Err(FilterError.InvalidData);
+            }
+            out.extend_from_slice(&[0u8, 0, 0, 0]);
+            continue;
+        }
+        if b < chars.BANG || b > chars.LOWER_U {
+            return Result.Err(FilterError.InvalidData);
+        }
+
+        digits[count] = b - chars.BANG;
+        count = count + 1;
+        if count == 5 {
+            decode_ascii85_tuple(&digits, 4, &mut out, max_out)?;
+            count = 0;
+        }
+    }
+
+    if count == 1 {
+        return Result.Err(FilterError.InvalidData);
+    }
+    if count > 1 {
+        for j in count..5usize {
+            digits[j] = 84;
+        }
+        decode_ascii85_tuple(&digits, count - 1, &mut out, max_out)?;
+    }
+
+    return Result.Ok(out);
+}
+
+pub fn ascii85_decode(data: &[u8]) -> Result<vec.Vec<u8>, FilterError> {
+    return ascii85_decode_with_limit(data, DEFAULT_ASCII_MAX_OUT);
+}
+
+pub fn ascii85_encode(data: &[u8]) -> vec.Vec<u8> {
+    let mut out = vec.Vec::<u8>.new();
+    let mut i: usize = 0;
+
+    while i < data.len() {
+        let rem = data.len() - i;
+        let chunk_len = if rem >= 4 then 4 else rem;
+        if chunk_len == 4 && data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 0 && data[i + 3] == 0 {
+            out.push(chars.LOWER_Z);
+        } else {
+            let b0 = data[i] as u32;
+            let b1 = if chunk_len >= 2 then data[i + 1] as u32 else 0;
+            let b2 = if chunk_len >= 3 then data[i + 2] as u32 else 0;
+            let b3 = if chunk_len >= 4 then data[i + 3] as u32 else 0;
+            let mut v: u32 = (b0 << 24) | (b1 << 16) | (b2 << 8) | b3;
+            let mut enc_buf: [u8; 5] = [0; 5];
+            let mut k: usize = 5;
+            while k > 0 {
+                k = k - 1;
+                enc_buf[k] = ((v % 85) + (chars.BANG as u32)) as% u8;
+                v = v / 85;
+            }
+            for j in 0..(chunk_len + 1) {
+                out.push(enc_buf[j]);
+            }
+        }
+        i = i + chunk_len;
+    }
+
+    out.push(chars.TILDE);
+    out.push(chars.GT);
+    return out;
+}
+
+test fn ascii_hex_valid_and_invalid() {
+    let dec = ascii_hex_decode(mem.str_bytes("48 65 6C 6c\n6f\t21>ignored")).unwrap();
+    debug.assert(dec.as_slice().eq(mem.str_bytes("Hello!")), "ascii_hex basic decode");
+
+    let odd = ascii_hex_decode(mem.str_bytes("9A B>")).unwrap();
+    let odd_expected: [u8; 2] = [0x9A, 0xB0];
+    debug.assert(odd.as_slice().eq(&odd_expected), "ascii_hex odd trailing digit padded with 0");
+
+    let empty = ascii_hex_decode(mem.str_bytes("   \r\n >")).unwrap();
+    debug.assert(empty.len() == 0, "ascii_hex empty decode");
+
+    let raw: [u8; 4] = [0x00, 0x0F, 0xA5, 0xFF];
+    let enc = ascii_hex_encode(&raw);
+    debug.assert(enc.as_slice().eq(mem.str_bytes("000FA5FF>")), "ascii_hex encode");
+    let rt = ascii_hex_decode(enc.as_slice()).unwrap();
+    debug.assert(rt.as_slice().eq(&raw), "ascii_hex roundtrip");
+
+    debug.assert(ascii_hex_decode(mem.str_bytes("4G>")).is_err(), "ascii_hex rejects invalid char");
+}
+
+test fn ascii85_valid_and_invalid() {
+    let enc_man = ascii85_encode(mem.str_bytes("Man "));
+    debug.assert(enc_man.as_slice().eq(mem.str_bytes("9jqo^~>")), "ascii85 encode 'Man '");
+    let dec_man = ascii85_decode(mem.str_bytes("9jqo^~>")).unwrap();
+    debug.assert(dec_man.as_slice().eq(mem.str_bytes("Man ")), "ascii85 decode 'Man '");
+
+    let enc_sure = ascii85_encode(mem.str_bytes("sure."));
+    debug.assert(enc_sure.as_slice().eq(mem.str_bytes("F*2M7/c~>")), "ascii85 encode 'sure.'");
+    let dec_sure = ascii85_decode(mem.str_bytes("F*2M7/c~>")).unwrap();
+    debug.assert(dec_sure.as_slice().eq(mem.str_bytes("sure.")), "ascii85 decode 'sure.'");
+
+    let zeros: [u8; 6] = [0, 0, 0, 0, 0, 0];
+    let enc_z = ascii85_encode(&zeros);
+    debug.assert(enc_z.as_slice().eq(mem.str_bytes("z!!!~>")), "ascii85 encode 6 zero bytes");
+    let dec_z = ascii85_decode(mem.str_bytes("  z\n!!! ~>ignored")).unwrap();
+    debug.assert(dec_z.as_slice().eq(&zeros), "ascii85 decode z and partial zeros");
+
+    let partial3 = ascii85_encode(mem.str_bytes("abc"));
+    let partial3_dec = ascii85_decode(partial3.as_slice()).unwrap();
+    debug.assert(partial3_dec.as_slice().eq(mem.str_bytes("abc")), "ascii85 3-byte partial roundtrip");
+
+    let max_u32 = ascii85_decode(mem.str_bytes("s8W-!~>")).unwrap();
+    let max_expected: [u8; 4] = [0xFF, 0xFF, 0xFF, 0xFF];
+    debug.assert(max_u32.as_slice().eq(&max_expected), "ascii85 max u32 0xFFFFFFFF");
+
+    debug.assert(ascii85_decode(mem.str_bytes("s8W-\"~>")).is_err(), "ascii85 overflow > 0xFFFFFFFF");
+    debug.assert(ascii85_decode(mem.str_bytes("a~>")).is_err(), "ascii85 rejects 1-char final tuple");
+    debug.assert(ascii85_decode(mem.str_bytes("9zjqo^~>")).is_err(), "ascii85 rejects z mid-tuple");
+    debug.assert(ascii85_decode(mem.str_bytes("9jqo^~")).is_err(), "ascii85 rejects trailing ~ without >");
+    debug.assert(ascii85_decode(mem.str_bytes("9jqo^~X")).is_err(), "ascii85 rejects ~ followed by non->");
+    debug.assert(ascii85_decode(mem.str_bytes("9vqo^~>")).is_err(), "ascii85 rejects char > 'u'");
+}

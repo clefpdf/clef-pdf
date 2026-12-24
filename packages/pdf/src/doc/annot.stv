@@ -1,0 +1,4810 @@
+// PDF 1.7 §12.5 Annotations: Link (URI / GoTo), Text, Highlight, FreeText.
+
+import chars;
+import content.stream;
+import cos.doc;
+import cos.encrypt;
+import cos.lexer;
+import cos.types;
+import cos.writer;
+import doc.ops;
+import error;
+import std.debug;
+import std.idx;
+import std.map;
+import std.mem;
+import std.string;
+import std.vec;
+
+const BEZIER_CIRCLE_KAPPA: f64 = 0.55228475;
+
+pub enum AnnotKind {
+    LinkUri(string.String),
+    LinkGoTo(usize),
+    TextNote,
+    Highlight(vec.Vec<f64>),
+    FreeText,
+    Ink,
+    Square,
+    Circle,
+    Line,
+    Underline(vec.Vec<f64>),
+    StrikeOut(vec.Vec<f64>),
+    Stamp(string.String),
+}
+
+pub struct Annotation {
+    pub page_index: usize,
+    pub rect: ops.Rect,
+    pub kind: AnnotKind,
+    pub contents: string.String,
+    pub color_rgb: Option<(f64, f64, f64)>,
+    pub fill_color_rgb: Option<(f64, f64, f64)>,
+    pub border_width: f64,
+    pub ink_strokes: vec.Vec<vec.Vec<(f64, f64)>>,
+}
+
+pub fn link_uri(page_index: usize, rect: ops.Rect, uri: &str) -> Annotation {
+    return Annotation.{
+        page_index: page_index,
+        rect: rect,
+        kind: AnnotKind.LinkUri(string.String.from_str(uri)),
+        contents: string.String.new(),
+        color_rgb: Option.None,
+        fill_color_rgb: Option.None,
+        border_width: 0.0,
+        ink_strokes: vec.Vec::<vec.Vec<(f64, f64)>>.new(),
+    };
+}
+
+pub fn link_goto(page_index: usize, rect: ops.Rect, target_page: usize) -> Annotation {
+    return Annotation.{
+        page_index: page_index,
+        rect: rect,
+        kind: AnnotKind.LinkGoTo(target_page),
+        contents: string.String.new(),
+        color_rgb: Option.None,
+        fill_color_rgb: Option.None,
+        border_width: 0.0,
+        ink_strokes: vec.Vec::<vec.Vec<(f64, f64)>>.new(),
+    };
+}
+
+pub fn text_note(page_index: usize, rect: ops.Rect, contents: &str) -> Annotation {
+    return Annotation.{
+        page_index: page_index,
+        rect: rect,
+        kind: AnnotKind.TextNote,
+        contents: string.String.from_str(contents),
+        color_rgb: Option.Some((1.0, 1.0, 0.0)),
+        fill_color_rgb: Option.None,
+        border_width: 1.0,
+        ink_strokes: vec.Vec::<vec.Vec<(f64, f64)>>.new(),
+    };
+}
+
+pub fn highlight(page_index: usize, rect: ops.Rect, contents: &str) -> Annotation {
+    return Annotation.{
+        page_index: page_index,
+        rect: rect,
+        kind: AnnotKind.Highlight(vec.Vec::<f64>.new()),
+        contents: string.String.from_str(contents),
+        color_rgb: Option.Some((1.0, 1.0, 0.0)),
+        fill_color_rgb: Option.None,
+        border_width: 0.0,
+        ink_strokes: vec.Vec::<vec.Vec<(f64, f64)>>.new(),
+    };
+}
+
+pub fn free_text(page_index: usize, rect: ops.Rect, contents: &str) -> Annotation {
+    return Annotation.{
+        page_index: page_index,
+        rect: rect,
+        kind: AnnotKind.FreeText,
+        contents: string.String.from_str(contents),
+        color_rgb: Option.None,
+        fill_color_rgb: Option.None,
+        border_width: 1.0,
+        ink_strokes: vec.Vec::<vec.Vec<(f64, f64)>>.new(),
+    };
+}
+
+pub fn square(
+    page_index: usize,
+    rect: ops.Rect,
+    stroke_rgb: (f64, f64, f64),
+    fill_rgb: Option<(f64, f64, f64)>,
+    border_width: f64,
+    contents: &str,
+) -> Annotation {
+    return Annotation.{
+        page_index: page_index,
+        rect: rect,
+        kind: AnnotKind.Square,
+        contents: string.String.from_str(contents),
+        color_rgb: Option.Some(stroke_rgb),
+        fill_color_rgb: fill_rgb,
+        border_width: border_width,
+        ink_strokes: vec.Vec::<vec.Vec<(f64, f64)>>.new(),
+    };
+}
+
+pub fn circle(
+    page_index: usize,
+    rect: ops.Rect,
+    stroke_rgb: (f64, f64, f64),
+    fill_rgb: Option<(f64, f64, f64)>,
+    border_width: f64,
+    contents: &str,
+) -> Annotation {
+    return Annotation.{
+        page_index: page_index,
+        rect: rect,
+        kind: AnnotKind.Circle,
+        contents: string.String.from_str(contents),
+        color_rgb: Option.Some(stroke_rgb),
+        fill_color_rgb: fill_rgb,
+        border_width: border_width,
+        ink_strokes: vec.Vec::<vec.Vec<(f64, f64)>>.new(),
+    };
+}
+
+pub fn line(
+    page_index: usize,
+    rect: ops.Rect,
+    stroke_rgb: (f64, f64, f64),
+    border_width: f64,
+    contents: &str,
+) -> Annotation {
+    return Annotation.{
+        page_index: page_index,
+        rect: rect,
+        kind: AnnotKind.Line,
+        contents: string.String.from_str(contents),
+        color_rgb: Option.Some(stroke_rgb),
+        fill_color_rgb: Option.None,
+        border_width: border_width,
+        ink_strokes: vec.Vec::<vec.Vec<(f64, f64)>>.new(),
+    };
+}
+
+pub fn underline(page_index: usize, rect: ops.Rect, contents: &str) -> Annotation {
+    return Annotation.{
+        page_index: page_index,
+        rect: rect,
+        kind: AnnotKind.Underline(vec.Vec::<f64>.new()),
+        contents: string.String.from_str(contents),
+        color_rgb: Option.Some((0.1, 0.45, 0.9)),
+        fill_color_rgb: Option.None,
+        border_width: 0.0,
+        ink_strokes: vec.Vec::<vec.Vec<(f64, f64)>>.new(),
+    };
+}
+
+pub fn strike_out(page_index: usize, rect: ops.Rect, contents: &str) -> Annotation {
+    return Annotation.{
+        page_index: page_index,
+        rect: rect,
+        kind: AnnotKind.StrikeOut(vec.Vec::<f64>.new()),
+        contents: string.String.from_str(contents),
+        color_rgb: Option.Some((0.85, 0.15, 0.15)),
+        fill_color_rgb: Option.None,
+        border_width: 0.0,
+        ink_strokes: vec.Vec::<vec.Vec<(f64, f64)>>.new(),
+    };
+}
+
+pub fn stamp(page_index: usize, rect: ops.Rect, label: &str) -> Annotation {
+    let eff = if label.len() == 0 then "DRAFT" else label;
+    return Annotation.{
+        page_index: page_index,
+        rect: rect,
+        kind: AnnotKind.Stamp(string.String.from_str(eff)),
+        contents: string.String.from_str(eff),
+        color_rgb: Option.Some((0.8, 0.12, 0.12)),
+        fill_color_rgb: Option.None,
+        border_width: 1.5,
+        ink_strokes: vec.Vec::<vec.Vec<(f64, f64)>>.new(),
+    };
+}
+
+pub fn ink(
+    page_index: usize,
+    strokes: vec.Vec<vec.Vec<(f64, f64)>>,
+    color_rgb: (f64, f64, f64),
+    stroke_width: f64,
+) -> Annotation {
+    let mut has_pt = false;
+    let mut min_x: f64 = 0.0;
+    let mut min_y: f64 = 0.0;
+    let mut max_x: f64 = 0.0;
+    let mut max_y: f64 = 0.0;
+    for s in &strokes {
+        for p in s {
+            let (px, py) = *p;
+            if !has_pt {
+                min_x = px;
+                max_x = px;
+                min_y = py;
+                max_y = py;
+                has_pt = true;
+            } else {
+                min_x = min_x.min(px);
+                max_x = max_x.max(px);
+                min_y = min_y.min(py);
+                max_y = max_y.max(py);
+            }
+        }
+    }
+    let pad = if stroke_width > 0.0 then stroke_width else 0.0;
+    let rect = if has_pt
+        then ops.Rect.{
+            llx: min_x - pad,
+            lly: min_y - pad,
+            urx: max_x + pad,
+            ury: max_y + pad,
+        }
+        else ops.Rect.{ llx: 0.0, lly: 0.0, urx: 10.0, ury: 10.0 };
+    return Annotation.{
+        page_index: page_index,
+        rect: rect,
+        kind: AnnotKind.Ink,
+        contents: string.String.new(),
+        color_rgb: Option.Some(color_rgb),
+        fill_color_rgb: Option.None,
+        border_width: stroke_width,
+        ink_strokes: strokes,
+    };
+}
+
+fn add_border_array(store: &mut types.CosStore, border_width: f64) -> idx.Id<types.ObjSlot> {
+    let arr = vec.Vec.from_slice(&[store.add_int(0), store.add_int(0), store.add_real(border_width)]);
+    return store.add_array(arr);
+}
+
+fn add_quadpoints_array(store: &mut types.CosStore, rect: ops.Rect, qp: &[f64]) -> idx.Id<types.ObjSlot> {
+    if qp.len() == 0 {
+        let arr = vec.Vec.from_slice(&[
+            store.add_real(rect.llx),
+            store.add_real(rect.ury),
+            store.add_real(rect.urx),
+            store.add_real(rect.ury),
+            store.add_real(rect.llx),
+            store.add_real(rect.lly),
+            store.add_real(rect.urx),
+            store.add_real(rect.lly),
+        ]);
+        return store.add_array(arr);
+    }
+    let mut arr = vec.Vec::<idx.Id<types.ObjSlot>>.with_capacity(qp.len());
+    for q in qp {
+        arr.push(store.add_real(*q));
+    }
+    return store.add_array(arr);
+}
+
+fn push_stream_real(store: &mut types.CosStore, out: &mut vec.Vec<u8>, v: f64) {
+    let rid = store.add_real(v);
+    writer.write_obj(store, rid, out);
+}
+
+fn normalize_rect(r: ops.Rect) -> ops.Rect {
+    let llx = if r.llx <= r.urx then r.llx else r.urx;
+    let urx = if r.llx <= r.urx then r.urx else r.llx;
+    let lly = if r.lly <= r.ury then r.lly else r.ury;
+    let ury = if r.lly <= r.ury then r.ury else r.lly;
+    return ops.Rect.{ llx: llx, lly: lly, urx: urx, ury: ury };
+}
+
+fn line_bbox_rect(r: ops.Rect, border_width: f64) -> ops.Rect {
+    let nr = normalize_rect(r);
+    let pad = if border_width > 0.0 then border_width else 1.0;
+    return ops.Rect.{
+        llx: nr.llx - pad,
+        lly: nr.lly - pad,
+        urx: nr.urx + pad,
+        ury: nr.ury + pad,
+    };
+}
+
+fn add_rgb_array(store: &mut types.CosStore, rgb: (f64, f64, f64)) -> idx.Id<types.ObjSlot> {
+    let c_arr = vec.Vec.from_slice(&[store.add_real(rgb.0), store.add_real(rgb.1), store.add_real(rgb.2)]);
+    return store.add_array(c_arr);
+}
+
+fn push_stream_rgb(store: &mut types.CosStore, out: &mut vec.Vec<u8>, rgb: (f64, f64, f64), op: &str) {
+    push_stream_real(store, out, rgb.0);
+    out.push(0x20);
+    push_stream_real(store, out, rgb.1);
+    out.push(0x20);
+    push_stream_real(store, out, rgb.2);
+    out.push(0x20);
+    out.extend_from_slice(mem.str_bytes(op));
+}
+
+fn push_stream_pt(store: &mut types.CosStore, out: &mut vec.Vec<u8>, x: f64, y: f64, op: &str) {
+    push_stream_real(store, out, x);
+    out.push(0x20);
+    push_stream_real(store, out, y);
+    out.push(0x20);
+    out.extend_from_slice(mem.str_bytes(op));
+}
+
+fn build_ap_form_xobject(
+    store: &mut types.CosStore,
+    objs: &mut vec.Vec<writer.IndirectObj>,
+    next_num: &mut u32,
+    bbox: ops.Rect,
+    stm_data: vec.Vec<u8>,
+) -> idx.Id<types.ObjSlot> {
+    let mut st_dict = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut st_dict, "Type", store.add_name("XObject"));
+    types.entries_set(&mut st_dict, "Subtype", store.add_name("Form"));
+    types.entries_set(&mut st_dict, "BBox", ops.make_rect_array(store, bbox));
+    let data_len = stm_data.len();
+    types.entries_set(&mut st_dict, "Length", store.add_int(data_len as% i64));
+
+    let ap_ref = types.ObjRef.{ num: *next_num, gen: 0 };
+    *next_num = *next_num + 1;
+    objs.push(writer.IndirectObj.{ obj_ref: ap_ref, id: store.add_stream(st_dict, stm_data) });
+
+    let mut ap_dict = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut ap_dict, "N", store.add_ref(ap_ref));
+    return store.add_dict(ap_dict);
+}
+
+fn add_ink_list_array(store: &mut types.CosStore, strokes: &[vec.Vec<(f64, f64)>]) -> idx.Id<types.ObjSlot> {
+    let mut outer = vec.Vec::<idx.Id<types.ObjSlot>>.with_capacity(strokes.len());
+    for s in strokes {
+        let mut inner = vec.Vec::<idx.Id<types.ObjSlot>>.with_capacity(s.len() * 2);
+        for p in s {
+            inner.push(store.add_real(p.0));
+            inner.push(store.add_real(p.1));
+        }
+        outer.push(store.add_array(inner));
+    }
+    return store.add_array(outer);
+}
+
+fn build_ink_ap_dict(
+    store: &mut types.CosStore,
+    objs: &mut vec.Vec<writer.IndirectObj>,
+    next_num: &mut u32,
+    rect: ops.Rect,
+    strokes: &[vec.Vec<(f64, f64)>],
+    color_rgb: Option<(f64, f64, f64)>,
+    border_width: f64,
+) -> idx.Id<types.ObjSlot> {
+    let (cr, cg, cb) = match color_rgb {
+        Option.Some(rgb) => rgb,
+        Option.None => (0.0, 0.0, 0.0),
+    };
+    let lw = if border_width > 0.0 then border_width else 1.0;
+
+    let mut stm_data = vec.Vec::<u8>.new();
+    stm_data.extend_from_slice(mem.str_bytes("q "));
+    push_stream_real(store, &mut stm_data, cr);
+    stm_data.push(0x20);
+    push_stream_real(store, &mut stm_data, cg);
+    stm_data.push(0x20);
+    push_stream_real(store, &mut stm_data, cb);
+    stm_data.extend_from_slice(mem.str_bytes(" RG "));
+    push_stream_real(store, &mut stm_data, lw);
+    stm_data.extend_from_slice(mem.str_bytes(" w 1 J 1 j"));
+
+    let mut has_path = false;
+    for s in strokes {
+        if s.len() == 0 {
+            continue;
+        }
+        has_path = true;
+        stm_data.push(0x20);
+        push_stream_real(store, &mut stm_data, s[0].0);
+        stm_data.push(0x20);
+        push_stream_real(store, &mut stm_data, s[0].1);
+        stm_data.extend_from_slice(mem.str_bytes(" m"));
+        if s.len() == 1 {
+            stm_data.push(0x20);
+            push_stream_real(store, &mut stm_data, s[0].0);
+            stm_data.push(0x20);
+            push_stream_real(store, &mut stm_data, s[0].1);
+            stm_data.extend_from_slice(mem.str_bytes(" l"));
+        } else {
+            for pi in 1..s.len() {
+                stm_data.push(0x20);
+                push_stream_real(store, &mut stm_data, s[pi].0);
+                stm_data.push(0x20);
+                push_stream_real(store, &mut stm_data, s[pi].1);
+                stm_data.extend_from_slice(mem.str_bytes(" l"));
+            }
+        }
+    }
+    if has_path {
+        stm_data.extend_from_slice(mem.str_bytes(" S Q"));
+    } else {
+        stm_data.extend_from_slice(mem.str_bytes(" Q"));
+    }
+
+    return build_ap_form_xobject(store, objs, next_num, rect, stm_data);
+}
+
+// shape_tag: 0u8 = Square, 1u8 = Circle, 2u8 = Line
+fn build_shape_ap_dict(
+    store: &mut types.CosStore,
+    objs: &mut vec.Vec<writer.IndirectObj>,
+    next_num: &mut u32,
+    shape_tag: u8,
+    rect: ops.Rect,
+    stroke_rgb: Option<(f64, f64, f64)>,
+    fill_rgb: Option<(f64, f64, f64)>,
+    border_width: f64,
+) -> idx.Id<types.ObjSlot> {
+    let srgb = match stroke_rgb {
+        Option.Some(rgb) => rgb,
+        Option.None => (0.0, 0.0, 0.0),
+    };
+    let lw = if border_width > 0.0 then border_width else 1.0;
+
+    let mut stm_data = vec.Vec::<u8>.new();
+    stm_data.extend_from_slice(mem.str_bytes("q "));
+    push_stream_rgb(store, &mut stm_data, srgb, "RG ");
+    push_stream_real(store, &mut stm_data, lw);
+    stm_data.extend_from_slice(mem.str_bytes(" w"));
+
+    if shape_tag == 2 {
+        let bbox = line_bbox_rect(rect, lw);
+        stm_data.extend_from_slice(mem.str_bytes(" 1 J "));
+        push_stream_pt(store, &mut stm_data, rect.llx, rect.lly, "m ");
+        push_stream_pt(store, &mut stm_data, rect.urx, rect.ury, "l S Q");
+        return build_ap_form_xobject(store, objs, next_num, bbox, stm_data);
+    }
+
+    let nr = normalize_rect(rect);
+    let w = nr.urx - nr.llx;
+    let h = nr.ury - nr.lly;
+    let half = lw * 0.5;
+    let ix0 = if w > lw then nr.llx + half else nr.llx;
+    let iy0 = if h > lw then nr.lly + half else nr.lly;
+    let ix1 = if w > lw then nr.urx - half else nr.urx;
+    let iy1 = if h > lw then nr.ury - half else nr.ury;
+
+    let mut has_fill = false;
+    match fill_rgb {
+        Option.Some(frgb) => {
+            stm_data.push(0x20);
+            push_stream_rgb(store, &mut stm_data, frgb, "rg");
+            has_fill = true;
+        }
+        Option.None => {}
+    }
+
+    if shape_tag == 0 {
+        stm_data.push(0x20);
+        push_stream_real(store, &mut stm_data, ix0);
+        stm_data.push(0x20);
+        push_stream_real(store, &mut stm_data, iy0);
+        stm_data.push(0x20);
+        push_stream_real(store, &mut stm_data, ix1 - ix0);
+        stm_data.push(0x20);
+        push_stream_real(store, &mut stm_data, iy1 - iy0);
+        stm_data.extend_from_slice(if has_fill then mem.str_bytes(" re B Q") else mem.str_bytes(" re S Q"));
+        return build_ap_form_xobject(store, objs, next_num, nr, stm_data);
+    }
+
+    // Circle: 4-segment cubic Bezier ellipse
+    let cx = (ix0 + ix1) * 0.5;
+    let cy = (iy0 + iy1) * 0.5;
+    let rx = (ix1 - ix0) * 0.5;
+    let ry = (iy1 - iy0) * 0.5;
+    let kx = rx * BEZIER_CIRCLE_KAPPA;
+    let ky = ry * BEZIER_CIRCLE_KAPPA;
+
+    stm_data.push(0x20);
+    push_stream_pt(store, &mut stm_data, cx + rx, cy, "m ");
+    push_stream_pt(store, &mut stm_data, cx + rx, cy + ky, "");
+    push_stream_pt(store, &mut stm_data, cx + kx, cy + ry, "");
+    push_stream_pt(store, &mut stm_data, cx, cy + ry, "c ");
+    push_stream_pt(store, &mut stm_data, cx - kx, cy + ry, "");
+    push_stream_pt(store, &mut stm_data, cx - rx, cy + ky, "");
+    push_stream_pt(store, &mut stm_data, cx - rx, cy, "c ");
+    push_stream_pt(store, &mut stm_data, cx - rx, cy - ky, "");
+    push_stream_pt(store, &mut stm_data, cx - kx, cy - ry, "");
+    push_stream_pt(store, &mut stm_data, cx, cy - ry, "c ");
+    push_stream_pt(store, &mut stm_data, cx + kx, cy - ry, "");
+    push_stream_pt(store, &mut stm_data, cx + rx, cy - ky, "");
+    push_stream_pt(store, &mut stm_data, cx + rx, cy, "c ");
+    stm_data.extend_from_slice(if has_fill then mem.str_bytes("h B Q") else mem.str_bytes("h S Q"));
+    return build_ap_form_xobject(store, objs, next_num, nr, stm_data);
+}
+
+fn sanitize_stamp_name(label: &str) -> string.String {
+    let bytes = mem.str_bytes(label);
+    let mut out = vec.Vec::<u8>.with_capacity(bytes.len());
+    for bp in bytes {
+        let b = *bp;
+        if b > chars.SPACE && b <= chars.TILDE && !chars.is_delimiter(b) && b != chars.HASH {
+            out.push(b);
+        }
+    }
+    if out.is_empty() {
+        return string.String.from_str("Draft");
+    }
+    return match string.String.from_utf8(out) {
+        Result.Ok(s) => s,
+        Result.Err(_) => string.String.from_str("Draft"),
+    };
+}
+
+fn clean_pdf_name_string(raw: &str) -> string.String {
+    let bytes = mem.str_bytes(raw);
+    let start: usize = if bytes.len() > 0 && bytes[0] == chars.SLASH then 1 else 0;
+    let mut out = vec.Vec::<u8>.with_capacity(bytes.len() - start);
+    let mut i = start;
+    while i < bytes.len() {
+        if bytes[i] == chars.HASH && i + 2 < bytes.len() {
+            let h1_opt = chars.hex_val(bytes[i + 1]);
+            let h2_opt = chars.hex_val(bytes[i + 2]);
+            match (h1_opt, h2_opt) {
+                (Option.Some(h1), Option.Some(h2)) => {
+                    let b = (h1 << 4) | h2;
+                    if b != 0 {
+                        out.push(b);
+                        i = i + 3;
+                        continue;
+                    }
+                }
+                _ => {}
+            }
+        }
+        out.push(bytes[i]);
+        i = i + 1;
+    }
+    return match string.String.from_utf8(out) {
+        Result.Ok(s) => s,
+        Result.Err(_) => string.String.from_str(raw),
+    };
+}
+
+fn count_utf8_chars(s: &str) -> usize {
+    let bytes = mem.str_bytes(s);
+    let mut cnt: usize = 0;
+    for bp in bytes {
+        if (*bp & 0xC0) != 0x80 {
+            cnt = cnt + 1;
+        }
+    }
+    return if cnt == 0 then 1 else cnt;
+}
+
+fn clamp_markup_lw(h: f64) -> f64 {
+    if h <= 0.0 {
+        return 1.5;
+    }
+    return (h * 0.08).clamp(1.2, 3.0);
+}
+
+fn build_markup_ap_dict(
+    store: &mut types.CosStore,
+    objs: &mut vec.Vec<writer.IndirectObj>,
+    next_num: &mut u32,
+    is_strikeout: bool,
+    rect: ops.Rect,
+    color_rgb: Option<(f64, f64, f64)>,
+    qp: &[f64],
+) -> idx.Id<types.ObjSlot> {
+    let nr = normalize_rect(rect);
+    let (cr, cg, cb_col) = match color_rgb {
+        Option.Some(rgb) => rgb,
+        Option.None => if is_strikeout then (0.85, 0.15, 0.15) else (0.1, 0.45, 0.9),
+    };
+
+    let mut cb = stream.ContentBuilder.new();
+    cb.save_state();
+    cb.set_stroke_rgb(cr, cg, cb_col);
+
+    if qp.len() >= 8 && (qp.len() % 8) == 0 {
+        let quad_count = qp.len() / 8;
+        for qi in 0..quad_count {
+            let base = qi * 8;
+            let mut min_x = qp[base];
+            let mut max_x = qp[base];
+            let mut min_y = qp[base + 1];
+            let mut max_y = qp[base + 1];
+            for k in 1..4usize {
+                let qx = qp[base + k * 2];
+                let qy = qp[base + k * 2 + 1];
+                min_x = min_x.min(qx);
+                max_x = max_x.max(qx);
+                min_y = min_y.min(qy);
+                max_y = max_y.max(qy);
+            }
+            let qh = max_y - min_y;
+            let lw = clamp_markup_lw(qh);
+            let mut line_y = if is_strikeout
+                then (min_y + max_y) * 0.5
+                else min_y + (if qh * 0.12 > 1.5 then qh * 0.12 else 1.5);
+            if max_y > min_y && line_y > max_y {
+                line_y = max_y;
+            }
+            cb.set_line_width(lw);
+            cb.move_to(min_x, line_y);
+            cb.line_to(max_x, line_y);
+            cb.stroke();
+        }
+    } else {
+        let h = nr.ury - nr.lly;
+        let lw = clamp_markup_lw(h);
+        let mut line_y = if is_strikeout
+            then (nr.lly + nr.ury) * 0.5
+            else nr.lly + (if h * 0.12 > 1.5 then h * 0.12 else 1.5);
+        if h > 0.0 && line_y > nr.ury {
+            line_y = nr.ury;
+        }
+        cb.set_line_width(lw);
+        cb.move_to(nr.llx, line_y);
+        cb.line_to(nr.urx, line_y);
+        cb.stroke();
+    }
+
+    cb.restore_state();
+    return build_ap_form_xobject(store, objs, next_num, nr, cb.finish());
+}
+
+fn estimate_helv_bold_em_width(label: &str) -> f64 {
+    let bytes = mem.str_bytes(label);
+    let mut sum: f64 = 0.0;
+    for bp in bytes {
+        let b = *bp;
+        // UTF-8 continuation bytes belong to the leading codepoint.
+        if (b & 0xC0) == 0x80 {
+            continue;
+        }
+        let w: f64 = if b == chars.SPACE
+            then 0.278
+            else if b == 0x2D
+            then 0.333
+            else if b >= chars.ZERO && b <= chars.NINE
+            then 0.556
+            else if b == 0x49
+            then 0.278
+            else if b == 0x4A
+            then 0.556
+            else if b == 0x4D
+            then 0.833
+            else if b == 0x57
+            then 0.944
+            else if b == 0x46 || b == 0x4C || b == 0x54 || b == 0x5A
+            then 0.611
+            else if b == 0x45 || b == 0x50 || b == 0x53 || b == 0x56 || b == 0x58 || b == 0x59
+            then 0.667
+            else if b == 0x47 || b == 0x4F || b == 0x51
+            then 0.778
+            else if b >= 0x41 && b <= 0x5A
+            then 0.722
+            else if b == 0x69 || b == 0x6A || b == 0x6C || b == 0x66 || b == 0x74 || b == 0x72
+            then 0.333
+            else if b == 0x6D || b == 0x77
+            then 0.833
+            else if b >= 0x61 && b <= 0x7A
+            then 0.580
+            else 0.620;
+        sum = sum + w;
+    }
+    return if sum < 0.5 then 0.5 else sum;
+}
+
+fn build_stamp_ap_dict(
+    store: &mut types.CosStore,
+    objs: &mut vec.Vec<writer.IndirectObj>,
+    next_num: &mut u32,
+    rect: ops.Rect,
+    label: &str,
+    color_rgb: Option<(f64, f64, f64)>,
+    border_width: f64,
+) -> idx.Id<types.ObjSlot> {
+    let nr = normalize_rect(rect);
+    let eff_label = if label.len() == 0 then "DRAFT" else label;
+    let (cr, cg, cb_col) = match color_rgb {
+        Option.Some(rgb) => rgb,
+        Option.None => (0.8, 0.12, 0.12),
+    };
+    let lw = if border_width > 0.0 then border_width else 1.5;
+    let w = nr.urx - nr.llx;
+    let h = nr.ury - nr.lly;
+
+    let ox = nr.llx + lw * 0.5;
+    let oy = nr.lly + lw * 0.5;
+    let ow = if w > lw then w - lw else w;
+    let oh = if h > lw then h - lw else h;
+
+    let mut cb = stream.ContentBuilder.new();
+    cb.save_state();
+    cb.set_stroke_rgb(cr, cg, cb_col);
+    cb.set_line_width(lw);
+    cb.rect(ox, oy, ow, oh);
+    cb.stroke();
+
+    if ow > 8.0 && oh > 8.0 {
+        let inner_lw = if lw * 0.5 >= 0.5 then lw * 0.5 else 0.5;
+        cb.set_line_width(inner_lw);
+        cb.rect(ox + 3.0, oy + 3.0, ow - 6.0, oh - 6.0);
+        cb.stroke();
+    }
+
+    let em_w = estimate_helv_bold_em_width(eff_label);
+    let avail_w = if ow > 14.0 then ow - 14.0 else ow * 0.8;
+    let avail_h = if oh > 12.0 then oh - 12.0 else oh * 0.7;
+    let fs_h = avail_h * 0.72;
+    let fs_w = if avail_w > 0.0 then avail_w / em_w else 5.0;
+    let fs_raw = if fs_h < fs_w then fs_h else fs_w;
+    let fs_cap = if fs_raw > 36.0 then 36.0 else fs_raw;
+    let fs = if fs_cap < 4.0 then 4.0 else fs_cap;
+
+    let est_w = em_w * fs;
+    let tx = nr.llx + (w - est_w) * 0.5;
+    let ty = nr.lly + (h - fs * 0.718) * 0.5;
+
+    cb.begin_text();
+    cb.set_fill_rgb(cr, cg, cb_col);
+    cb.set_font("F1", fs);
+    cb.text_move(tx, ty);
+    cb.show_text(eff_label);
+    cb.end_text();
+    cb.restore_state();
+
+    let mut font_dict = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut font_dict, "Type", store.add_name("Font"));
+    types.entries_set(&mut font_dict, "Subtype", store.add_name("Type1"));
+    types.entries_set(&mut font_dict, "BaseFont", store.add_name("Helvetica-Bold"));
+    let font_ref = types.ObjRef.{ num: *next_num, gen: 0 };
+    *next_num = *next_num + 1;
+    objs.push(writer.IndirectObj.{ obj_ref: font_ref, id: store.add_dict(font_dict) });
+
+    let mut font_map = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut font_map, "F1", store.add_ref(font_ref));
+    let mut res_dict = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut res_dict, "Font", store.add_dict(font_map));
+
+    let stm_data = cb.finish();
+    let mut st_dict = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut st_dict, "Type", store.add_name("XObject"));
+    types.entries_set(&mut st_dict, "Subtype", store.add_name("Form"));
+    types.entries_set(&mut st_dict, "BBox", ops.make_rect_array(store, nr));
+    types.entries_set(&mut st_dict, "Resources", store.add_dict(res_dict));
+    types.entries_set(&mut st_dict, "Length", store.add_int(stm_data.len() as% i64));
+
+    let ap_ref = types.ObjRef.{ num: *next_num, gen: 0 };
+    *next_num = *next_num + 1;
+    objs.push(writer.IndirectObj.{ obj_ref: ap_ref, id: store.add_stream(st_dict, stm_data) });
+
+    let mut ap_dict = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut ap_dict, "N", store.add_ref(ap_ref));
+    return store.add_dict(ap_dict);
+}
+
+fn build_annot_dict(
+    store: &mut types.CosStore,
+    objs: &mut vec.Vec<writer.IndirectObj>,
+    next_num: &mut u32,
+    page_refs: &[types.ObjRef],
+    annot: &Annotation,
+) -> idx.Id<types.ObjSlot> {
+    let mut dict = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut dict, "Type", store.add_name("Annot"));
+    let dict_rect = match &annot.kind {
+        AnnotKind.Line => line_bbox_rect(annot.rect, annot.border_width),
+        AnnotKind.Square => normalize_rect(annot.rect),
+        AnnotKind.Circle => normalize_rect(annot.rect),
+        AnnotKind.Underline(_) => normalize_rect(annot.rect),
+        AnnotKind.StrikeOut(_) => normalize_rect(annot.rect),
+        AnnotKind.Stamp(_) => normalize_rect(annot.rect),
+        _ => annot.rect,
+    };
+    types.entries_set(&mut dict, "Rect", ops.make_rect_array(store, dict_rect));
+    types.entries_set(&mut dict, "P", store.add_ref(page_refs[annot.page_index]));
+    types.entries_set(&mut dict, "F", store.add_int(4));
+    types.entries_set(&mut dict, "Border", add_border_array(store, annot.border_width));
+
+    match annot.color_rgb {
+        Option.Some(rgb) => {
+            types.entries_set(&mut dict, "C", add_rgb_array(store, rgb));
+        }
+        Option.None => {}
+    }
+
+    match annot.fill_color_rgb {
+        Option.Some(frgb) => {
+            types.entries_set(&mut dict, "IC", add_rgb_array(store, frgb));
+        }
+        Option.None => {}
+    }
+
+    if !annot.contents.is_empty() {
+        let encoded = ops.encode_pdf_text_string(annot.contents.as_str());
+        types.entries_set(&mut dict, "Contents", store.add_str_vec(encoded));
+    }
+
+    match &annot.kind {
+        AnnotKind.LinkUri(uri) => {
+            types.entries_set(&mut dict, "Subtype", store.add_name("Link"));
+            let mut action = vec.Vec::<types.DictEntry>.new();
+            types.entries_set(&mut action, "Type", store.add_name("Action"));
+            types.entries_set(&mut action, "S", store.add_name("URI"));
+            types.entries_set(&mut action, "URI", store.add_str(uri.as_bytes()));
+            types.entries_set(&mut dict, "A", store.add_dict(action));
+        }
+        AnnotKind.LinkGoTo(target) => {
+            types.entries_set(&mut dict, "Subtype", store.add_name("Link"));
+            let mut dest = vec.Vec::<idx.Id<types.ObjSlot>>.with_capacity(2);
+            dest.push(store.add_ref(page_refs[*target]));
+            dest.push(store.add_name("Fit"));
+            types.entries_set(&mut dict, "Dest", store.add_array(dest));
+        }
+        AnnotKind.TextNote => {
+            types.entries_set(&mut dict, "Subtype", store.add_name("Text"));
+            types.entries_set(&mut dict, "Name", store.add_name("Comment"));
+        }
+        AnnotKind.Highlight(qp) => {
+            types.entries_set(&mut dict, "Subtype", store.add_name("Highlight"));
+            types.entries_set(&mut dict, "QuadPoints", add_quadpoints_array(store, annot.rect, qp.as_slice()));
+        }
+        AnnotKind.FreeText => {
+            types.entries_set(&mut dict, "Subtype", store.add_name("FreeText"));
+            types.entries_set(&mut dict, "DA", store.add_str(mem.str_bytes("/Helv 12 Tf 0 g")));
+        }
+        AnnotKind.Ink => {
+            types.entries_set(&mut dict, "Subtype", store.add_name("Ink"));
+            types.entries_set(&mut dict, "InkList", add_ink_list_array(store, annot.ink_strokes.as_slice()));
+            let mut bs_dict = vec.Vec::<types.DictEntry>.new();
+            types.entries_set(&mut bs_dict, "W", store.add_real(annot.border_width));
+            types.entries_set(&mut dict, "BS", store.add_dict(bs_dict));
+            let ap_id = build_ink_ap_dict(
+                store,
+                objs,
+                next_num,
+                annot.rect,
+                annot.ink_strokes.as_slice(),
+                annot.color_rgb,
+                annot.border_width,
+            );
+            types.entries_set(&mut dict, "AP", ap_id);
+        }
+        AnnotKind.Square => {
+            types.entries_set(&mut dict, "Subtype", store.add_name("Square"));
+            let mut bs_dict = vec.Vec::<types.DictEntry>.new();
+            types.entries_set(&mut bs_dict, "W", store.add_real(annot.border_width));
+            types.entries_set(&mut dict, "BS", store.add_dict(bs_dict));
+            let ap_id = build_shape_ap_dict(
+                store,
+                objs,
+                next_num,
+                0,
+                annot.rect,
+                annot.color_rgb,
+                annot.fill_color_rgb,
+                annot.border_width,
+            );
+            types.entries_set(&mut dict, "AP", ap_id);
+        }
+        AnnotKind.Circle => {
+            types.entries_set(&mut dict, "Subtype", store.add_name("Circle"));
+            let mut bs_dict = vec.Vec::<types.DictEntry>.new();
+            types.entries_set(&mut bs_dict, "W", store.add_real(annot.border_width));
+            types.entries_set(&mut dict, "BS", store.add_dict(bs_dict));
+            let ap_id = build_shape_ap_dict(
+                store,
+                objs,
+                next_num,
+                1,
+                annot.rect,
+                annot.color_rgb,
+                annot.fill_color_rgb,
+                annot.border_width,
+            );
+            types.entries_set(&mut dict, "AP", ap_id);
+        }
+        AnnotKind.Line => {
+            types.entries_set(&mut dict, "Subtype", store.add_name("Line"));
+            types.entries_set(&mut dict, "L", ops.make_rect_array(store, annot.rect));
+            let mut bs_dict = vec.Vec::<types.DictEntry>.new();
+            types.entries_set(&mut bs_dict, "W", store.add_real(annot.border_width));
+            types.entries_set(&mut dict, "BS", store.add_dict(bs_dict));
+            let ap_id = build_shape_ap_dict(
+                store,
+                objs,
+                next_num,
+                2,
+                annot.rect,
+                annot.color_rgb,
+                Option.None,
+                annot.border_width,
+            );
+            types.entries_set(&mut dict, "AP", ap_id);
+        }
+        AnnotKind.Underline(qp) => {
+            types.entries_set(&mut dict, "Subtype", store.add_name("Underline"));
+            types.entries_set(&mut dict, "QuadPoints", add_quadpoints_array(store, dict_rect, qp.as_slice()));
+            let ap_id = build_markup_ap_dict(
+                store,
+                objs,
+                next_num,
+                false,
+                dict_rect,
+                annot.color_rgb,
+                qp.as_slice(),
+            );
+            types.entries_set(&mut dict, "AP", ap_id);
+        }
+        AnnotKind.StrikeOut(qp) => {
+            types.entries_set(&mut dict, "Subtype", store.add_name("StrikeOut"));
+            types.entries_set(&mut dict, "QuadPoints", add_quadpoints_array(store, dict_rect, qp.as_slice()));
+            let ap_id = build_markup_ap_dict(
+                store,
+                objs,
+                next_num,
+                true,
+                dict_rect,
+                annot.color_rgb,
+                qp.as_slice(),
+            );
+            types.entries_set(&mut dict, "AP", ap_id);
+        }
+        AnnotKind.Stamp(lbl) => {
+            let eff_label = if lbl.is_empty()
+                then (if annot.contents.is_empty() then "DRAFT" else annot.contents.as_str())
+                else lbl.as_str();
+            types.entries_set(&mut dict, "Subtype", store.add_name("Stamp"));
+            let name_tok = sanitize_stamp_name(eff_label);
+            types.entries_set(&mut dict, "Name", store.add_name(name_tok.as_str()));
+            if annot.contents.is_empty() {
+                let encoded = ops.encode_pdf_text_string(eff_label);
+                types.entries_set(&mut dict, "Contents", store.add_str_vec(encoded));
+            }
+            let ap_id = build_stamp_ap_dict(
+                store,
+                objs,
+                next_num,
+                dict_rect,
+                eff_label,
+                annot.color_rgb,
+                annot.border_width,
+            );
+            types.entries_set(&mut dict, "AP", ap_id);
+        }
+    }
+
+    return store.add_dict(dict);
+}
+
+pub fn write_annotations_to_store(
+    store: &mut types.CosStore,
+    objs: &mut vec.Vec<writer.IndirectObj>,
+    next_num: &mut u32,
+    page_refs: &[types.ObjRef],
+    page_ids: &[idx.Id<types.ObjSlot>],
+    annots: &[Annotation],
+) -> Result<(), error.PdfError> {
+    if annots.len() == 0 {
+        return Result.Ok(());
+    }
+
+    for annot in annots {
+        if annot.page_index >= page_refs.len() || annot.page_index >= page_ids.len() {
+            return Result.Err(error.PdfError.ObjectNotFound);
+        }
+        match &annot.kind {
+            AnnotKind.LinkGoTo(target) => {
+                if *target >= page_refs.len() {
+                    return Result.Err(error.PdfError.ObjectNotFound);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let mut per_page = vec.Vec::<vec.Vec<types.ObjRef>>.with_capacity(page_refs.len());
+    for _ in 0..page_refs.len() {
+        per_page.push(vec.Vec::<types.ObjRef>.new());
+    }
+
+    for annot in annots {
+        let annot_ref = types.ObjRef.{ num: *next_num, gen: 0 };
+        *next_num = *next_num + 1;
+        let dict_id = build_annot_dict(store, objs, next_num, page_refs, annot);
+        objs.push(writer.IndirectObj.{ obj_ref: annot_ref, id: dict_id });
+        per_page[annot.page_index].push(annot_ref);
+    }
+
+    for p in 0..page_refs.len() {
+        if !per_page[p].is_empty() {
+            ops.append_page_annots(store, objs, page_ids[p], per_page[p].as_slice());
+        }
+    }
+
+    return Result.Ok(());
+}
+
+/// Append `annots` via an incremental suffix without copying or re-serializing existing pages.
+/// Returns `Ok(None)` when the document structure cannot safely use incremental updates so callers
+/// can fall back to full rewrite.
+pub fn try_add_annotations_incremental(
+    d: &mut doc.PdfDocument,
+    annots: &[Annotation],
+) -> Result<Option<(vec.Vec<u8>, vec.Vec<(u32, u16, usize)>, u32)>, error.PdfError> {
+    if annots.len() == 0 {
+        return Result.Ok(Option.None);
+    }
+
+    let Option.Some(meta) = d.prepare_incremental() else {
+        return Result.Ok(Option.None);
+    };
+
+    let page_refs = d.page_refs()?;
+    for annot in annots {
+        if annot.page_index >= page_refs.len() {
+            return Result.Err(error.PdfError.ObjectNotFound);
+        }
+        match &annot.kind {
+            AnnotKind.LinkGoTo(target) => {
+                if *target >= page_refs.len() {
+                    return Result.Err(error.PdfError.ObjectNotFound);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let mut next_num: u32 = meta.next_num;
+    let mut tmp_store = types.CosStore.new();
+    let mut updated_objs = vec.Vec::<writer.IndirectObj>.new();
+
+    let mut touched_pages = vec.Vec::<usize>.new();
+    let mut touched_refs = vec.Vec::<vec.Vec<types.ObjRef>>.new();
+    for annot in annots {
+        let annot_ref = types.ObjRef.{ num: next_num, gen: 0 };
+        next_num = next_num + 1;
+        let dict_id = build_annot_dict(&mut tmp_store, &mut updated_objs, &mut next_num, page_refs.as_slice(), annot);
+        updated_objs.push(writer.IndirectObj.{ obj_ref: annot_ref, id: dict_id });
+
+        let pi = annot.page_index;
+        let mut slot_idx: Option<usize> = Option.None;
+        for ti in 0..touched_pages.len() {
+            if touched_pages[ti] == pi {
+                slot_idx = Option.Some(ti);
+                break;
+            }
+        }
+        match slot_idx {
+            Option.Some(si) => {
+                touched_refs[si].push(annot_ref);
+            }
+            Option.None => {
+                touched_pages.push(pi);
+                let mut v = vec.Vec::<types.ObjRef>.with_capacity(1);
+                v.push(annot_ref);
+                touched_refs.push(v);
+            }
+        }
+    }
+
+    for ti in 0..touched_pages.len() {
+        let page_ref = page_refs[touched_pages[ti]];
+        let page_id = d.get_object(page_ref.num)?;
+        let added = touched_refs[ti].as_slice();
+
+        let mut handled_indirect_annots = false;
+        match d.store.dict_get(page_id, "Annots") {
+            Option.Some(raw_annots_id) => {
+                match d.store.get(raw_annots_id) {
+                    types.CosObj.Ref(annots_ref_val) => {
+                        let annots_ref = *annots_ref_val;
+                        let arr_id = d.get_object(annots_ref.num)?;
+                        let mut existing_ids = vec.Vec::<idx.Id<types.ObjSlot>>.new();
+                        let mut is_arr = false;
+                        match d.store.get(arr_id) {
+                            types.CosObj.Array(arr) => {
+                                is_arr = true;
+                                existing_ids.extend_from_slice(arr.as_slice());
+                            }
+                            _ => {}
+                        }
+                        if !is_arr {
+                            return Result.Ok(Option.None);
+                        }
+                        let mut new_elems = vec.Vec::<idx.Id<types.ObjSlot>>.with_capacity(existing_ids.len() + added.len());
+                        for eid in &existing_ids {
+                            new_elems.push(doc.clone_cos_obj_shallow(&d.store, d.src_bytes(), &mut tmp_store, *eid, 0));
+                        }
+                        for aref in added {
+                            new_elems.push(tmp_store.add_ref(*aref));
+                        }
+                        let new_arr_id = tmp_store.add_array(new_elems);
+                        updated_objs.push(writer.IndirectObj.{ obj_ref: annots_ref, id: new_arr_id });
+                        handled_indirect_annots = true;
+                    }
+                    _ => {}
+                }
+            }
+            Option.None => {}
+        }
+
+        if !handled_indirect_annots {
+            let cloned_page_id = doc.clone_cos_obj_shallow(&d.store, d.src_bytes(), &mut tmp_store, page_id, 0);
+            let mut new_elems = vec.Vec::<idx.Id<types.ObjSlot>>.new();
+            let mut existing_direct = vec.Vec::<idx.Id<types.ObjSlot>>.new();
+            let mut is_dict = false;
+            match tmp_store.get(cloned_page_id) {
+                types.CosObj.Dict(es) => {
+                    is_dict = true;
+                    match types.entries_get(es.as_slice(), "Annots") {
+                        Option.Some(dir_arr_id) => {
+                            match tmp_store.get(dir_arr_id) {
+                                types.CosObj.Array(arr) => {
+                                    existing_direct.extend_from_slice(arr.as_slice());
+                                }
+                                _ => {}
+                            }
+                        }
+                        Option.None => {}
+                    }
+                }
+                _ => {}
+            }
+            if !is_dict {
+                return Result.Ok(Option.None);
+            }
+            new_elems.extend_from_slice(existing_direct.as_slice());
+            for aref in added {
+                new_elems.push(tmp_store.add_ref(*aref));
+            }
+            let new_arr_id = tmp_store.add_array(new_elems);
+            match tmp_store.get_mut(cloned_page_id) {
+                types.CosObj.Dict(es) => {
+                    types.entries_set(es, "Annots", new_arr_id);
+                }
+                _ => {}
+            }
+            updated_objs.push(writer.IndirectObj.{ obj_ref: page_ref, id: cloned_page_id });
+        }
+    }
+
+    let res = d.finalize_incremental(meta, &mut tmp_store, updated_objs.as_slice(), next_num)?;
+    return Result.Ok(Option.Some(res));
+}
+
+pub fn add_annotations_maybe_pw(
+    pdf_bytes: &[u8],
+    password_opt: Option<&[u8]>,
+    annots: &[Annotation],
+) -> Result<vec.Vec<u8>, error.PdfError> {
+    let mut copied = ops.copy_all_pages_full_maybe_pw(pdf_bytes, password_opt)?;
+    write_annotations_to_store(
+        &mut copied.store,
+        &mut copied.objs,
+        &mut copied.next_obj_num,
+        copied.page_refs.as_slice(),
+        copied.page_ids.as_slice(),
+        annots,
+    )?;
+    return Result.Ok(writer.write_pdf(&copied.store, copied.objs.as_slice(), copied.cat_ref, copied.info_ref));
+}
+
+pub fn add_annotations(pdf_bytes: &[u8], annots: &[Annotation]) -> Result<vec.Vec<u8>, error.PdfError> {
+    return add_annotations_maybe_pw(pdf_bytes, Option.None, annots);
+}
+
+rec fn collect_page_nums(
+    d: &mut doc.PdfDocument,
+    node_ref: types.ObjRef,
+    visited: &mut map.HashMap<u32, bool>,
+    out: &mut vec.Vec<u32>,
+    depth: u32,
+) -> Result<(), error.PdfError> {
+    if depth > 128 || visited.contains_key(&node_ref.num) {
+        return Result.Ok(());
+    }
+    let _ = visited.insert(node_ref.num, true);
+
+    let Result.Ok(node_id) = d.get_object(node_ref.num) else {
+        return Result.Ok(());
+    };
+    let mut is_page = false;
+    if doc.is_page_leaf(&d.store, node_id) {
+        is_page = true;
+    }
+    if is_page {
+        out.push(node_ref.num);
+        return Result.Ok(());
+    }
+
+    let mut kids_val_opt = d.store.dict_get(node_id, "Kids");
+    let mut kids_id = idx.Id::<types.ObjSlot>.none();
+    let mut has_kids = false;
+    match kids_val_opt {
+        Option.Some(raw_k) => {
+            kids_id = d.resolve_obj_id(raw_k).unwrap_or(raw_k);
+            has_kids = true;
+        }
+        Option.None => {}
+    }
+    if !has_kids {
+        return Result.Ok(());
+    }
+
+    let mut kid_refs = vec.Vec::<types.ObjRef>.new();
+    match d.store.get(kids_id) {
+        types.CosObj.Array(arr) => {
+            for item in arr {
+                match d.store.get(*item) {
+                    types.CosObj.Ref(r) => {
+                        kid_refs.push(*r);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        _ => {}
+    }
+
+    for kr in &kid_refs {
+        collect_page_nums(d, *kr, visited, out, depth + 1)?;
+    }
+    return Result.Ok(());
+}
+
+fn read_number(d: &mut doc.PdfDocument, id: idx.Id<types.ObjSlot>) -> Result<Option<f64>, error.PdfError> {
+    let resolved = d.resolve_obj_id(id)?;
+    return match d.store.get(resolved) {
+        types.CosObj.Int(n) => Result.Ok(Option.Some(*n as~ f64)),
+        types.CosObj.Real(r) => Result.Ok(Option.Some(*r)),
+        _ => Result.Ok(Option.None),
+    };
+}
+
+fn read_number_array(d: &mut doc.PdfDocument, id: idx.Id<types.ObjSlot>) -> Result<vec.Vec<f64>, error.PdfError> {
+    let resolved = d.resolve_obj_id(id)?;
+    let mut elems = vec.Vec::<idx.Id<types.ObjSlot>>.new();
+    match d.store.get(resolved) {
+        types.CosObj.Array(arr) => {
+            elems.extend_from_slice(arr.as_slice());
+        }
+        _ => {}
+    }
+    let mut out = vec.Vec::<f64>.with_capacity(elems.len());
+    for elem in &elems {
+        match read_number(d, *elem)? {
+            Option.Some(v) => { out.push(v); }
+            Option.None => {}
+        }
+    }
+    return Result.Ok(out);
+}
+
+fn read_coords_4(d: &mut doc.PdfDocument, annot_id: idx.Id<types.ObjSlot>, key: &str) -> Result<Option<ops.Rect>, error.PdfError> {
+    match d.store.dict_get(annot_id, key) {
+        Option.Some(rect_id) => {
+            let nums = read_number_array(d, rect_id)?;
+            if nums.len() >= 4 {
+                return Result.Ok(
+                    Option.Some(
+                        ops.Rect.{
+                            llx: nums[0],
+                            lly: nums[1],
+                            urx: nums[2],
+                            ury: nums[3],
+                        },
+                    ),
+                );
+            }
+        }
+        Option.None => {}
+    }
+    return Result.Ok(Option.None);
+}
+
+fn read_rect_field(d: &mut doc.PdfDocument, annot_id: idx.Id<types.ObjSlot>) -> Result<ops.Rect, error.PdfError> {
+    match read_coords_4(d, annot_id, "Rect")? {
+        Option.Some(r) => { return Result.Ok(r); }
+        Option.None => {}
+    }
+    return Result.Ok(ops.Rect.{ llx: 0.0, lly: 0.0, urx: 0.0, ury: 0.0 });
+}
+
+fn read_contents_field(
+    d: &mut doc.PdfDocument,
+    annot_id: idx.Id<types.ObjSlot>,
+) -> Result<string.String, error.PdfError> {
+    match d.store.dict_get(annot_id, "Contents") {
+        Option.Some(c_id) => {
+            let resolved = d.resolve_obj_id(c_id)?;
+            match d.store.get(resolved) {
+                types.CosObj.Str(bytes) => {
+                    return Result.Ok(ops.decode_pdf_text_string(bytes.as_slice()));
+                }
+                _ => {}
+            }
+        }
+        Option.None => {}
+    }
+    return Result.Ok(string.String.new());
+}
+
+/// Annotation colour arrays (`/C`, `/IC`) may hold 1 (DeviceGray), 3 (DeviceRGB)
+/// or 4 (DeviceCMYK) components (ISO 32000-1 §12.5.2). Map all three to RGB;
+/// anything else (including the empty "transparent" array) is `None`.
+pub fn annot_color_components_to_rgb(nums: &[f64]) -> Option<(f64, f64, f64)> {
+    if nums.len() == 1 {
+        let g = nums[0].clamp(0.0, 1.0);
+        return Option.Some((g, g, g));
+    }
+    if nums.len() == 3 {
+        return Option.Some((nums[0], nums[1], nums[2]));
+    }
+    if nums.len() == 4 {
+        let c = nums[0].clamp(0.0, 1.0);
+        let m = nums[1].clamp(0.0, 1.0);
+        let y = nums[2].clamp(0.0, 1.0);
+        let k = nums[3].clamp(0.0, 1.0);
+        return Option.Some(((1.0 - c) * (1.0 - k), (1.0 - m) * (1.0 - k), (1.0 - y) * (1.0 - k)));
+    }
+    return Option.None;
+}
+
+fn read_rgb_field(
+    d: &mut doc.PdfDocument,
+    annot_id: idx.Id<types.ObjSlot>,
+    key: &str,
+) -> Result<Option<(f64, f64, f64)>, error.PdfError> {
+    match d.store.dict_get(annot_id, key) {
+        Option.Some(c_id) => {
+            let nums = read_number_array(d, c_id)?;
+            return Result.Ok(annot_color_components_to_rgb(nums.as_slice()));
+        }
+        Option.None => {}
+    }
+    return Result.Ok(Option.None);
+}
+
+fn read_color_field(
+    d: &mut doc.PdfDocument,
+    annot_id: idx.Id<types.ObjSlot>,
+) -> Result<Option<(f64, f64, f64)>, error.PdfError> {
+    return read_rgb_field(d, annot_id, "C");
+}
+
+fn read_border_width_field(d: &mut doc.PdfDocument, annot_id: idx.Id<types.ObjSlot>) -> Result<f64, error.PdfError> {
+    match d.store.dict_get(annot_id, "Border") {
+        Option.Some(b_id) => {
+            let nums = read_number_array(d, b_id)?;
+            if nums.len() >= 3 {
+                return Result.Ok(nums[2]);
+            }
+        }
+        Option.None => {}
+    }
+    match d.store.dict_get(annot_id, "BS") {
+        Option.Some(bs_raw) => {
+            let bs_id = d.resolve_obj_id(bs_raw)?;
+            match d.store.dict_get(bs_id, "W") {
+                Option.Some(w_raw) => {
+                    match read_number(d, w_raw)? {
+                        Option.Some(w) => { return Result.Ok(w); }
+                        Option.None => {}
+                    }
+                }
+                Option.None => {}
+            }
+        }
+        Option.None => {}
+    }
+    return Result.Ok(0.0);
+}
+
+fn read_ink_strokes_field(
+    d: &mut doc.PdfDocument,
+    annot_id: idx.Id<types.ObjSlot>,
+) -> Result<vec.Vec<vec.Vec<(f64, f64)>>, error.PdfError> {
+    let mut strokes = vec.Vec::<vec.Vec<(f64, f64)>>.new();
+    let Option.Some(list_raw) = d.store.dict_get(annot_id, "InkList") else {
+        return Result.Ok(strokes);
+    };
+    let list_id = d.resolve_obj_id(list_raw)?;
+    let mut stroke_ids = vec.Vec::<idx.Id<types.ObjSlot>>.new();
+    match d.store.get(list_id) {
+        types.CosObj.Array(arr) => {
+            stroke_ids.extend_from_slice(arr.as_slice());
+        }
+        _ => { return Result.Ok(strokes); }
+    }
+    for sid in &stroke_ids {
+        let nums = read_number_array(d, *sid)?;
+        let pair_cnt = nums.len() / 2;
+        let mut pts = vec.Vec::<(f64, f64)>.with_capacity(pair_cnt);
+        for k in 0..pair_cnt {
+            pts.push((nums[k * 2], nums[k * 2 + 1]));
+        }
+        strokes.push(pts);
+    }
+    return Result.Ok(strokes);
+}
+
+fn load_annot_named_dests(d: &mut doc.PdfDocument) -> Result<ops.NamedDestsContext, error.PdfError> {
+    match d.trailer_ref("Root") {
+        Option.Some(root_ref) => {
+            let cat_id = d.get_object(root_ref.num)?;
+            return ops.load_named_dests_context(d, cat_id);
+        }
+        Option.None => {}
+    }
+    return Result.Ok(ops.empty_named_dests_context());
+}
+
+fn read_link_kind(
+    d: &mut doc.PdfDocument,
+    annot_id: idx.Id<types.ObjSlot>,
+    named_dests: &mut ops.NamedDestsContext,
+    page_map: &map.HashMap<u32, usize>,
+    page_count: usize,
+) -> Result<Option<AnnotKind>, error.PdfError> {
+    match d.store.dict_get(annot_id, "A") {
+        Option.Some(raw_a) => {
+            let action_id = d.resolve_obj_id(raw_a)?;
+            let mut s_name = string.String.new();
+            match d.store.dict_get(action_id, "S") {
+                Option.Some(raw_s) => {
+                    let s_id = d.resolve_obj_id(raw_s)?;
+                    match d.store.get(s_id) {
+                        types.CosObj.Name(nm) => {
+                            s_name = string.String.from_str(nm.as_str());
+                        }
+                        _ => {}
+                    }
+                }
+                Option.None => {}
+            }
+            match s_name.as_str() {
+                "URI" => {
+                    match d.store.dict_get(action_id, "URI") {
+                        Option.Some(raw_uri) => {
+                            let uri_id = d.resolve_obj_id(raw_uri)?;
+                            match d.store.get(uri_id) {
+                                types.CosObj.Str(bytes) => {
+                                    let uri = ops.decode_pdf_text_string(bytes.as_slice());
+                                    return Result.Ok(Option.Some(AnnotKind.LinkUri(uri)));
+                                }
+                                _ => {}
+                            }
+                        }
+                        Option.None => {}
+                    }
+                }
+                "GoTo" => {
+                    match d.store.dict_get(action_id, "D") {
+                        Option.Some(d_id) => {
+                            match ops.resolve_dest_obj_page_index(d, d_id, named_dests, page_map, page_count)? {
+                                Option.Some(target_idx) => {
+                                    return Result.Ok(Option.Some(AnnotKind.LinkGoTo(target_idx)));
+                                }
+                                Option.None => {}
+                            }
+                        }
+                        Option.None => {}
+                    }
+                }
+                _ => {}
+            }
+        }
+        Option.None => {}
+    }
+
+    match d.store.dict_get(annot_id, "Dest") {
+        Option.Some(dest_id) => {
+            match ops.resolve_dest_obj_page_index(d, dest_id, named_dests, page_map, page_count)? {
+                Option.Some(target_idx) => {
+                    return Result.Ok(Option.Some(AnnotKind.LinkGoTo(target_idx)));
+                }
+                Option.None => {}
+            }
+        }
+        Option.None => {}
+    }
+
+    return Result.Ok(Option.None);
+}
+
+fn read_annot_subtype(
+    d: &mut doc.PdfDocument,
+    annot_id: idx.Id<types.ObjSlot>,
+) -> Result<Option<string.String>, error.PdfError> {
+    match d.store.dict_get(annot_id, "Subtype") {
+        Option.Some(raw_st) => {
+            let st_id = d.resolve_obj_id(raw_st)?;
+            match d.store.get(st_id) {
+                types.CosObj.Name(nm) => {
+                    return Result.Ok(Option.Some(string.String.from_str(nm.as_str())));
+                }
+                _ => {}
+            }
+        }
+        Option.None => {}
+    }
+    return Result.Ok(Option.None);
+}
+
+fn parse_annot_dict(
+    d: &mut doc.PdfDocument,
+    annot_id: idx.Id<types.ObjSlot>,
+    page_index: usize,
+    page_map: &map.HashMap<u32, usize>,
+    named_dests: &mut ops.NamedDestsContext,
+    page_count: usize,
+) -> Result<Option<Annotation>, error.PdfError> {
+    match d.store.get(annot_id) {
+        types.CosObj.Dict(_) => {}
+        _ => { return Result.Ok(Option.None); }
+    }
+
+    let Option.Some(subtype) = read_annot_subtype(d, annot_id)? else {
+        return Result.Ok(Option.None);
+    };
+
+    let sb = subtype.as_str();
+    let mut ink_strokes = vec.Vec::<vec.Vec<(f64, f64)>>.new();
+    let mut is_line = false;
+    let mut is_stamp = false;
+    let mut kind: AnnotKind;
+    match sb {
+        "Link" => {
+            let Option.Some(k) = read_link_kind(d, annot_id, named_dests, page_map, page_count)? else {
+                return Result.Ok(Option.None);
+            };
+            kind = k;
+        }
+        "Text" => { kind = AnnotKind.TextNote; }
+        "Highlight" => {
+            let qp = match d.store.dict_get(annot_id, "QuadPoints") {
+                Option.Some(qp_id) => read_number_array(d, qp_id)?,
+                Option.None => vec.Vec::<f64>.new(),
+            };
+            kind = AnnotKind.Highlight(qp);
+        }
+        "FreeText" => { kind = AnnotKind.FreeText; }
+        "Ink" => {
+            ink_strokes = read_ink_strokes_field(d, annot_id)?;
+            kind = AnnotKind.Ink;
+        }
+        "Square" => { kind = AnnotKind.Square; }
+        "Circle" => { kind = AnnotKind.Circle; }
+        "Line" => {
+            is_line = true;
+            kind = AnnotKind.Line;
+        }
+        "Underline" => {
+            let qp = match d.store.dict_get(annot_id, "QuadPoints") {
+                Option.Some(qp_id) => read_number_array(d, qp_id)?,
+                Option.None => vec.Vec::<f64>.new(),
+            };
+            kind = AnnotKind.Underline(qp);
+        }
+        "StrikeOut" => {
+            let qp = match d.store.dict_get(annot_id, "QuadPoints") {
+                Option.Some(qp_id) => read_number_array(d, qp_id)?,
+                Option.None => vec.Vec::<f64>.new(),
+            };
+            kind = AnnotKind.StrikeOut(qp);
+        }
+        "Stamp" => {
+            is_stamp = true;
+            kind = AnnotKind.Stamp(string.String.new());
+        }
+        _ => { return Result.Ok(Option.None); }
+    }
+
+    let rect = if is_line
+        then match read_coords_4(d, annot_id, "L")? {
+            Option.Some(lr) => lr,
+            Option.None => read_rect_field(d, annot_id)?,
+        }
+        else read_rect_field(d, annot_id)?;
+    let contents = read_contents_field(d, annot_id)?;
+    if is_stamp {
+        let mut stamp_lbl = string.String.new();
+        if !contents.is_empty() {
+            stamp_lbl = string.String.from_str(contents.as_str());
+        } else {
+            match d.store.dict_get(annot_id, "Name") {
+                Option.Some(raw_nm) => {
+                    let nm_id = d.resolve_obj_id(raw_nm)?;
+                    match d.store.get(nm_id) {
+                        types.CosObj.Name(nm) => {
+                            stamp_lbl = clean_pdf_name_string(nm.as_str());
+                        }
+                        _ => {}
+                    }
+                }
+                Option.None => {}
+            }
+        }
+        if stamp_lbl.is_empty() {
+            stamp_lbl = string.String.from_str("DRAFT");
+        }
+        kind = AnnotKind.Stamp(stamp_lbl);
+    }
+    let color_rgb = read_color_field(d, annot_id)?;
+    let fill_color_rgb = read_rgb_field(d, annot_id, "IC")?;
+    let border_width = read_border_width_field(d, annot_id)?;
+
+    return Result.Ok(
+        Option.Some(
+            Annotation.{
+                page_index: page_index,
+                rect: rect,
+                kind: kind,
+                contents: contents,
+                color_rgb: color_rgb,
+                fill_color_rgb: fill_color_rgb,
+                border_width: border_width,
+                ink_strokes: ink_strokes,
+            },
+        ),
+    );
+}
+
+fn scan_annot_number(lex: &mut lexer.Lexer) -> Option<f64> {
+    lex.skip_ws_and_comments();
+    let w = lex.read_word_bytes();
+    if w.len() == 0 {
+        return Option.None;
+    }
+    match lexer.parse_pdf_number(w) {
+        Result.Ok(tok) => {
+            match tok {
+                lexer.Token.Int(iv) => { return Option.Some(iv as~ f64); }
+                lexer.Token.Real(rv) => { return Option.Some(rv); }
+                _ => { return Option.None; }
+            }
+        }
+        Result.Err(_) => { return Option.None; }
+    }
+}
+
+fn scan_annot_rect_array(lex: &mut lexer.Lexer) -> Option<ops.Rect> {
+    lex.skip_ws_and_comments();
+    let src = lex.src();
+    let n = src.len();
+    if lex.pos >= n || src[lex.pos] != chars.LBRACKET {
+        return Option.None;
+    }
+    lex.pos = lex.pos + 1;
+    let x0 = scan_annot_number(lex)?;
+    let y0 = scan_annot_number(lex)?;
+    let x1 = scan_annot_number(lex)?;
+    let y1 = scan_annot_number(lex)?;
+    lex.skip_ws_and_comments();
+    if lex.pos >= n || src[lex.pos] != chars.RBRACKET {
+        return Option.None;
+    }
+    lex.pos = lex.pos + 1;
+    return Option.Some(ops.Rect.{ llx: x0, lly: y0, urx: x1, ury: y1 });
+}
+
+fn scan_annot_border_is_zero(lex: &mut lexer.Lexer) -> Option<bool> {
+    lex.skip_ws_and_comments();
+    let src = lex.src();
+    let n = src.len();
+    if lex.pos >= n || src[lex.pos] != chars.LBRACKET {
+        return Option.None;
+    }
+    lex.pos = lex.pos + 1;
+    let mut count: usize = 0;
+    let mut width: f64 = 0.0;
+    loop {
+        lex.skip_ws_and_comments();
+        if lex.pos >= n {
+            return Option.None;
+        }
+        if src[lex.pos] == chars.RBRACKET {
+            lex.pos = lex.pos + 1;
+            return Option.Some(count < 3 || width == 0.0);
+        }
+        let v = scan_annot_number(lex)?;
+        if count == 2 {
+            width = v;
+        }
+        count = count + 1;
+    }
+}
+
+enum RawFastAnnot {
+    Fallback,
+    Skip(bool),
+    LinkGoTo {
+        rect: ops.Rect,
+        page_opt: Option<usize>,
+        named_key_opt: Option<vec.Vec<u8>>,
+        non_sig: bool,
+    },
+}
+
+enum FastAnnotScan {
+    Fallback,
+    Skip(bool),
+    EmitLink(Annotation, bool),
+}
+
+const AK_OTHER: u8 = 0;
+const AK_SUBTYPE: u8 = 1;
+const AK_RECT: u8 = 2;
+const AK_BORDER: u8 = 3;
+const AK_VISUAL: u8 = 4;
+const AK_A: u8 = 5;
+const AK_DEST: u8 = 6;
+const AK_SIG: u8 = 7;
+
+// Classifies an annotation dictionary key for `scan_uncached_annot_raw` by length, then bytes
+// (one comparison per candidate instead of a chain of slice compares).
+fn annot_key_code(k: &[u8]) -> u8 {
+    let kl = k.len();
+    if kl == 0 {
+        return AK_OTHER;
+    }
+    let k0 = k[0];
+    if kl == 1 {
+        return if k0 == 0x43 then AK_VISUAL else if k0 == 0x41 then AK_A else if k0 == 0x56 then AK_SIG else AK_OTHER;
+    }
+    if kl == 2 {
+        let k1 = k[1];
+        if (k0 == 0x49 && k1 == 0x43) || (k0 == 0x42 && k1 == 0x53) {
+            return AK_VISUAL;
+        }
+        if k0 == 0x46 && k1 == 0x54 {
+            return AK_SIG;
+        }
+        return AK_OTHER;
+    }
+    if kl == 4 {
+        if k.eq(mem.str_bytes("Rect")) {
+            return AK_RECT;
+        }
+        if k.eq(mem.str_bytes("Dest")) {
+            return AK_DEST;
+        }
+        if k.eq(mem.str_bytes("Kids")) {
+            return AK_SIG;
+        }
+        return AK_OTHER;
+    }
+    if kl == 6 {
+        if k.eq(mem.str_bytes("Border")) {
+            return AK_BORDER;
+        }
+        if k.eq(mem.str_bytes("Parent")) {
+            return AK_SIG;
+        }
+        return AK_OTHER;
+    }
+    if kl == 7 && k.eq(mem.str_bytes("Subtype")) {
+        return AK_SUBTYPE;
+    }
+    if kl == 8 && k.eq(mem.str_bytes("Contents")) {
+        return AK_VISUAL;
+    }
+    return AK_OTHER;
+}
+
+// Fast zero-DOM scanner for uncached, uncompressed `/Widget` or `/Link` annots.
+// Resolves direct `[page_ref ...]` or named destinations cleanly without building COS slots
+// unless the link carries visual/text fields (`Contents`, `C`, `IC`, `BS`, non-zero `Border`).
+fn scan_uncached_annot_raw(
+    d: &doc.PdfDocument,
+    rnum: u32,
+    offset: usize,
+    page_map: &map.HashMap<u32, usize>,
+) -> RawFastAnnot {
+    let src = d.src_bytes();
+    let mut lex = lexer.at(src, offset);
+    let Option.Some(n) = lex.scan_uint() else {
+        return RawFastAnnot.Fallback;
+    };
+    if n != (rnum as u64) {
+        return RawFastAnnot.Fallback;
+    }
+    let Option.Some(g) = lex.scan_uint() else {
+        return RawFastAnnot.Fallback;
+    };
+    let Option.Some(obj_gen) = (g as? u16) else {
+        return RawFastAnnot.Fallback;
+    };
+    if !lex.read_word_bytes().eq(mem.str_bytes("obj")) {
+        return RawFastAnnot.Fallback;
+    }
+    lex.skip_ws_and_comments();
+    let n = src.len();
+    if lex.pos + 2 > n || src[lex.pos] != chars.LT || src[lex.pos + 1] != chars.LT {
+        return RawFastAnnot.Fallback;
+    }
+    lex.pos = lex.pos + 2;
+
+    // 0: none, 1: Widget, 2: Link
+    let mut subtype_kind: u8 = 0;
+    let mut has_sig_key = false;
+    let mut has_rect = false;
+    let mut rect = ops.Rect.{ llx: 0.0, lly: 0.0, urx: 0.0, ury: 0.0 };
+    let mut has_extra_visual = false;
+    let mut has_dest_entry = false;
+    let mut dest_page_opt: Option<usize> = Option.None;
+    let mut dest_name_opt: Option<vec.Vec<u8>> = Option.None;
+    let mut dest_name_is_str = false;
+    let mut action_is_goto = false;
+    let mut action_has_d = false;
+    let mut action_page_opt: Option<usize> = Option.None;
+    let mut action_name_opt: Option<vec.Vec<u8>> = Option.None;
+    let mut action_name_is_str = false;
+
+    loop {
+        lex.skip_ws_and_comments();
+        if lex.pos + 1 < n && src[lex.pos] == chars.GT && src[lex.pos + 1] == chars.GT {
+            lex.pos = lex.pos + 2;
+            break;
+        }
+        let Option.Some(kb) = lex.read_name_raw() else {
+            return RawFastAnnot.Fallback;
+        };
+        let key_end = lex.pos;
+        let key_start = key_end - kb.len();
+        let key_sl = &src[key_start..key_end];
+        let kcode = annot_key_code(key_sl);
+        if kcode == AK_SUBTYPE {
+            let Option.Some(sb) = lex.read_name_raw() else {
+                return RawFastAnnot.Fallback;
+            };
+            let sub_end = lex.pos;
+            let sub_start = sub_end - sb.len();
+            let sub_sl = &src[sub_start..sub_end];
+            if sub_sl.eq(mem.str_bytes("Widget")) {
+                subtype_kind = 1;
+            } else if sub_sl.eq(mem.str_bytes("Link")) {
+                subtype_kind = 2;
+            } else {
+                return RawFastAnnot.Fallback;
+            }
+        } else if kcode == AK_RECT {
+            match scan_annot_rect_array(&mut lex) {
+                Option.Some(r) => {
+                    rect = r;
+                    has_rect = true;
+                }
+                Option.None => { return RawFastAnnot.Fallback; }
+            }
+        } else if kcode == AK_BORDER {
+            match scan_annot_border_is_zero(&mut lex) {
+                Option.Some(is_zero) => {
+                    if !is_zero {
+                        has_extra_visual = true;
+                    }
+                }
+                Option.None => { return RawFastAnnot.Fallback; }
+            }
+        } else if kcode == AK_VISUAL {
+            has_extra_visual = true;
+            if !lex.skip_value(0) {
+                return RawFastAnnot.Fallback;
+            }
+        } else if kcode == AK_A {
+            lex.skip_ws_and_comments();
+            if lex.pos + 2 > n || src[lex.pos] != chars.LT || src[lex.pos + 1] != chars.LT {
+                return RawFastAnnot.Fallback;
+            }
+            lex.pos = lex.pos + 2;
+            let mut a_is_goto = false;
+            loop {
+                lex.skip_ws_and_comments();
+                if lex.pos + 1 < n && src[lex.pos] == chars.GT && src[lex.pos + 1] == chars.GT {
+                    lex.pos = lex.pos + 2;
+                    break;
+                }
+                let Option.Some(akb) = lex.read_name_raw() else {
+                    return RawFastAnnot.Fallback;
+                };
+                let ak_end = lex.pos;
+                let ak_start = ak_end - akb.len();
+                let ak_sl = &src[ak_start..ak_end];
+                if ak_sl.eq(mem.str_bytes("S")) {
+                    let Option.Some(sv) = lex.read_name_raw() else {
+                        return RawFastAnnot.Fallback;
+                    };
+                    let s_end = lex.pos;
+                    let s_start = s_end - sv.len();
+                    if !(&src[s_start..s_end]).eq(mem.str_bytes("GoTo")) {
+                        return RawFastAnnot.Fallback;
+                    }
+                    a_is_goto = true;
+                } else if ak_sl.eq(mem.str_bytes("D")) {
+                    match ops.scan_dest_raw(&mut lex, page_map) {
+                        Option.Some((pi_opt, nd_opt, is_str)) => {
+                            action_has_d = true;
+                            if action_page_opt.is_none() && action_name_opt.is_none() {
+                                action_page_opt = pi_opt;
+                                action_name_opt = nd_opt;
+                                action_name_is_str = is_str;
+                            }
+                        }
+                        Option.None => { return RawFastAnnot.Fallback; }
+                    }
+                } else {
+                    if !lex.skip_value(1) {
+                        return RawFastAnnot.Fallback;
+                    }
+                }
+            }
+            if !a_is_goto {
+                return RawFastAnnot.Fallback;
+            }
+            action_is_goto = true;
+        } else if kcode == AK_DEST {
+            match ops.scan_dest_raw(&mut lex, page_map) {
+                Option.Some((pi_opt, nd_opt, is_str)) => {
+                    if !has_dest_entry {
+                        has_dest_entry = true;
+                        dest_page_opt = pi_opt;
+                        dest_name_opt = nd_opt;
+                        dest_name_is_str = is_str;
+                    }
+                }
+                Option.None => { return RawFastAnnot.Fallback; }
+            }
+        } else {
+            if kcode == AK_SIG {
+                has_sig_key = true;
+            }
+            if !lex.skip_value(0) {
+                return RawFastAnnot.Fallback;
+            }
+        }
+    }
+
+    if !lex.read_word_bytes().eq(mem.str_bytes("endobj")) {
+        return RawFastAnnot.Fallback;
+    }
+
+    if subtype_kind == 1 {
+        return RawFastAnnot.Skip(false);
+    }
+    if subtype_kind != 2 {
+        return RawFastAnnot.Fallback;
+    }
+    if !has_rect || has_extra_visual || (!has_dest_entry && !(action_is_goto && action_has_d)) {
+        return RawFastAnnot.Fallback;
+    }
+
+    let mut page_opt: Option<usize> = Option.None;
+    let mut raw_nd_opt: Option<vec.Vec<u8>> = Option.None;
+    let mut nd_is_str = false;
+
+    if action_is_goto && action_has_d {
+        page_opt = action_page_opt;
+        raw_nd_opt = action_name_opt;
+        nd_is_str = action_name_is_str;
+    }
+    if page_opt.is_none() && raw_nd_opt.is_none() && has_dest_entry {
+        page_opt = dest_page_opt;
+        raw_nd_opt = dest_name_opt;
+        nd_is_str = dest_name_is_str;
+    }
+
+    let mut final_nd_opt: Option<vec.Vec<u8>> = Option.None;
+    match raw_nd_opt {
+        Option.Some(raw_nd) => {
+            if nd_is_str {
+                match &d.encrypt_ctx {
+                    Option.Some(ctx) => {
+                        match encrypt.decrypt_string_bytes(ctx, rnum, obj_gen, raw_nd.as_slice()) {
+                            Result.Ok(dec) => { final_nd_opt = Option.Some(dec); }
+                            Result.Err(_) => { return RawFastAnnot.Fallback; }
+                        }
+                    }
+                    Option.None => { final_nd_opt = Option.Some(raw_nd); }
+                }
+            } else {
+                final_nd_opt = Option.Some(raw_nd);
+            }
+        }
+        Option.None => {}
+    }
+
+    return RawFastAnnot.LinkGoTo.{
+        rect: rect,
+        page_opt: page_opt,
+        named_key_opt: final_nd_opt,
+        non_sig: !has_sig_key,
+    };
+}
+
+fn try_fast_scan_uncached_annot_obj(
+    d: &mut doc.PdfDocument,
+    rnum: u32,
+    page_index: usize,
+    page_map: &map.HashMap<u32, usize>,
+    named_dests: &mut ops.NamedDestsContext,
+    page_count: usize,
+) -> Result<FastAnnotScan, error.PdfError> {
+    let Option.Some(offset) = d.uncompressed_offset_if_uncached(rnum) else {
+        return Result.Ok(FastAnnotScan.Fallback);
+    };
+
+    let scanned = scan_uncached_annot_raw(d, rnum, offset, page_map);
+    match scanned {
+        RawFastAnnot.Fallback => { return Result.Ok(FastAnnotScan.Fallback); }
+        RawFastAnnot.Skip(non_sig) => { return Result.Ok(FastAnnotScan.Skip(non_sig)); }
+        RawFastAnnot.LinkGoTo.{ rect, page_opt, named_key_opt, non_sig } => {
+            let mut target_opt = page_opt;
+            if target_opt.is_none() {
+                match named_key_opt {
+                    Option.Some(kv) => {
+                        target_opt = ops.resolve_named_dest_page_index(
+                            d,
+                            named_dests,
+                            kv.as_slice(),
+                            page_map,
+                            page_count,
+                        )?;
+                    }
+                    Option.None => {}
+                }
+            }
+            match target_opt {
+                Option.Some(target_page) => {
+                    return Result.Ok(
+                        FastAnnotScan.EmitLink(
+                            Annotation.{
+                                page_index: page_index,
+                                rect: rect,
+                                kind: AnnotKind.LinkGoTo(target_page),
+                                contents: string.String.new(),
+                                color_rgb: Option.None,
+                                fill_color_rgb: Option.None,
+                                border_width: 0.0,
+                                ink_strokes: vec.Vec::<vec.Vec<(f64, f64)>>.new(),
+                            },
+                            non_sig,
+                        ),
+                    );
+                }
+                Option.None => { return Result.Ok(FastAnnotScan.Skip(non_sig)); }
+            }
+        }
+    }
+}
+
+pub fn read_annotations_from_doc(
+    d: &mut doc.PdfDocument,
+) -> Result<vec.Vec<Annotation>, error.PdfError> {
+    let mut out = vec.Vec::<Annotation>.new();
+    let page_refs = d.page_refs()?;
+    let page_count = page_refs.len();
+    let mut page_map = map.HashMap::<u32, usize>.with_capacity(page_count);
+    for i in 0..page_count {
+        let _ = page_map.insert(page_refs[i].num, i);
+    }
+    let mut named_dests = load_annot_named_dests(d)?;
+
+    let mut fast_refs = vec.Vec::<u32>.new();
+    for p in 0..page_count {
+        if d.try_scan_page_annots_refs_uncompressed(page_refs[p].num, &mut fast_refs) {
+            for anum_ref in &fast_refs {
+                let anum = *anum_ref;
+                match try_fast_scan_uncached_annot_obj(d, anum, p, &page_map, &mut named_dests, page_count)? {
+                    FastAnnotScan.Skip(non_sig) => {
+                        if non_sig {
+                            d.mark_known_non_sig_annot(anum);
+                        }
+                        continue;
+                    }
+                    FastAnnotScan.EmitLink(ann, non_sig) => {
+                        if non_sig {
+                            d.mark_known_non_sig_annot(anum);
+                        }
+                        out.push(ann);
+                        continue;
+                    }
+                    FastAnnotScan.Fallback => {}
+                }
+                let annot_id = d.get_object(anum)?;
+                match parse_annot_dict(d, annot_id, p, &page_map, &mut named_dests, page_count)? {
+                    Option.Some(a) => { out.push(a); }
+                    Option.None => {}
+                }
+            }
+            continue;
+        }
+        let page_id = d.get_object(page_refs[p].num)?;
+        let mut raw_annots = idx.Id::<types.ObjSlot>.none();
+        let mut has_annots = false;
+        match d.store.dict_get(page_id, "Annots") {
+            Option.Some(id) => {
+                raw_annots = id;
+                has_annots = true;
+            }
+            Option.None => {}
+        }
+        if !has_annots {
+            continue;
+        }
+
+        let annots_id = d.resolve_obj_id(raw_annots)?;
+        let mut elems = vec.Vec::<idx.Id<types.ObjSlot>>.new();
+        match d.store.get(annots_id) {
+            types.CosObj.Array(arr) => {
+                elems.extend_from_slice(arr.as_slice());
+            }
+            _ => {}
+        }
+
+        for elem_ref in &elems {
+            let elem = *elem_ref;
+            let mut ref_num_opt: Option<u32> = Option.None;
+            match d.store.get(elem) {
+                types.CosObj.Ref(ar) => {
+                    ref_num_opt = Option.Some(ar.num);
+                }
+                _ => {}
+            }
+            match ref_num_opt {
+                Option.Some(anum) => {
+                    match try_fast_scan_uncached_annot_obj(d, anum, p, &page_map, &mut named_dests, page_count)? {
+                        FastAnnotScan.Skip(non_sig) => {
+                            if non_sig {
+                                d.mark_known_non_sig_annot(anum);
+                            }
+                            continue;
+                        }
+                        FastAnnotScan.EmitLink(ann, non_sig) => {
+                            if non_sig {
+                                d.mark_known_non_sig_annot(anum);
+                            }
+                            out.push(ann);
+                            continue;
+                        }
+                        FastAnnotScan.Fallback => {}
+                    }
+                }
+                Option.None => {}
+            }
+            let annot_id = d.resolve_obj_id(elem)?;
+            match parse_annot_dict(d, annot_id, p, &page_map, &mut named_dests, page_count)? {
+                Option.Some(a) => { out.push(a); }
+                Option.None => {}
+            }
+        }
+    }
+
+    return Result.Ok(out);
+}
+
+pub fn read_annotations_maybe_pw(
+    pdf_bytes: &[u8],
+    password_opt: Option<&[u8]>,
+) -> Result<vec.Vec<Annotation>, error.PdfError> {
+    let mut d = doc.open_maybe_with_password(vec.Vec.from_slice(pdf_bytes), password_opt)?;
+    return read_annotations_from_doc(&mut d);
+}
+
+pub fn read_annotations(pdf_bytes: &[u8]) -> Result<vec.Vec<Annotation>, error.PdfError> {
+    return read_annotations_maybe_pw(pdf_bytes, Option.None);
+}
+
+fn find_page_annot_elem_index_from_doc(
+    d: &mut doc.PdfDocument,
+    page_index: usize,
+    annot_index_on_page: usize,
+) -> Result<usize, error.PdfError> {
+    let page_refs = d.page_refs()?;
+    if page_index >= page_refs.len() {
+        return Result.Err(error.PdfError.ObjectNotFound);
+    }
+
+    let mut page_map = map.HashMap::<u32, usize>.new();
+    let page_count = page_refs.len();
+    for i in 0..page_count {
+        let _ = page_map.insert(page_refs[i].num, i);
+    }
+    let mut named_dests = load_annot_named_dests(d)?;
+
+    let page_id = d.get_object(page_refs[page_index].num)?;
+    let raw_annots = d.store.dict_get(page_id, "Annots").ok_or(error.PdfError.ObjectNotFound)?;
+    let annots_id = d.resolve_obj_id(raw_annots)?;
+    let mut elems = vec.Vec::<idx.Id<types.ObjSlot>>.new();
+    match d.store.get(annots_id) {
+        types.CosObj.Array(arr) => {
+            elems.extend_from_slice(arr.as_slice());
+        }
+        _ => { return Result.Err(error.PdfError.ObjectNotFound); }
+    }
+
+    let mut seen: usize = 0;
+    for i in 0..elems.len() {
+        let annot_id = d.resolve_obj_id(elems[i])?;
+        match parse_annot_dict(d, annot_id, page_index, &page_map, &mut named_dests, page_count)? {
+            Option.Some(_) => {
+                if seen == annot_index_on_page {
+                    return Result.Ok(i);
+                }
+                seen = seen + 1;
+            }
+            Option.None => {}
+        }
+    }
+
+    return Result.Err(error.PdfError.ObjectNotFound);
+}
+
+fn find_page_annot_elem_index(
+    pdf_bytes: &[u8],
+    pw_opt: Option<&[u8]>,
+    page_index: usize,
+    annot_index_on_page: usize,
+) -> Result<usize, error.PdfError> {
+    let mut d = doc.open_maybe_with_password(vec.Vec.from_slice(pdf_bytes), pw_opt)?;
+    return find_page_annot_elem_index_from_doc(&mut d, page_index, annot_index_on_page);
+}
+
+fn resolve_copied_page_annots_array(
+    copied: &ops.CopiedPdf,
+    page_index: usize,
+) -> Result<idx.Id<types.ObjSlot>, error.PdfError> {
+    if page_index >= copied.page_ids.len() {
+        return Result.Err(error.PdfError.ObjectNotFound);
+    }
+    let dst_page_id = copied.page_ids[page_index];
+    let aid = copied.store.dict_get(dst_page_id, "Annots").ok_or(error.PdfError.ObjectNotFound)?;
+    let resolved = ops.resolve_dst_obj_id(&copied.store, copied.objs.as_slice(), aid).ok_or(error.PdfError.ObjectNotFound)?;
+    return match copied.store.get(resolved) {
+        types.CosObj.Array(_) => Result.Ok(resolved),
+        _ => Result.Err(error.PdfError.ObjectNotFound),
+    };
+}
+
+fn resolve_copied_obj_id(copied: &ops.CopiedPdf, raw_id: idx.Id<types.ObjSlot>) -> idx.Id<types.ObjSlot> {
+    return ops.resolve_dst_obj_id(&copied.store, copied.objs.as_slice(), raw_id).unwrap_or(raw_id);
+}
+
+pub fn try_delete_annotation_incremental(
+    d: &mut doc.PdfDocument,
+    page_index: usize,
+    annot_index_on_page: usize,
+) -> Result<Option<(vec.Vec<u8>, vec.Vec<(u32, u16, usize)>, u32)>, error.PdfError> {
+    let target_idx = find_page_annot_elem_index_from_doc(d, page_index, annot_index_on_page)?;
+
+    let Option.Some(meta) = d.prepare_incremental() else {
+        return Result.Ok(Option.None);
+    };
+
+    let page_refs = d.page_refs()?;
+    let page_ref = page_refs[page_index];
+    let page_id = d.get_object(page_ref.num)?;
+
+    let mut tmp_store = types.CosStore.new();
+    let mut updated_objs = vec.Vec::<writer.IndirectObj>.new();
+    let mut handled = false;
+
+    match d.store.dict_get(page_id, "Annots") {
+        Option.Some(raw_annots_id) => {
+            match d.store.get(raw_annots_id) {
+                types.CosObj.Ref(annots_ref_val) => {
+                    let annots_ref = *annots_ref_val;
+                    let arr_id = d.get_object(annots_ref.num)?;
+                    let mut existing = vec.Vec::<idx.Id<types.ObjSlot>>.new();
+                    let mut is_arr = false;
+                    match d.store.get(arr_id) {
+                        types.CosObj.Array(arr) => {
+                            is_arr = true;
+                            for k in 0..arr.len() {
+                                if k != target_idx {
+                                    existing.push(arr[k]);
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                    if !is_arr {
+                        return Result.Ok(Option.None);
+                    }
+                    let mut new_elems = vec.Vec::<idx.Id<types.ObjSlot>>.with_capacity(existing.len());
+                    for eid in &existing {
+                        new_elems.push(doc.clone_cos_obj_shallow(&d.store, d.src_bytes(), &mut tmp_store, *eid, 0));
+                    }
+                    let new_arr_id = tmp_store.add_array(new_elems);
+                    updated_objs.push(writer.IndirectObj.{ obj_ref: annots_ref, id: new_arr_id });
+                    handled = true;
+                }
+                _ => {}
+            }
+        }
+        Option.None => {}
+    }
+
+    if !handled {
+        let cloned_page_id = doc.clone_cos_obj_shallow(&d.store, d.src_bytes(), &mut tmp_store, page_id, 0);
+        let mut filtered = vec.Vec::<idx.Id<types.ObjSlot>>.new();
+        let mut ok_arr = false;
+        match tmp_store.dict_get(cloned_page_id, "Annots") {
+            Option.Some(dir_arr_id) => {
+                match tmp_store.get(dir_arr_id) {
+                    types.CosObj.Array(arr) => {
+                        if target_idx < arr.len() {
+                            ok_arr = true;
+                            for k in 0..arr.len() {
+                                if k != target_idx {
+                                    filtered.push(arr[k]);
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Option.None => {}
+        }
+        if !ok_arr {
+            return Result.Ok(Option.None);
+        }
+        let new_arr_id = tmp_store.add_array(filtered);
+        match tmp_store.get_mut(cloned_page_id) {
+            types.CosObj.Dict(es) => {
+                types.entries_set(es, "Annots", new_arr_id);
+            }
+            _ => {}
+        }
+        updated_objs.push(writer.IndirectObj.{ obj_ref: page_ref, id: cloned_page_id });
+    }
+
+    let res = d.finalize_incremental(meta, &mut tmp_store, updated_objs.as_slice(), meta.next_num)?;
+    return Result.Ok(Option.Some(res));
+}
+
+pub fn delete_annotation_maybe_pw(
+    pdf_bytes: &[u8],
+    pw: &[u8],
+    use_pw: bool,
+    page_index: usize,
+    annot_index_on_page: usize,
+) -> Result<vec.Vec<u8>, error.PdfError> {
+    let pw_opt: Option<&[u8]> = if use_pw then Option.Some(pw) else Option.None;
+    let target_idx = find_page_annot_elem_index(pdf_bytes, pw_opt, page_index, annot_index_on_page)?;
+
+    let mut copied = ops.copy_all_pages_full_maybe_pw(pdf_bytes, pw_opt)?;
+    let dst_arr_id = resolve_copied_page_annots_array(&copied, page_index)?;
+
+    let mut removed = false;
+    match copied.store.get_mut(dst_arr_id) {
+        types.CosObj.Array(arr) => {
+            if target_idx < arr.len() {
+                let mut filtered = vec.Vec::<idx.Id<types.ObjSlot>>.with_capacity(arr.len() - 1);
+                for i in 0..arr.len() {
+                    if i != target_idx {
+                        filtered.push(arr[i]);
+                    }
+                }
+                *arr = filtered;
+                removed = true;
+            }
+        }
+        _ => {}
+    }
+
+    if !removed {
+        return Result.Err(error.PdfError.ObjectNotFound);
+    }
+
+    return Result.Ok(writer.write_pdf(&copied.store, copied.objs.as_slice(), copied.cat_ref, copied.info_ref));
+}
+
+pub fn delete_annotation(
+    pdf_bytes: &[u8],
+    page_index: usize,
+    annot_index_on_page: usize,
+) -> Result<vec.Vec<u8>, error.PdfError> {
+    let empty: [u8; 0] = [];
+    return delete_annotation_maybe_pw(pdf_bytes, &empty, false, page_index, annot_index_on_page);
+}
+
+fn read_copied_num_array(copied: &ops.CopiedPdf, raw_id: idx.Id<types.ObjSlot>) -> vec.Vec<f64> {
+    let mut out = vec.Vec::<f64>.new();
+    let arr_id = resolve_copied_obj_id(copied, raw_id);
+    let mut elem_ids = vec.Vec::<idx.Id<types.ObjSlot>>.new();
+    match copied.store.get(arr_id) {
+        types.CosObj.Array(arr) => {
+            elem_ids.extend_from_slice(arr.as_slice());
+        }
+        _ => { return out; }
+    }
+    for eid_ref in &elem_ids {
+        let eid = resolve_copied_obj_id(copied, *eid_ref);
+        match copied.store.get(eid) {
+            types.CosObj.Int(n) => { out.push(*n as~ f64); }
+            types.CosObj.Real(r) => { out.push(*r); }
+            _ => {}
+        }
+    }
+    return out;
+}
+
+fn read_copied_rect(copied: &ops.CopiedPdf, annot_id: idx.Id<types.ObjSlot>) -> Option<ops.Rect> {
+    match copied.store.dict_get(annot_id, "Rect") {
+        Option.Some(r_raw) => {
+            let nums = read_copied_num_array(copied, r_raw);
+            if nums.len() >= 4 {
+                let llx = if nums[0] <= nums[2] then nums[0] else nums[2];
+                let urx = if nums[0] <= nums[2] then nums[2] else nums[0];
+                let lly = if nums[1] <= nums[3] then nums[1] else nums[3];
+                let ury = if nums[1] <= nums[3] then nums[3] else nums[1];
+                return Option.Some(ops.Rect.{ llx: llx, lly: lly, urx: urx, ury: ury });
+            }
+        }
+        Option.None => {}
+    }
+    return Option.None;
+}
+
+fn read_copied_ink_strokes(copied: &ops.CopiedPdf, annot_id: idx.Id<types.ObjSlot>) -> vec.Vec<vec.Vec<(f64, f64)>> {
+    let mut strokes = vec.Vec::<vec.Vec<(f64, f64)>>.new();
+    let Option.Some(list_raw) = copied.store.dict_get(annot_id, "InkList") else {
+        return strokes;
+    };
+    let list_id = resolve_copied_obj_id(copied, list_raw);
+    let mut s_ids = vec.Vec::<idx.Id<types.ObjSlot>>.new();
+    match copied.store.get(list_id) {
+        types.CosObj.Array(arr) => {
+            s_ids.extend_from_slice(arr.as_slice());
+        }
+        _ => { return strokes; }
+    }
+    for sid in &s_ids {
+        let nums = read_copied_num_array(copied, *sid);
+        let pair_cnt = nums.len() / 2;
+        let mut pts = vec.Vec::<(f64, f64)>.with_capacity(pair_cnt);
+        for k in 0..pair_cnt {
+            pts.push((nums[k * 2], nums[k * 2 + 1]));
+        }
+        strokes.push(pts);
+    }
+    return strokes;
+}
+
+fn remap_ink_strokes(
+    strokes: &[vec.Vec<(f64, f64)>],
+    old_r: ops.Rect,
+    new_r: ops.Rect,
+) -> vec.Vec<vec.Vec<(f64, f64)>> {
+    let old_w = old_r.urx - old_r.llx;
+    let old_h = old_r.ury - old_r.lly;
+    let new_w = new_r.urx - new_r.llx;
+    let new_h = new_r.ury - new_r.lly;
+    let mut out = vec.Vec::<vec.Vec<(f64, f64)>>.with_capacity(strokes.len());
+    for s in strokes {
+        let mut remapped = vec.Vec::<(f64, f64)>.with_capacity(s.len());
+        for p in s {
+            let (ox, oy) = *p;
+            let nx = if old_w > 1.0e-9
+                then new_r.llx + ((ox - old_r.llx) / old_w) * new_w
+                else new_r.llx + 0.5 * new_w;
+            let ny = if old_h > 1.0e-9
+                then new_r.lly + ((oy - old_r.lly) / old_h) * new_h
+                else new_r.lly + 0.5 * new_h;
+            remapped.push((nx, ny));
+        }
+        out.push(remapped);
+    }
+    return out;
+}
+
+fn read_copied_rgb(
+    copied: &ops.CopiedPdf,
+    annot_id: idx.Id<types.ObjSlot>,
+    key: &str,
+) -> Option<(f64, f64, f64)> {
+    match copied.store.dict_get(annot_id, key) {
+        Option.Some(c_raw) => {
+            let c_nums = read_copied_num_array(copied, c_raw);
+            return annot_color_components_to_rgb(c_nums.as_slice());
+        }
+        Option.None => {}
+    }
+    return Option.None;
+}
+
+fn read_copied_line_or_rect(copied: &ops.CopiedPdf, annot_id: idx.Id<types.ObjSlot>) -> ops.Rect {
+    match copied.store.dict_get(annot_id, "L") {
+        Option.Some(l_raw) => {
+            let nums = read_copied_num_array(copied, l_raw);
+            if nums.len() >= 4 {
+                return ops.Rect.{ llx: nums[0], lly: nums[1], urx: nums[2], ury: nums[3] };
+            }
+        }
+        Option.None => {}
+    }
+    return match read_copied_rect(copied, annot_id) {
+        Option.Some(r) => r,
+        Option.None => ops.Rect.{ llx: 0.0, lly: 0.0, urx: 10.0, ury: 10.0 },
+    };
+}
+
+fn read_copied_stamp_label(copied: &ops.CopiedPdf, annot_id: idx.Id<types.ObjSlot>) -> string.String {
+    match copied.store.dict_get(annot_id, "Contents") {
+        Option.Some(c_raw) => {
+            let c_id = resolve_copied_obj_id(copied, c_raw);
+            match copied.store.get(c_id) {
+                types.CosObj.Str(bs) => {
+                    let s = ops.decode_pdf_text_string(bs.as_slice());
+                    if !s.is_empty() {
+                        return s;
+                    }
+                }
+                _ => {}
+            }
+        }
+        Option.None => {}
+    }
+    match copied.store.dict_get(annot_id, "Name") {
+        Option.Some(n_raw) => {
+            let n_id = resolve_copied_obj_id(copied, n_raw);
+            match copied.store.get(n_id) {
+                types.CosObj.Name(nm) => {
+                    let s = clean_pdf_name_string(nm.as_str());
+                    if !s.is_empty() {
+                        return s;
+                    }
+                }
+                _ => {}
+            }
+        }
+        Option.None => {}
+    }
+    return string.String.from_str("DRAFT");
+}
+
+pub fn try_move_annotation_incremental(
+    d: &mut doc.PdfDocument,
+    page_index: usize,
+    annot_index: usize,
+    new_rect: ops.Rect,
+) -> Result<Option<(vec.Vec<u8>, vec.Vec<(u32, u16, usize)>, u32)>, error.PdfError> {
+    let target_idx = find_page_annot_elem_index_from_doc(d, page_index, annot_index)?;
+
+    let Option.Some(meta) = d.prepare_incremental() else {
+        return Result.Ok(Option.None);
+    };
+
+    let page_refs = d.page_refs()?;
+    let page_id = d.get_object(page_refs[page_index].num)?;
+    let raw_annots = d.store.dict_get(page_id, "Annots").ok_or(error.PdfError.ObjectNotFound)?;
+    let annots_id = d.resolve_obj_id(raw_annots)?;
+    let mut elem_raw = idx.Id::<types.ObjSlot>.none();
+    match d.store.get(annots_id) {
+        types.CosObj.Array(arr) => {
+            if target_idx >= arr.len() {
+                return Result.Err(error.PdfError.ObjectNotFound);
+            }
+            elem_raw = arr[target_idx];
+        }
+        _ => { return Result.Err(error.PdfError.ObjectNotFound); }
+    }
+
+    let mut annot_ref = types.ObjRef.{ num: 0, gen: 0 };
+    match d.store.get(elem_raw) {
+        types.CosObj.Ref(r) => { annot_ref = *r; }
+        // Inline annotation dicts fall back cleanly to full rewrite.
+        _ => { return Result.Ok(Option.None); }
+    }
+
+    let annot_id = d.get_object(annot_ref.num)?;
+    let norm_rect = normalize_rect(new_rect);
+
+    let mut is_highlight = false;
+    let mut is_underline = false;
+    let mut is_strikeout = false;
+    let mut is_stamp = false;
+    let mut is_ink = false;
+    let mut is_square = false;
+    let mut is_circle = false;
+    let mut is_line = false;
+    match read_annot_subtype(d, annot_id)? {
+        Option.Some(nm) => {
+            let ns = nm.as_str();
+            is_highlight = ns.eq("Highlight");
+            is_underline = ns.eq("Underline");
+            is_strikeout = ns.eq("StrikeOut");
+            is_stamp = ns.eq("Stamp");
+            is_ink = ns.eq("Ink");
+            is_square = ns.eq("Square");
+            is_circle = ns.eq("Circle");
+            is_line = ns.eq("Line");
+        }
+        Option.None => {}
+    }
+
+    let mut old_rect_opt: Option<ops.Rect> = Option.None;
+    let mut old_strokes = vec.Vec::<vec.Vec<(f64, f64)>>.new();
+    let mut color_opt: Option<(f64, f64, f64)> = Option.None;
+    let mut fill_opt: Option<(f64, f64, f64)> = Option.None;
+    let mut bw: f64 = 1.0;
+    let mut stamp_label = string.String.new();
+
+    if is_ink || is_square || is_circle || is_line || is_underline || is_strikeout || is_stamp {
+        color_opt = read_color_field(d, annot_id)?;
+        let bw_raw = read_border_width_field(d, annot_id)?;
+        bw = if bw_raw > 0.0 then bw_raw else 1.0;
+    }
+    if is_ink {
+        old_rect_opt = match read_coords_4(d, annot_id, "Rect")? {
+            Option.Some(r) => Option.Some(normalize_rect(r)),
+            Option.None => Option.None,
+        };
+        old_strokes = read_ink_strokes_field(d, annot_id)?;
+    } else if is_square || is_circle {
+        fill_opt = read_rgb_field(d, annot_id, "IC")?;
+    } else if is_stamp {
+        let c_str = read_contents_field(d, annot_id)?;
+        if !c_str.is_empty() {
+            stamp_label = c_str;
+        } else {
+            match d.store.dict_get(annot_id, "Name") {
+                Option.Some(n_raw) => {
+                    let n_id = d.resolve_obj_id(n_raw)?;
+                    match d.store.get(n_id) {
+                        types.CosObj.Name(nm) => {
+                            stamp_label = clean_pdf_name_string(nm.as_str());
+                        }
+                        _ => {}
+                    }
+                }
+                Option.None => {}
+            }
+        }
+        if stamp_label.is_empty() {
+            stamp_label = string.String.from_str("DRAFT");
+        }
+    }
+
+    let mut next_num: u32 = meta.next_num;
+    let mut tmp_store = types.CosStore.new();
+    let mut updated_objs = vec.Vec::<writer.IndirectObj>.new();
+    let cloned_annot_id = doc.clone_cos_obj_shallow(&d.store, d.src_bytes(), &mut tmp_store, annot_id, 0);
+
+    let mut ink_list_opt: Option<idx.Id<types.ObjSlot>> = Option.None;
+    let mut line_l_opt: Option<idx.Id<types.ObjSlot>> = Option.None;
+    let mut ap_opt: Option<idx.Id<types.ObjSlot>> = Option.None;
+    let mut dict_rect = norm_rect;
+
+    if is_ink {
+        let remapped = match old_rect_opt {
+            Option.Some(old_r) => remap_ink_strokes(old_strokes.as_slice(), old_r, norm_rect),
+            Option.None => old_strokes,
+        };
+        ink_list_opt = Option.Some(add_ink_list_array(&mut tmp_store, remapped.as_slice()));
+        ap_opt = Option.Some(
+            build_ink_ap_dict(
+                &mut tmp_store,
+                &mut updated_objs,
+                &mut next_num,
+                norm_rect,
+                remapped.as_slice(),
+                color_opt,
+                bw,
+            ),
+        );
+    } else if is_square || is_circle || is_line {
+        let tag = if is_square then 0u8 else if is_circle then 1 else 2;
+        let shape_rect = if is_line then new_rect else norm_rect;
+        if is_line {
+            dict_rect = line_bbox_rect(new_rect, bw);
+            line_l_opt = Option.Some(ops.make_rect_array(&mut tmp_store, new_rect));
+        }
+        ap_opt = Option.Some(
+            build_shape_ap_dict(
+                &mut tmp_store,
+                &mut updated_objs,
+                &mut next_num,
+                tag,
+                shape_rect,
+                color_opt,
+                if is_line then Option.None else fill_opt,
+                bw,
+            ),
+        );
+    } else if is_underline || is_strikeout {
+        let empty_qp: [f64; 0] = [];
+        ap_opt = Option.Some(
+            build_markup_ap_dict(
+                &mut tmp_store,
+                &mut updated_objs,
+                &mut next_num,
+                is_strikeout,
+                norm_rect,
+                color_opt,
+                &empty_qp,
+            ),
+        );
+    } else if is_stamp {
+        ap_opt = Option.Some(
+            build_stamp_ap_dict(
+                &mut tmp_store,
+                &mut updated_objs,
+                &mut next_num,
+                norm_rect,
+                stamp_label.as_str(),
+                color_opt,
+                bw,
+            ),
+        );
+    }
+
+    let rect_id = ops.make_rect_array(&mut tmp_store, dict_rect);
+    let empty_qp: [f64; 0] = [];
+    let qp_id_opt = if is_highlight || is_underline || is_strikeout
+        then Option.Some(add_quadpoints_array(&mut tmp_store, norm_rect, &empty_qp))
+        else Option.None;
+
+    let mut updated = false;
+    match tmp_store.get_mut(cloned_annot_id) {
+        types.CosObj.Dict(es) => {
+            types.entries_set(es, "Rect", rect_id);
+            match line_l_opt {
+                Option.Some(lid) => { types.entries_set(es, "L", lid); }
+                Option.None => {}
+            }
+            match qp_id_opt {
+                Option.Some(qid) => { types.entries_set(es, "QuadPoints", qid); }
+                Option.None => {}
+            }
+            match ink_list_opt {
+                Option.Some(iid) => { types.entries_set(es, "InkList", iid); }
+                Option.None => {}
+            }
+            types.entries_remove(es, "AP");
+            match ap_opt {
+                Option.Some(aid) => { types.entries_set(es, "AP", aid); }
+                Option.None => {}
+            }
+            updated = true;
+        }
+        _ => {}
+    }
+
+    if !updated {
+        return Result.Err(error.PdfError.ObjectNotFound);
+    }
+
+    updated_objs.push(writer.IndirectObj.{ obj_ref: annot_ref, id: cloned_annot_id });
+    let res = d.finalize_incremental(meta, &mut tmp_store, updated_objs.as_slice(), next_num)?;
+    return Result.Ok(Option.Some(res));
+}
+
+pub fn update_annotation_rect_maybe_pw(
+    pdf_bytes: &[u8],
+    pw_slice: &[u8],
+    use_pw: bool,
+    page_index: usize,
+    annot_index: usize,
+    new_rect: ops.Rect,
+) -> Result<vec.Vec<u8>, error.PdfError> {
+    let pw_opt: Option<&[u8]> = if use_pw then Option.Some(pw_slice) else Option.None;
+    let target_idx = find_page_annot_elem_index(pdf_bytes, pw_opt, page_index, annot_index)?;
+
+    let mut copied = ops.copy_all_pages_full_maybe_pw(pdf_bytes, pw_opt)?;
+    let dst_arr_id = resolve_copied_page_annots_array(&copied, page_index)?;
+
+    let mut elem_raw = idx.Id::<types.ObjSlot>.none();
+    let mut found_elem = false;
+    match copied.store.get(dst_arr_id) {
+        types.CosObj.Array(arr) => {
+            if target_idx < arr.len() {
+                elem_raw = arr[target_idx];
+                found_elem = true;
+            }
+        }
+        _ => {}
+    }
+    if !found_elem {
+        return Result.Err(error.PdfError.ObjectNotFound);
+    }
+
+    let annot_id = resolve_copied_obj_id(&copied, elem_raw);
+    let norm_rect = normalize_rect(new_rect);
+
+    let mut is_highlight = false;
+    let mut is_underline = false;
+    let mut is_strikeout = false;
+    let mut is_stamp = false;
+    let mut is_ink = false;
+    let mut is_square = false;
+    let mut is_circle = false;
+    let mut is_line = false;
+    match copied.store.dict_get(annot_id, "Subtype") {
+        Option.Some(st_raw) => {
+            let st_id = resolve_copied_obj_id(&copied, st_raw);
+            match copied.store.get(st_id) {
+                types.CosObj.Name(nm) => {
+                    let ns = nm.as_str();
+                    is_highlight = ns.eq("Highlight");
+                    is_underline = ns.eq("Underline");
+                    is_strikeout = ns.eq("StrikeOut");
+                    is_stamp = ns.eq("Stamp");
+                    is_ink = ns.eq("Ink");
+                    is_square = ns.eq("Square");
+                    is_circle = ns.eq("Circle");
+                    is_line = ns.eq("Line");
+                }
+                _ => {}
+            }
+        }
+        Option.None => {}
+    }
+
+    let mut ink_list_opt: Option<idx.Id<types.ObjSlot>> = Option.None;
+    let mut line_l_opt: Option<idx.Id<types.ObjSlot>> = Option.None;
+    let mut ap_opt: Option<idx.Id<types.ObjSlot>> = Option.None;
+    let mut dict_rect = norm_rect;
+
+    if is_ink {
+        let old_rect_opt = read_copied_rect(&copied, annot_id);
+        let old_strokes = read_copied_ink_strokes(&copied, annot_id);
+        let remapped = match old_rect_opt {
+            Option.Some(old_r) => remap_ink_strokes(old_strokes.as_slice(), old_r, norm_rect),
+            Option.None => old_strokes,
+        };
+        let color_opt = read_copied_rgb(&copied, annot_id, "C");
+        let bw = read_copied_ink_border_width(&copied, annot_id);
+        ink_list_opt = Option.Some(add_ink_list_array(&mut copied.store, remapped.as_slice()));
+        let ap_id = build_ink_ap_dict(
+            &mut copied.store,
+            &mut copied.objs,
+            &mut copied.next_obj_num,
+            norm_rect,
+            remapped.as_slice(),
+            color_opt,
+            bw,
+        );
+        ap_opt = Option.Some(ap_id);
+    } else if is_square || is_circle || is_line {
+        let color_opt = read_copied_rgb(&copied, annot_id, "C");
+        let fill_opt = read_copied_rgb(&copied, annot_id, "IC");
+        let bw = read_copied_ink_border_width(&copied, annot_id);
+        let tag = if is_square then 0u8 else if is_circle then 1 else 2;
+        let shape_rect = if is_line then new_rect else norm_rect;
+        if is_line {
+            dict_rect = line_bbox_rect(new_rect, bw);
+            line_l_opt = Option.Some(ops.make_rect_array(&mut copied.store, new_rect));
+        }
+        let ap_id = build_shape_ap_dict(
+            &mut copied.store,
+            &mut copied.objs,
+            &mut copied.next_obj_num,
+            tag,
+            shape_rect,
+            color_opt,
+            if is_line then Option.None else fill_opt,
+            bw,
+        );
+        ap_opt = Option.Some(ap_id);
+    } else if is_underline || is_strikeout {
+        let color_opt = read_copied_rgb(&copied, annot_id, "C");
+        let empty_qp: [f64; 0] = [];
+        let ap_id = build_markup_ap_dict(
+            &mut copied.store,
+            &mut copied.objs,
+            &mut copied.next_obj_num,
+            is_strikeout,
+            norm_rect,
+            color_opt,
+            &empty_qp,
+        );
+        ap_opt = Option.Some(ap_id);
+    } else if is_stamp {
+        let color_opt = read_copied_rgb(&copied, annot_id, "C");
+        let bw = read_copied_ink_border_width(&copied, annot_id);
+        let label = read_copied_stamp_label(&copied, annot_id);
+        let ap_id = build_stamp_ap_dict(
+            &mut copied.store,
+            &mut copied.objs,
+            &mut copied.next_obj_num,
+            norm_rect,
+            label.as_str(),
+            color_opt,
+            bw,
+        );
+        ap_opt = Option.Some(ap_id);
+    }
+
+    let rect_id = ops.make_rect_array(&mut copied.store, dict_rect);
+    let empty_qp: [f64; 0] = [];
+    let qp_id_opt = if is_highlight || is_underline || is_strikeout
+        then Option.Some(add_quadpoints_array(&mut copied.store, norm_rect, &empty_qp))
+        else Option.None;
+
+    let mut updated = false;
+    match copied.store.get_mut(annot_id) {
+        types.CosObj.Dict(es) => {
+            types.entries_set(es, "Rect", rect_id);
+            match line_l_opt {
+                Option.Some(lid) => { types.entries_set(es, "L", lid); }
+                Option.None => {}
+            }
+            match qp_id_opt {
+                Option.Some(qid) => { types.entries_set(es, "QuadPoints", qid); }
+                Option.None => {}
+            }
+            match ink_list_opt {
+                Option.Some(iid) => { types.entries_set(es, "InkList", iid); }
+                Option.None => {}
+            }
+            types.entries_remove(es, "AP");
+            match ap_opt {
+                Option.Some(aid) => { types.entries_set(es, "AP", aid); }
+                Option.None => {}
+            }
+            updated = true;
+        }
+        _ => {}
+    }
+
+    if !updated {
+        return Result.Err(error.PdfError.ObjectNotFound);
+    }
+
+    return Result.Ok(writer.write_pdf(&copied.store, copied.objs.as_slice(), copied.cat_ref, copied.info_ref));
+}
+
+pub fn update_annotation_rect(
+    pdf_bytes: &[u8],
+    page_index: usize,
+    annot_index: usize,
+    new_rect: ops.Rect,
+) -> Result<vec.Vec<u8>, error.PdfError> {
+    let empty: [u8; 0] = [];
+    return update_annotation_rect_maybe_pw(pdf_bytes, &empty, false, page_index, annot_index, new_rect);
+}
+
+fn read_copied_ink_border_width(copied: &ops.CopiedPdf, annot_id: idx.Id<types.ObjSlot>) -> f64 {
+    match copied.store.dict_get(annot_id, "Border") {
+        Option.Some(b_raw) => {
+            let b_nums = read_copied_num_array(copied, b_raw);
+            if b_nums.len() >= 3 {
+                return b_nums[2];
+            }
+        }
+        Option.None => {}
+    }
+    match copied.store.dict_get(annot_id, "BS") {
+        Option.Some(bs_raw) => {
+            let bs_id = resolve_copied_obj_id(copied, bs_raw);
+            match copied.store.dict_get(bs_id, "W") {
+                Option.Some(w_raw) => {
+                    let w_id = resolve_copied_obj_id(copied, w_raw);
+                    match copied.store.get(w_id) {
+                        types.CosObj.Int(n) => { return *n as~ f64; }
+                        types.CosObj.Real(r) => { return *r; }
+                        _ => {}
+                    }
+                }
+                Option.None => {}
+            }
+        }
+        Option.None => {}
+    }
+    return 1.0;
+}
+
+pub fn try_update_annotation_incremental(
+    d: &mut doc.PdfDocument,
+    page_idx: usize,
+    annot_idx: usize,
+    contents: &str,
+    color_rgb: Option<(f64, f64, f64)>,
+) -> Result<Option<(vec.Vec<u8>, vec.Vec<(u32, u16, usize)>, u32)>, error.PdfError> {
+    let target_idx = find_page_annot_elem_index_from_doc(d, page_idx, annot_idx)?;
+
+    let Option.Some(meta) = d.prepare_incremental() else {
+        return Result.Ok(Option.None);
+    };
+
+    let page_refs = d.page_refs()?;
+    let page_id = d.get_object(page_refs[page_idx].num)?;
+    let raw_annots = d.store.dict_get(page_id, "Annots").ok_or(error.PdfError.ObjectNotFound)?;
+    let annots_id = d.resolve_obj_id(raw_annots)?;
+    let mut elem_raw = idx.Id::<types.ObjSlot>.none();
+    match d.store.get(annots_id) {
+        types.CosObj.Array(arr) => {
+            if target_idx >= arr.len() {
+                return Result.Err(error.PdfError.ObjectNotFound);
+            }
+            elem_raw = arr[target_idx];
+        }
+        _ => { return Result.Err(error.PdfError.ObjectNotFound); }
+    }
+
+    let mut annot_ref = types.ObjRef.{ num: 0, gen: 0 };
+    match d.store.get(elem_raw) {
+        types.CosObj.Ref(r) => { annot_ref = *r; }
+        _ => { return Result.Ok(Option.None); }
+    }
+
+    let annot_id = d.get_object(annot_ref.num)?;
+    let mut is_link = false;
+    let mut is_ink = false;
+    let mut is_square = false;
+    let mut is_circle = false;
+    let mut is_line = false;
+    let mut is_underline = false;
+    let mut is_strikeout = false;
+    let mut is_stamp = false;
+    match read_annot_subtype(d, annot_id)? {
+        Option.Some(nm) => {
+            let ns = nm.as_str();
+            is_link = ns.eq("Link");
+            is_ink = ns.eq("Ink");
+            is_square = ns.eq("Square");
+            is_circle = ns.eq("Circle");
+            is_line = ns.eq("Line");
+            is_underline = ns.eq("Underline");
+            is_strikeout = ns.eq("StrikeOut");
+            is_stamp = ns.eq("Stamp");
+        }
+        Option.None => {}
+    }
+    let is_shape = is_square || is_circle || is_line;
+    let is_markup = is_underline || is_strikeout;
+
+    let mut indirect_action_ref_opt: Option<(types.ObjRef, idx.Id<types.ObjSlot>)> = Option.None;
+    let mut updated_uri_indirect = false;
+    let mut updated_uri_inline = false;
+    if is_link {
+        match d.store.dict_get(annot_id, "A") {
+            Option.Some(a_raw) => {
+                let mut a_ref_opt: Option<types.ObjRef> = Option.None;
+                let mut a_id = a_raw;
+                match d.store.get(a_raw) {
+                    types.CosObj.Ref(ar) => {
+                        a_ref_opt = Option.Some(*ar);
+                        a_id = d.get_object(ar.num)?;
+                    }
+                    _ => {}
+                }
+                let mut is_uri = false;
+                match d.store.dict_get(a_id, "S") {
+                    Option.Some(s_raw) => {
+                        let s_id = d.resolve_obj_id(s_raw)?;
+                        match d.store.get(s_id) {
+                            types.CosObj.Name(nm) => {
+                                is_uri = nm.as_str().eq("URI");
+                            }
+                            _ => {}
+                        }
+                    }
+                    Option.None => {}
+                }
+                if is_uri {
+                    match a_ref_opt {
+                        Option.Some(ar) => {
+                            indirect_action_ref_opt = Option.Some((ar, a_id));
+                            updated_uri_indirect = true;
+                        }
+                        Option.None => {
+                            updated_uri_inline = true;
+                        }
+                    }
+                }
+            }
+            Option.None => {}
+        }
+    }
+    let updated_uri = updated_uri_indirect || updated_uri_inline;
+
+    let fallback_rect = ops.Rect.{ llx: 0.0, lly: 0.0, urx: 10.0, ury: 10.0 };
+    let mut ink_rect = fallback_rect;
+    let mut ink_strokes = vec.Vec::<vec.Vec<(f64, f64)>>.new();
+    let mut bw: f64 = 1.0;
+    let mut eff_stroke_col: Option<(f64, f64, f64)> = Option.None;
+    let mut fill_opt: Option<(f64, f64, f64)> = Option.None;
+    let mut shape_rect = fallback_rect;
+    let mut qp = vec.Vec::<f64>.new();
+    let mut stamp_label = string.String.new();
+
+    if is_ink && color_rgb.is_some() {
+        match read_coords_4(d, annot_id, "Rect")? {
+            Option.Some(r) => { ink_rect = normalize_rect(r); }
+            Option.None => {}
+        }
+        ink_strokes = read_ink_strokes_field(d, annot_id)?;
+        let bw_raw = read_border_width_field(d, annot_id)?;
+        bw = if bw_raw > 0.0 then bw_raw else 1.0;
+    } else if is_shape {
+        eff_stroke_col = if color_rgb.is_some() then color_rgb else read_color_field(d, annot_id)?;
+        fill_opt = read_rgb_field(d, annot_id, "IC")?;
+        let bw_raw = read_border_width_field(d, annot_id)?;
+        bw = if bw_raw > 0.0 then bw_raw else 1.0;
+        if is_line {
+            match read_coords_4(d, annot_id, "L")? {
+                Option.Some(r) => { shape_rect = r; }
+                Option.None => {
+                    match read_coords_4(d, annot_id, "Rect")? {
+                        Option.Some(r) => { shape_rect = normalize_rect(r); }
+                        Option.None => {}
+                    }
+                }
+            }
+        } else {
+            match read_coords_4(d, annot_id, "Rect")? {
+                Option.Some(r) => { shape_rect = normalize_rect(r); }
+                Option.None => {}
+            }
+        }
+    } else if is_markup {
+        eff_stroke_col = if color_rgb.is_some() then color_rgb else read_color_field(d, annot_id)?;
+        match read_coords_4(d, annot_id, "Rect")? {
+            Option.Some(r) => { shape_rect = normalize_rect(r); }
+            Option.None => {}
+        }
+        match d.store.dict_get(annot_id, "QuadPoints") {
+            Option.Some(qp_raw) => { qp = read_number_array(d, qp_raw)?; }
+            Option.None => {}
+        }
+    } else if is_stamp {
+        eff_stroke_col = if color_rgb.is_some() then color_rgb else read_color_field(d, annot_id)?;
+        match read_coords_4(d, annot_id, "Rect")? {
+            Option.Some(r) => { shape_rect = normalize_rect(r); }
+            Option.None => {}
+        }
+        let bw_raw = read_border_width_field(d, annot_id)?;
+        bw = if bw_raw > 0.0 then bw_raw else 1.0;
+        if contents.len() > 0 {
+            stamp_label = string.String.from_str(contents);
+        } else {
+            let c_str = read_contents_field(d, annot_id)?;
+            if !c_str.is_empty() {
+                stamp_label = c_str;
+            } else {
+                match d.store.dict_get(annot_id, "Name") {
+                    Option.Some(n_raw) => {
+                        let n_id = d.resolve_obj_id(n_raw)?;
+                        match d.store.get(n_id) {
+                            types.CosObj.Name(nm) => {
+                                stamp_label = clean_pdf_name_string(nm.as_str());
+                            }
+                            _ => {}
+                        }
+                    }
+                    Option.None => {}
+                }
+            }
+            if stamp_label.is_empty() {
+                stamp_label = string.String.from_str("DRAFT");
+            }
+        }
+    }
+
+    let mut next_num: u32 = meta.next_num;
+    let mut tmp_store = types.CosStore.new();
+    let mut updated_objs = vec.Vec::<writer.IndirectObj>.new();
+
+    match indirect_action_ref_opt {
+        Option.Some((ar, a_src_id)) => {
+            let cloned_a = doc.clone_cos_obj_shallow(&d.store, d.src_bytes(), &mut tmp_store, a_src_id, 0);
+            let uri_id = tmp_store.add_str(mem.str_bytes(contents));
+            match tmp_store.get_mut(cloned_a) {
+                types.CosObj.Dict(es) => { types.entries_set(es, "URI", uri_id); }
+                _ => { return Result.Ok(Option.None); }
+            }
+            updated_objs.push(writer.IndirectObj.{ obj_ref: ar, id: cloned_a });
+        }
+        Option.None => {}
+    }
+
+    let cloned_annot_id = doc.clone_cos_obj_shallow(&d.store, d.src_bytes(), &mut tmp_store, annot_id, 0);
+    if updated_uri_inline {
+        match tmp_store.dict_get(cloned_annot_id, "A") {
+            Option.Some(a_id) => {
+                let uri_id = tmp_store.add_str(mem.str_bytes(contents));
+                match tmp_store.get_mut(a_id) {
+                    types.CosObj.Dict(es) => { types.entries_set(es, "URI", uri_id); }
+                    _ => {}
+                }
+            }
+            Option.None => {}
+        }
+    }
+
+    let mut contents_id_opt: Option<idx.Id<types.ObjSlot>> = Option.None;
+    if !updated_uri {
+        let encoded = ops.encode_pdf_text_string(contents);
+        contents_id_opt = Option.Some(tmp_store.add_str_vec(encoded));
+    }
+
+    let mut c_id_opt: Option<idx.Id<types.ObjSlot>> = Option.None;
+    match color_rgb {
+        Option.Some(rgb) => {
+            c_id_opt = Option.Some(add_rgb_array(&mut tmp_store, rgb));
+        }
+        Option.None => {}
+    }
+
+    let mut ap_opt: Option<idx.Id<types.ObjSlot>> = Option.None;
+    if is_ink && color_rgb.is_some() {
+        ap_opt = Option.Some(
+            build_ink_ap_dict(
+                &mut tmp_store,
+                &mut updated_objs,
+                &mut next_num,
+                ink_rect,
+                ink_strokes.as_slice(),
+                color_rgb,
+                bw,
+            ),
+        );
+    } else if is_shape {
+        let tag = if is_square then 0u8 else if is_circle then 1 else 2;
+        ap_opt = Option.Some(
+            build_shape_ap_dict(
+                &mut tmp_store,
+                &mut updated_objs,
+                &mut next_num,
+                tag,
+                shape_rect,
+                eff_stroke_col,
+                if is_line then Option.None else fill_opt,
+                bw,
+            ),
+        );
+    } else if is_markup {
+        ap_opt = Option.Some(
+            build_markup_ap_dict(
+                &mut tmp_store,
+                &mut updated_objs,
+                &mut next_num,
+                is_strikeout,
+                shape_rect,
+                eff_stroke_col,
+                qp.as_slice(),
+            ),
+        );
+    } else if is_stamp {
+        ap_opt = Option.Some(
+            build_stamp_ap_dict(
+                &mut tmp_store,
+                &mut updated_objs,
+                &mut next_num,
+                shape_rect,
+                stamp_label.as_str(),
+                eff_stroke_col,
+                bw,
+            ),
+        );
+    }
+
+    let mut stamp_name_id_opt: Option<idx.Id<types.ObjSlot>> = Option.None;
+    if is_stamp && contents.len() > 0 {
+        let nm_tok = sanitize_stamp_name(contents);
+        stamp_name_id_opt = Option.Some(tmp_store.add_name(nm_tok.as_str()));
+    }
+
+    let mut updated = false;
+    match tmp_store.get_mut(cloned_annot_id) {
+        types.CosObj.Dict(es) => {
+            match contents_id_opt {
+                Option.Some(cid) => { types.entries_set(es, "Contents", cid); }
+                Option.None => {}
+            }
+            match stamp_name_id_opt {
+                Option.Some(nid) => { types.entries_set(es, "Name", nid); }
+                Option.None => {}
+            }
+            match c_id_opt {
+                Option.Some(col_id) => { types.entries_set(es, "C", col_id); }
+                Option.None => {}
+            }
+            if !is_ink && !is_shape && !is_markup && !is_stamp {
+                types.entries_remove(es, "AP");
+            } else {
+                match ap_opt {
+                    Option.Some(aid) => { types.entries_set(es, "AP", aid); }
+                    Option.None => {}
+                }
+            }
+            updated = true;
+        }
+        _ => {}
+    }
+
+    if !updated {
+        return Result.Err(error.PdfError.ObjectNotFound);
+    }
+
+    updated_objs.push(writer.IndirectObj.{ obj_ref: annot_ref, id: cloned_annot_id });
+    let res = d.finalize_incremental(meta, &mut tmp_store, updated_objs.as_slice(), next_num)?;
+    return Result.Ok(Option.Some(res));
+}
+
+pub fn update_annotation_maybe_pw(
+    pdf_bytes: &[u8],
+    pw_slice: &[u8],
+    use_pw: bool,
+    page_idx: usize,
+    annot_idx: usize,
+    contents: &str,
+    color_rgb: Option<(f64, f64, f64)>,
+) -> Result<vec.Vec<u8>, error.PdfError> {
+    let pw_opt: Option<&[u8]> = if use_pw then Option.Some(pw_slice) else Option.None;
+    let target_idx = find_page_annot_elem_index(pdf_bytes, pw_opt, page_idx, annot_idx)?;
+
+    let mut copied = ops.copy_all_pages_full_maybe_pw(pdf_bytes, pw_opt)?;
+    let dst_arr_id = resolve_copied_page_annots_array(&copied, page_idx)?;
+
+    let mut elem_raw = idx.Id::<types.ObjSlot>.none();
+    let mut found_elem = false;
+    match copied.store.get(dst_arr_id) {
+        types.CosObj.Array(arr) => {
+            if target_idx < arr.len() {
+                elem_raw = arr[target_idx];
+                found_elem = true;
+            }
+        }
+        _ => {}
+    }
+    if !found_elem {
+        return Result.Err(error.PdfError.ObjectNotFound);
+    }
+
+    let annot_id = resolve_copied_obj_id(&copied, elem_raw);
+    let mut is_link = false;
+    let mut is_ink = false;
+    let mut is_square = false;
+    let mut is_circle = false;
+    let mut is_line = false;
+    let mut is_underline = false;
+    let mut is_strikeout = false;
+    let mut is_stamp = false;
+    match copied.store.dict_get(annot_id, "Subtype") {
+        Option.Some(st_raw) => {
+            let st_id = resolve_copied_obj_id(&copied, st_raw);
+            match copied.store.get(st_id) {
+                types.CosObj.Name(nm) => {
+                    let ns = nm.as_str();
+                    is_link = ns.eq("Link");
+                    is_ink = ns.eq("Ink");
+                    is_square = ns.eq("Square");
+                    is_circle = ns.eq("Circle");
+                    is_line = ns.eq("Line");
+                    is_underline = ns.eq("Underline");
+                    is_strikeout = ns.eq("StrikeOut");
+                    is_stamp = ns.eq("Stamp");
+                }
+                _ => {}
+            }
+        }
+        Option.None => {}
+    }
+    let is_shape = is_square || is_circle || is_line;
+    let is_markup = is_underline || is_strikeout;
+
+    let mut updated_uri = false;
+    if is_link {
+        match copied.store.dict_get(annot_id, "A") {
+            Option.Some(a_raw) => {
+                let a_id = resolve_copied_obj_id(&copied, a_raw);
+                let mut is_uri = false;
+                match copied.store.dict_get(a_id, "S") {
+                    Option.Some(s_raw) => {
+                        let s_id = resolve_copied_obj_id(&copied, s_raw);
+                        match copied.store.get(s_id) {
+                            types.CosObj.Name(nm) => {
+                                is_uri = nm.as_str().eq("URI");
+                            }
+                            _ => {}
+                        }
+                    }
+                    Option.None => {}
+                }
+                if is_uri {
+                    let uri_id = copied.store.add_str(mem.str_bytes(contents));
+                    match copied.store.get_mut(a_id) {
+                        types.CosObj.Dict(es) => {
+                            types.entries_set(es, "URI", uri_id);
+                            updated_uri = true;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            Option.None => {}
+        }
+    }
+
+    let mut contents_id_opt: Option<idx.Id<types.ObjSlot>> = Option.None;
+    if !updated_uri {
+        let encoded = ops.encode_pdf_text_string(contents);
+        contents_id_opt = Option.Some(copied.store.add_str_vec(encoded));
+    }
+
+    let mut c_id_opt: Option<idx.Id<types.ObjSlot>> = Option.None;
+    match color_rgb {
+        Option.Some(rgb) => {
+            c_id_opt = Option.Some(add_rgb_array(&mut copied.store, rgb));
+        }
+        Option.None => {}
+    }
+
+    let mut ap_opt: Option<idx.Id<types.ObjSlot>> = Option.None;
+    if is_ink && color_rgb.is_some() {
+        let ink_rect = match read_copied_rect(&copied, annot_id) {
+            Option.Some(r) => r,
+            Option.None => ops.Rect.{ llx: 0.0, lly: 0.0, urx: 10.0, ury: 10.0 },
+        };
+        let strokes = read_copied_ink_strokes(&copied, annot_id);
+        let bw = read_copied_ink_border_width(&copied, annot_id);
+        let ap_id = build_ink_ap_dict(
+            &mut copied.store,
+            &mut copied.objs,
+            &mut copied.next_obj_num,
+            ink_rect,
+            strokes.as_slice(),
+            color_rgb,
+            bw,
+        );
+        ap_opt = Option.Some(ap_id);
+    } else if is_shape {
+        let eff_stroke = if color_rgb.is_some() then color_rgb else read_copied_rgb(&copied, annot_id, "C");
+        let fill_opt = read_copied_rgb(&copied, annot_id, "IC");
+        let bw = read_copied_ink_border_width(&copied, annot_id);
+        let shape_rect = if is_line
+            then read_copied_line_or_rect(&copied, annot_id)
+            else match read_copied_rect(&copied, annot_id) {
+                Option.Some(r) => r,
+                Option.None => ops.Rect.{ llx: 0.0, lly: 0.0, urx: 10.0, ury: 10.0 },
+            };
+        let tag = if is_square then 0u8 else if is_circle then 1 else 2;
+        let ap_id = build_shape_ap_dict(
+            &mut copied.store,
+            &mut copied.objs,
+            &mut copied.next_obj_num,
+            tag,
+            shape_rect,
+            eff_stroke,
+            if is_line then Option.None else fill_opt,
+            bw,
+        );
+        ap_opt = Option.Some(ap_id);
+    } else if is_markup {
+        let eff_color = if color_rgb.is_some() then color_rgb else read_copied_rgb(&copied, annot_id, "C");
+        let m_rect = match read_copied_rect(&copied, annot_id) {
+            Option.Some(r) => r,
+            Option.None => ops.Rect.{ llx: 0.0, lly: 0.0, urx: 10.0, ury: 10.0 },
+        };
+        let mut qp = vec.Vec::<f64>.new();
+        match copied.store.dict_get(annot_id, "QuadPoints") {
+            Option.Some(qp_raw) => { qp = read_copied_num_array(&copied, qp_raw); }
+            Option.None => {}
+        }
+        let ap_id = build_markup_ap_dict(
+            &mut copied.store,
+            &mut copied.objs,
+            &mut copied.next_obj_num,
+            is_strikeout,
+            m_rect,
+            eff_color,
+            qp.as_slice(),
+        );
+        ap_opt = Option.Some(ap_id);
+    } else if is_stamp {
+        let eff_color = if color_rgb.is_some() then color_rgb else read_copied_rgb(&copied, annot_id, "C");
+        let s_rect = match read_copied_rect(&copied, annot_id) {
+            Option.Some(r) => r,
+            Option.None => ops.Rect.{ llx: 0.0, lly: 0.0, urx: 10.0, ury: 10.0 },
+        };
+        let bw = read_copied_ink_border_width(&copied, annot_id);
+        let eff_label = if contents.len() > 0
+            then string.String.from_str(contents)
+            else read_copied_stamp_label(&copied, annot_id);
+        let ap_id = build_stamp_ap_dict(
+            &mut copied.store,
+            &mut copied.objs,
+            &mut copied.next_obj_num,
+            s_rect,
+            eff_label.as_str(),
+            eff_color,
+            bw,
+        );
+        ap_opt = Option.Some(ap_id);
+    }
+
+    let mut stamp_name_id_opt: Option<idx.Id<types.ObjSlot>> = Option.None;
+    if is_stamp && contents.len() > 0 {
+        let nm_tok = sanitize_stamp_name(contents);
+        stamp_name_id_opt = Option.Some(copied.store.add_name(nm_tok.as_str()));
+    }
+
+    let mut updated = false;
+    match copied.store.get_mut(annot_id) {
+        types.CosObj.Dict(es) => {
+            match contents_id_opt {
+                Option.Some(cid) => { types.entries_set(es, "Contents", cid); }
+                Option.None => {}
+            }
+            match stamp_name_id_opt {
+                Option.Some(nid) => { types.entries_set(es, "Name", nid); }
+                Option.None => {}
+            }
+            match c_id_opt {
+                Option.Some(col_id) => { types.entries_set(es, "C", col_id); }
+                Option.None => {}
+            }
+            if !is_ink && !is_shape && !is_markup && !is_stamp {
+                types.entries_remove(es, "AP");
+            } else {
+                match ap_opt {
+                    Option.Some(aid) => { types.entries_set(es, "AP", aid); }
+                    Option.None => {}
+                }
+            }
+            updated = true;
+        }
+        _ => {}
+    }
+
+    if !updated {
+        return Result.Err(error.PdfError.ObjectNotFound);
+    }
+
+    return Result.Ok(writer.write_pdf(&copied.store, copied.objs.as_slice(), copied.cat_ref, copied.info_ref));
+}
+
+pub fn update_annotation(
+    pdf_bytes: &[u8],
+    page_idx: usize,
+    annot_idx: usize,
+    contents: &str,
+    color_rgb: Option<(f64, f64, f64)>,
+) -> Result<vec.Vec<u8>, error.PdfError> {
+    let empty: [u8; 0] = [];
+    return update_annotation_maybe_pw(pdf_bytes, &empty, false, page_idx, annot_idx, contents, color_rgb);
+}
+
+// ============================================================================
+// Unit tests
+// ============================================================================
+
+fn build_two_page_test_pdf() -> vec.Vec<u8> {
+    let mut store = types.CosStore.new();
+    let cat_ref = types.ObjRef.{ num: 1, gen: 0 };
+    let pages_ref = types.ObjRef.{ num: 2, gen: 0 };
+    let p0_ref = types.ObjRef.{ num: 3, gen: 0 };
+    let p1_ref = types.ObjRef.{ num: 4, gen: 0 };
+
+    let mut cat = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut cat, "Type", store.add_name("Catalog"));
+    types.entries_set(&mut cat, "Pages", store.add_ref(pages_ref));
+
+    let mut kids = vec.Vec::<idx.Id<types.ObjSlot>>.new();
+    kids.push(store.add_ref(p0_ref));
+    kids.push(store.add_ref(p1_ref));
+
+    let mbox = vec.Vec.from_slice(&[store.add_int(0), store.add_int(0), store.add_int(612), store.add_int(792)]);
+
+    let mut pages = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut pages, "Type", store.add_name("Pages"));
+    types.entries_set(&mut pages, "Kids", store.add_array(kids));
+    types.entries_set(&mut pages, "Count", store.add_int(2));
+    types.entries_set(&mut pages, "MediaBox", store.add_array(mbox));
+
+    let mut p0 = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut p0, "Type", store.add_name("Page"));
+    types.entries_set(&mut p0, "Parent", store.add_ref(pages_ref));
+
+    let mut p1 = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut p1, "Type", store.add_name("Page"));
+    types.entries_set(&mut p1, "Parent", store.add_ref(pages_ref));
+
+    let mut objs = vec.Vec::<writer.IndirectObj>.new();
+    objs.push(writer.IndirectObj.{ obj_ref: cat_ref, id: store.add_dict(cat) });
+    objs.push(writer.IndirectObj.{ obj_ref: pages_ref, id: store.add_dict(pages) });
+    objs.push(writer.IndirectObj.{ obj_ref: p0_ref, id: store.add_dict(p0) });
+    objs.push(writer.IndirectObj.{ obj_ref: p1_ref, id: store.add_dict(p1) });
+
+    return writer.write_pdf(&store, objs.as_slice(), cat_ref, Option.None);
+}
+
+fn rects_equal(a: ops.Rect, b: ops.Rect) -> bool {
+    return a.llx == b.llx && a.lly == b.lly && a.urx == b.urx && a.ury == b.ury;
+}
+
+test fn annot_constructors_defaults() {
+    let r = ops.Rect.{ llx: 10.0, lly: 20.0, urx: 110.0, ury: 40.0 };
+
+    let lu = link_uri(0, r, "https://example.com");
+    debug.assert(lu.page_index == 0, "link_uri page_index");
+    debug.assert(rects_equal(lu.rect, r), "link_uri rect");
+    debug.assert(lu.contents.is_empty(), "link_uri empty contents");
+    debug.assert(lu.color_rgb.is_none(), "link_uri no color");
+    debug.assert(lu.border_width == 0.0, "link_uri border_width");
+    match &lu.kind {
+        AnnotKind.LinkUri(u) => {
+            debug.assert(u.as_str().eq("https://example.com"), "link_uri value");
+        }
+        _ => { debug.assert(false, "expected LinkUri"); }
+    }
+
+    let lg = link_goto(0, r, 1);
+    debug.assert(lg.border_width == 0.0, "link_goto border_width");
+    debug.assert(lg.color_rgb.is_none(), "link_goto no color");
+    match &lg.kind {
+        AnnotKind.LinkGoTo(t) => { debug.assert(*t == 1, "link_goto target"); }
+        _ => { debug.assert(false, "expected LinkGoTo"); }
+    }
+
+    let tn = text_note(1, r, "Hello note");
+    debug.assert(tn.border_width == 1.0, "text_note border_width");
+    debug.assert(tn.contents.as_str().eq("Hello note"), "text_note contents");
+    match tn.color_rgb {
+        Option.Some(c) => { debug.assert(c.0 == 1.0 && c.1 == 1.0 && c.2 == 0.0, "text_note yellow"); }
+        Option.None => { debug.assert(false, "expected Some color"); }
+    }
+
+    let hl = highlight(0, r, "Important");
+    debug.assert(hl.border_width == 0.0, "highlight border_width");
+    match hl.color_rgb {
+        Option.Some(c) => { debug.assert(c.0 == 1.0 && c.1 == 1.0 && c.2 == 0.0, "highlight yellow"); }
+        Option.None => { debug.assert(false, "expected Some color"); }
+    }
+    match &hl.kind {
+        AnnotKind.Highlight(qp) => { debug.assert(qp.is_empty(), "highlight empty qp"); }
+        _ => { debug.assert(false, "expected Highlight"); }
+    }
+
+    let ft = free_text(1, r, "Label");
+    debug.assert(ft.border_width == 1.0, "free_text border_width");
+    debug.assert(ft.color_rgb.is_none(), "free_text no color");
+    debug.assert(ft.contents.as_str().eq("Label"), "free_text contents");
+}
+
+test fn annot_all_five_kinds_and_unicode_roundtrip() {
+    let base_pdf = build_two_page_test_pdf();
+
+    let r_uri = ops.Rect.{ llx: 72.0, lly: 700.0, urx: 200.0, ury: 720.0 };
+    let r_goto = ops.Rect.{ llx: 72.0, lly: 660.0, urx: 180.0, ury: 680.0 };
+    let r_note = ops.Rect.{ llx: 300.0, lly: 600.0, urx: 324.0, ury: 624.0 };
+    let r_hl = ops.Rect.{ llx: 72.0, lly: 500.0, urx: 250.0, ury: 514.0 };
+    let r_ft = ops.Rect.{ llx: 72.0, lly: 400.0, urx: 300.0, ury: 440.0 };
+
+    let mut annots = vec.Vec::<Annotation>.new();
+    annots.push(link_uri(0, r_uri, "https://clef-pdf.dev/docs"));
+    annots.push(link_goto(0, r_goto, 1));
+    annots.push(text_note(0, r_note, "Café — 日本語 🚀"));
+    annots.push(highlight(1, r_hl, "Highlight note α"));
+    let mut ft = free_text(1, r_ft, "FreeText € summary");
+    ft.color_rgb = Option.Some((0.2, 0.4, 0.8));
+    annots.push(ft);
+
+    let out_pdf = add_annotations(base_pdf.as_slice(), annots.as_slice()).unwrap();
+
+    // Inspect COS fields on page 0's TextNote (/Contents UTF-16BE BOM, /F 4, /P, /Name /Comment)
+    let mut d = doc.open(vec.Vec.from_slice(out_pdf.as_slice())).unwrap();
+    let root_ref = d.trailer_ref("Root").unwrap();
+    let cat_id = d.get_object(root_ref.num).unwrap();
+    let pages_ref = d.store.dict_get_ref(cat_id, "Pages").unwrap();
+    let mut visited = map.HashMap::<u32, bool>.new();
+    let mut page_nums = vec.Vec::<u32>.new();
+    collect_page_nums(&mut d, pages_ref, &mut visited, &mut page_nums, 0).unwrap();
+    debug.assert(page_nums.len() == 2, "2 pages");
+
+    let p0_id = d.get_object(page_nums[0]).unwrap();
+    let p0_annots_id = d.store.dict_get(p0_id, "Annots").unwrap();
+    let mut p0_refs = vec.Vec::<types.ObjRef>.new();
+    match d.store.get(p0_annots_id) {
+        types.CosObj.Array(arr) => {
+            debug.assert(arr.len() == 3, "page 0 has 3 annots");
+            for item in arr {
+                match d.store.get(*item) {
+                    types.CosObj.Ref(r) => { p0_refs.push(*r); }
+                    _ => { debug.assert(false, "expected Ref in Annots"); }
+                }
+            }
+        }
+        _ => { debug.assert(false, "expected Annots array"); }
+    }
+
+    let note_cos_id = d.get_object(p0_refs[2].num).unwrap();
+    debug.assert(d.store.dict_get_name(note_cos_id, "Type").unwrap().eq("Annot"), "/Type /Annot");
+    debug.assert(d.store.dict_get_name(note_cos_id, "Subtype").unwrap().eq("Text"), "/Subtype /Text");
+    debug.assert(d.store.dict_get_name(note_cos_id, "Name").unwrap().eq("Comment"), "/Name /Comment");
+    debug.assert(d.store.dict_get_int(note_cos_id, "F").unwrap() == 4, "/F 4");
+    debug.assert(d.store.dict_get_ref(note_cos_id, "P").unwrap().num == page_nums[0], "/P matches page 0");
+    match d.store.get(d.store.dict_get(note_cos_id, "Contents").unwrap()) {
+        types.CosObj.Str(bs) => {
+            debug.assert(bs.len() >= 2 && bs[0] == 0xFE && bs[1] == 0xFF, "Unicode /Contents uses UTF-16BE BOM");
+        }
+        _ => { debug.assert(false, "expected Str Contents"); }
+    }
+
+    // Roundtrip via read_annotations
+    let read_back = read_annotations(out_pdf.as_slice()).unwrap();
+    debug.assert(read_back.len() == 5, "read_annotations returns 5 annotations");
+
+    // 0: LinkUri
+    debug.assert(read_back[0].page_index == 0, "0 page_index");
+    debug.assert(rects_equal(read_back[0].rect, r_uri), "0 rect");
+    match &read_back[0].kind {
+        AnnotKind.LinkUri(u) => {
+            debug.assert(u.as_str().eq("https://clef-pdf.dev/docs"), "0 uri");
+        }
+        _ => { debug.assert(false, "expected LinkUri"); }
+    }
+
+    // 1: LinkGoTo
+    debug.assert(read_back[1].page_index == 0, "1 page_index");
+    debug.assert(rects_equal(read_back[1].rect, r_goto), "1 rect");
+    match &read_back[1].kind {
+        AnnotKind.LinkGoTo(t) => { debug.assert(*t == 1, "1 target page"); }
+        _ => { debug.assert(false, "expected LinkGoTo"); }
+    }
+
+    // 2: TextNote with Unicode
+    debug.assert(read_back[2].page_index == 0, "2 page_index");
+    debug.assert(read_back[2].border_width == 1.0, "2 border_width");
+    debug.assert(read_back[2].contents.as_str().eq("Café — 日本語 🚀"), "2 Unicode contents");
+    match &read_back[2].kind {
+        AnnotKind.TextNote => {}
+        _ => { debug.assert(false, "expected TextNote"); }
+    }
+
+    // 3: Highlight with auto-computed QuadPoints
+    debug.assert(read_back[3].page_index == 1, "3 page_index");
+    debug.assert(read_back[3].contents.as_str().eq("Highlight note α"), "3 contents");
+    match &read_back[3].kind {
+        AnnotKind.Highlight(qp) => {
+            debug.assert(qp.len() == 8, "auto QuadPoints has 8 numbers");
+            debug.assert(
+                qp[0] == r_hl.llx
+                    && qp[1] == r_hl.ury
+                    && qp[2] == r_hl.urx
+                    && qp[3] == r_hl.ury
+                    && qp[4] == r_hl.llx
+                    && qp[5] == r_hl.lly
+                    && qp[6] == r_hl.urx
+                    && qp[7] == r_hl.lly,
+                "auto QuadPoints coordinates",
+            );
+        }
+        _ => { debug.assert(false, "expected Highlight"); }
+    }
+
+    // 4: FreeText with color
+    debug.assert(read_back[4].page_index == 1, "4 page_index");
+    debug.assert(read_back[4].border_width == 1.0, "4 border_width");
+    debug.assert(read_back[4].contents.as_str().eq("FreeText € summary"), "4 contents");
+    match read_back[4].color_rgb {
+        Option.Some(c) => { debug.assert(c.0 == 0.2 && c.1 == 0.4 && c.2 == 0.8, "4 color_rgb"); }
+        Option.None => { debug.assert(false, "expected FreeText color"); }
+    }
+    match &read_back[4].kind {
+        AnnotKind.FreeText => {}
+        _ => { debug.assert(false, "expected FreeText"); }
+    }
+}
+
+test fn annot_add_twice_preserves_existing_and_skips_widgets() {
+    let base_pdf = build_two_page_test_pdf();
+
+    let first_batch: [Annotation; 2] = [
+        link_uri(0, ops.Rect.{ llx: 10.0, lly: 10.0, urx: 50.0, ury: 30.0 }, "https://first.test"),
+        text_note(1, ops.Rect.{ llx: 20.0, lly: 20.0, urx: 40.0, ury: 40.0 }, "First note"),
+    ];
+    let pdf1 = add_annotations(base_pdf.as_slice(), &first_batch).unwrap();
+
+    let custom_qp = vec.Vec.from_slice(&[10.0f64, 50.0, 90.0, 50.0, 10.0, 40.0, 90.0, 40.0]);
+
+    let second_batch: [Annotation; 2] = [
+        Annotation.{
+            page_index: 0,
+            rect: ops.Rect.{ llx: 10.0, lly: 40.0, urx: 90.0, ury: 50.0 },
+            kind: AnnotKind.Highlight(custom_qp),
+            contents: string.String.from_str("Second pass"),
+            color_rgb: Option.Some((0.0, 1.0, 0.0)),
+            fill_color_rgb: Option.None,
+            border_width: 0.0,
+            ink_strokes: vec.Vec::<vec.Vec<(f64, f64)>>.new(),
+        },
+        link_goto(1, ops.Rect.{ llx: 100.0, lly: 100.0, urx: 150.0, ury: 120.0 }, 0),
+    ];
+    let pdf2 = add_annotations(pdf1.as_slice(), &second_batch).unwrap();
+
+    let all_read = read_annotations(pdf2.as_slice()).unwrap();
+    debug.assert(all_read.len() == 4, "adding annotations twice preserves all 4");
+    debug.assert(all_read[0].page_index == 0, "p0 #1");
+    debug.assert(all_read[1].page_index == 0, "p0 #2");
+    debug.assert(all_read[2].page_index == 1, "p1 #1");
+    debug.assert(all_read[3].page_index == 1, "p1 #2");
+    match &all_read[0].kind {
+        AnnotKind.LinkUri(u) => {
+            debug.assert(u.as_str().eq("https://first.test"), "preserved first LinkUri");
+        }
+        _ => { debug.assert(false, "expected LinkUri"); }
+    }
+    match &all_read[1].kind {
+        AnnotKind.Highlight(qp) => {
+            debug.assert(qp.len() == 8 && qp[2] == 90.0, "custom QuadPoints preserved");
+        }
+        _ => { debug.assert(false, "expected Highlight"); }
+    }
+    match &all_read[3].kind {
+        AnnotKind.LinkGoTo(t) => { debug.assert(*t == 0, "second LinkGoTo target"); }
+        _ => { debug.assert(false, "expected LinkGoTo"); }
+    }
+
+    // Build custom PDF with indirect /Annots array, /Widget (must be skipped), and /A /GoTo /D link.
+    let mut s = types.CosStore.new();
+    let r_cat = types.ObjRef.{ num: 1, gen: 0 };
+    let r_pages = types.ObjRef.{ num: 2, gen: 0 };
+    let r_p0 = types.ObjRef.{ num: 3, gen: 0 };
+    let r_p1 = types.ObjRef.{ num: 4, gen: 0 };
+    let r_annots = types.ObjRef.{ num: 5, gen: 0 };
+    let r_widget = types.ObjRef.{ num: 6, gen: 0 };
+    let r_goto = types.ObjRef.{ num: 7, gen: 0 };
+
+    let mut d_cat = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut d_cat, "Type", s.add_name("Catalog"));
+    types.entries_set(&mut d_cat, "Pages", s.add_ref(r_pages));
+
+    let mut kids = vec.Vec::<idx.Id<types.ObjSlot>>.new();
+    kids.push(s.add_ref(r_p0));
+    kids.push(s.add_ref(r_p1));
+    let mut d_pages = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut d_pages, "Type", s.add_name("Pages"));
+    types.entries_set(&mut d_pages, "Kids", s.add_array(kids));
+    types.entries_set(&mut d_pages, "Count", s.add_int(2));
+
+    let mut d_p0 = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut d_p0, "Type", s.add_name("Page"));
+    types.entries_set(&mut d_p0, "Parent", s.add_ref(r_pages));
+    types.entries_set(&mut d_p0, "Annots", s.add_ref(r_annots));
+
+    let mut d_p1 = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut d_p1, "Type", s.add_name("Page"));
+    types.entries_set(&mut d_p1, "Parent", s.add_ref(r_pages));
+
+    let mut arr_ann = vec.Vec::<idx.Id<types.ObjSlot>>.new();
+    arr_ann.push(s.add_ref(r_widget));
+    arr_ann.push(s.add_ref(r_goto));
+
+    let mut d_widget = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut d_widget, "Type", s.add_name("Annot"));
+    types.entries_set(&mut d_widget, "Subtype", s.add_name("Widget"));
+    types.entries_set(&mut d_widget, "Rect", ops.make_rect_array(&mut s, ops.Rect.{ llx: 0.0, lly: 0.0, urx: 50.0, ury: 20.0 }));
+
+    let mut d_arr = vec.Vec::<idx.Id<types.ObjSlot>>.new();
+    d_arr.push(s.add_ref(r_p1));
+    d_arr.push(s.add_name("Fit"));
+    let mut act = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut act, "S", s.add_name("GoTo"));
+    types.entries_set(&mut act, "D", s.add_array(d_arr));
+
+    let rect_ints = vec.Vec.from_slice(&[s.add_int(10), s.add_int(20), s.add_int(30), s.add_int(40)]);
+
+    let mut d_goto = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut d_goto, "Type", s.add_name("Annot"));
+    types.entries_set(&mut d_goto, "Subtype", s.add_name("Link"));
+    types.entries_set(&mut d_goto, "Rect", s.add_array(rect_ints));
+    types.entries_set(&mut d_goto, "A", s.add_dict(act));
+
+    let mut wobjs = vec.Vec::<writer.IndirectObj>.new();
+    wobjs.push(writer.IndirectObj.{ obj_ref: r_cat, id: s.add_dict(d_cat) });
+    wobjs.push(writer.IndirectObj.{ obj_ref: r_pages, id: s.add_dict(d_pages) });
+    wobjs.push(writer.IndirectObj.{ obj_ref: r_p0, id: s.add_dict(d_p0) });
+    wobjs.push(writer.IndirectObj.{ obj_ref: r_p1, id: s.add_dict(d_p1) });
+    wobjs.push(writer.IndirectObj.{ obj_ref: r_annots, id: s.add_array(arr_ann) });
+    wobjs.push(writer.IndirectObj.{ obj_ref: r_widget, id: s.add_dict(d_widget) });
+    wobjs.push(writer.IndirectObj.{ obj_ref: r_goto, id: s.add_dict(d_goto) });
+
+    let custom_pdf = writer.write_pdf(&s, wobjs.as_slice(), r_cat, Option.None);
+    let custom_read = read_annotations(custom_pdf.as_slice()).unwrap();
+    debug.assert(custom_read.len() == 1, "Widget skipped, GoTo link read");
+    debug.assert(custom_read[0].rect.llx == 10.0 && custom_read[0].rect.ury == 40.0, "int Rect parsed");
+    match &custom_read[0].kind {
+        AnnotKind.LinkGoTo(t) => { debug.assert(*t == 1, "/A /GoTo /D target resolved to page 1"); }
+        _ => { debug.assert(false, "expected LinkGoTo"); }
+    }
+}
+
+test fn annot_validation_errors_and_empty() {
+    let base_pdf = build_two_page_test_pdf();
+
+    let empty: [Annotation; 0] = [];
+    let unchanged = add_annotations(base_pdf.as_slice(), &empty).unwrap();
+    let empty_read = read_annotations(unchanged.as_slice()).unwrap();
+    debug.assert(empty_read.is_empty(), "empty annots roundtrip");
+
+    let bad_page: [Annotation; 1] = [
+        text_note(2, ops.Rect.{ llx: 0.0, lly: 0.0, urx: 10.0, ury: 10.0 }, "OOB"),
+    ];
+    match add_annotations(base_pdf.as_slice(), &bad_page) {
+        Result.Err(error.PdfError.ObjectNotFound) => {}
+        _ => { debug.assert(false, "expected ObjectNotFound for OOB page_index"); }
+    }
+
+    let bad_target: [Annotation; 1] = [
+        link_goto(0, ops.Rect.{ llx: 0.0, lly: 0.0, urx: 10.0, ury: 10.0 }, 5),
+    ];
+    match add_annotations(base_pdf.as_slice(), &bad_target) {
+        Result.Err(error.PdfError.ObjectNotFound) => {}
+        _ => { debug.assert(false, "expected ObjectNotFound for OOB LinkGoTo target"); }
+    }
+}
+
+test fn annot_delete_annotation_skips_widgets_and_oob() {
+    // Build a PDF with page 0 having [Widget, LinkUri, TextNote] and page 1 having [Highlight]
+    let mut s = types.CosStore.new();
+    let r_cat = types.ObjRef.{ num: 1, gen: 0 };
+    let r_pages = types.ObjRef.{ num: 2, gen: 0 };
+    let r_p0 = types.ObjRef.{ num: 3, gen: 0 };
+    let r_p1 = types.ObjRef.{ num: 4, gen: 0 };
+    let r_widget = types.ObjRef.{ num: 5, gen: 0 };
+
+    let mut d_cat = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut d_cat, "Type", s.add_name("Catalog"));
+    types.entries_set(&mut d_cat, "Pages", s.add_ref(r_pages));
+
+    let mut kids = vec.Vec::<idx.Id<types.ObjSlot>>.new();
+    kids.push(s.add_ref(r_p0));
+    kids.push(s.add_ref(r_p1));
+    let mut d_pages = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut d_pages, "Type", s.add_name("Pages"));
+    types.entries_set(&mut d_pages, "Kids", s.add_array(kids));
+    types.entries_set(&mut d_pages, "Count", s.add_int(2));
+
+    let mut arr_ann = vec.Vec::<idx.Id<types.ObjSlot>>.new();
+    arr_ann.push(s.add_ref(r_widget));
+    let mut d_p0 = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut d_p0, "Type", s.add_name("Page"));
+    types.entries_set(&mut d_p0, "Parent", s.add_ref(r_pages));
+    types.entries_set(&mut d_p0, "Annots", s.add_array(arr_ann));
+
+    let mut d_p1 = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut d_p1, "Type", s.add_name("Page"));
+    types.entries_set(&mut d_p1, "Parent", s.add_ref(r_pages));
+
+    let mut d_widget = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut d_widget, "Type", s.add_name("Annot"));
+    types.entries_set(&mut d_widget, "Subtype", s.add_name("Widget"));
+    types.entries_set(&mut d_widget, "Rect", ops.make_rect_array(&mut s, ops.Rect.{ llx: 0.0, lly: 0.0, urx: 50.0, ury: 20.0 }));
+
+    let wobjs: [writer.IndirectObj; 5] = [
+        writer.IndirectObj.{ obj_ref: r_cat, id: s.add_dict(d_cat) },
+        writer.IndirectObj.{ obj_ref: r_pages, id: s.add_dict(d_pages) },
+        writer.IndirectObj.{ obj_ref: r_p0, id: s.add_dict(d_p0) },
+        writer.IndirectObj.{ obj_ref: r_p1, id: s.add_dict(d_p1) },
+        writer.IndirectObj.{ obj_ref: r_widget, id: s.add_dict(d_widget) },
+    ];
+    let base_with_widget = writer.write_pdf(&s, &wobjs, r_cat, Option.None);
+
+    let batch: [Annotation; 3] = [
+        link_uri(0, ops.Rect.{ llx: 10.0, lly: 10.0, urx: 50.0, ury: 30.0 }, "https://del.test"),
+        text_note(0, ops.Rect.{ llx: 60.0, lly: 10.0, urx: 80.0, ury: 30.0 }, "Keep Me"),
+        highlight(1, ops.Rect.{ llx: 10.0, lly: 50.0, urx: 90.0, ury: 70.0 }, "HL"),
+    ];
+    let pdf1 = add_annotations(base_with_widget.as_slice(), &batch).unwrap();
+    debug.assert(read_annotations(pdf1.as_slice()).unwrap().len() == 3, "3 non-widget annots initially");
+
+    // Delete 0th non-widget on page 0 -> removes LinkUri, keeps Widget and TextNote!
+    let pdf2 = delete_annotation(pdf1.as_slice(), 0, 0).unwrap();
+    let after1 = read_annotations(pdf2.as_slice()).unwrap();
+    debug.assert(after1.len() == 2, "2 non-widget annots after deleting index 0 on page 0");
+    debug.assert(after1[0].page_index == 0 && after1[0].contents.as_str().eq("Keep Me"), "TextNote shifted to index 0");
+    debug.assert(after1[1].page_index == 1, "Highlight on page 1 untouched");
+
+    // Verify Widget still exists in page 0 /Annots
+    let mut d = doc.open(vec.Vec.from_slice(pdf2.as_slice())).unwrap();
+    let root_ref = d.trailer_ref("Root").unwrap();
+    let cat_id = d.get_object(root_ref.num).unwrap();
+    let pages_ref = d.store.dict_get_ref(cat_id, "Pages").unwrap();
+    let mut visited = map.HashMap::<u32, bool>.new();
+    let mut page_nums = vec.Vec::<u32>.new();
+    collect_page_nums(&mut d, pages_ref, &mut visited, &mut page_nums, 0).unwrap();
+    let p0_id = d.get_object(page_nums[0]).unwrap();
+    let raw_ann = d.store.dict_get(p0_id, "Annots").unwrap();
+    let ann_id = d.resolve_obj_id(raw_ann).unwrap();
+    match d.store.get(ann_id) {
+        types.CosObj.Array(arr) => { debug.assert(arr.len() == 2, "page 0 Annots still has Widget + TextNote"); }
+        _ => { debug.assert(false, "expected Annots array"); }
+    }
+
+    // OOB annotation index -> ObjectNotFound
+    match delete_annotation(pdf2.as_slice(), 0, 1) {
+        Result.Err(error.PdfError.ObjectNotFound) => {}
+        _ => { debug.assert(false, "expected ObjectNotFound for OOB annot_index"); }
+    }
+    // OOB page index -> ObjectNotFound
+    match delete_annotation(pdf2.as_slice(), 5, 0) {
+        Result.Err(error.PdfError.ObjectNotFound) => {}
+        _ => { debug.assert(false, "expected ObjectNotFound for OOB page_index"); }
+    }
+}
+
+test fn annot_update_rect_skips_widgets_updates_highlight_qp_removes_ap_and_oob() {
+    // Build page 0 with [Widget, TextNote (with /AP), Highlight] and page 1 empty
+    let mut s = types.CosStore.new();
+    let r_cat = types.ObjRef.{ num: 1, gen: 0 };
+    let r_pages = types.ObjRef.{ num: 2, gen: 0 };
+    let r_p0 = types.ObjRef.{ num: 3, gen: 0 };
+    let r_p1 = types.ObjRef.{ num: 4, gen: 0 };
+    let r_widget = types.ObjRef.{ num: 5, gen: 0 };
+    let r_note = types.ObjRef.{ num: 6, gen: 0 };
+    let r_hl = types.ObjRef.{ num: 7, gen: 0 };
+    let r_ap_n = types.ObjRef.{ num: 8, gen: 0 };
+
+    let mut d_cat = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut d_cat, "Type", s.add_name("Catalog"));
+    types.entries_set(&mut d_cat, "Pages", s.add_ref(r_pages));
+
+    let mut kids = vec.Vec::<idx.Id<types.ObjSlot>>.new();
+    kids.push(s.add_ref(r_p0));
+    kids.push(s.add_ref(r_p1));
+    let mut d_pages = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut d_pages, "Type", s.add_name("Pages"));
+    types.entries_set(&mut d_pages, "Kids", s.add_array(kids));
+    types.entries_set(&mut d_pages, "Count", s.add_int(2));
+
+    let arr_ann = vec.Vec.from_slice(&[s.add_ref(r_widget), s.add_ref(r_note), s.add_ref(r_hl)]);
+    let mut d_p0 = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut d_p0, "Type", s.add_name("Page"));
+    types.entries_set(&mut d_p0, "Parent", s.add_ref(r_pages));
+    types.entries_set(&mut d_p0, "Annots", s.add_array(arr_ann));
+
+    let mut d_p1 = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut d_p1, "Type", s.add_name("Page"));
+    types.entries_set(&mut d_p1, "Parent", s.add_ref(r_pages));
+
+    let mut d_widget = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut d_widget, "Type", s.add_name("Annot"));
+    types.entries_set(&mut d_widget, "Subtype", s.add_name("Widget"));
+    types.entries_set(&mut d_widget, "Rect", ops.make_rect_array(&mut s, ops.Rect.{ llx: 0.0, lly: 0.0, urx: 40.0, ury: 20.0 }));
+
+    let mut ap_dict = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut ap_dict, "N", s.add_ref(r_ap_n));
+    let mut d_note = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut d_note, "Type", s.add_name("Annot"));
+    types.entries_set(&mut d_note, "Subtype", s.add_name("Text"));
+    types.entries_set(&mut d_note, "Rect", ops.make_rect_array(&mut s, ops.Rect.{ llx: 10.0, lly: 10.0, urx: 34.0, ury: 34.0 }));
+    types.entries_set(&mut d_note, "Contents", s.add_str(mem.str_bytes("Note")));
+    types.entries_set(&mut d_note, "AP", s.add_dict(ap_dict));
+
+    let empty_qp: [f64; 0] = [];
+    let hl_rect = ops.Rect.{ llx: 50.0, lly: 50.0, urx: 150.0, ury: 70.0 };
+    let mut d_hl = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut d_hl, "Type", s.add_name("Annot"));
+    types.entries_set(&mut d_hl, "Subtype", s.add_name("Highlight"));
+    types.entries_set(&mut d_hl, "Rect", ops.make_rect_array(&mut s, hl_rect));
+    types.entries_set(&mut d_hl, "QuadPoints", add_quadpoints_array(&mut s, hl_rect, &empty_qp));
+    types.entries_set(&mut d_hl, "Contents", s.add_str(mem.str_bytes("HL")));
+
+    let mut ap_stream_d = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut ap_stream_d, "Type", s.add_name("XObject"));
+    types.entries_set(&mut ap_stream_d, "Subtype", s.add_name("Form"));
+    let bbox = vec.Vec.from_slice(&[s.add_real(0.0), s.add_real(0.0), s.add_real(24.0), s.add_real(24.0)]);
+    types.entries_set(&mut ap_stream_d, "BBox", s.add_array(bbox));
+    let ap_data = vec.Vec::<u8>.new();
+
+    let wobjs: [writer.IndirectObj; 8] = [
+        writer.IndirectObj.{ obj_ref: r_cat, id: s.add_dict(d_cat) },
+        writer.IndirectObj.{ obj_ref: r_pages, id: s.add_dict(d_pages) },
+        writer.IndirectObj.{ obj_ref: r_p0, id: s.add_dict(d_p0) },
+        writer.IndirectObj.{ obj_ref: r_p1, id: s.add_dict(d_p1) },
+        writer.IndirectObj.{ obj_ref: r_widget, id: s.add_dict(d_widget) },
+        writer.IndirectObj.{ obj_ref: r_note, id: s.add_dict(d_note) },
+        writer.IndirectObj.{ obj_ref: r_hl, id: s.add_dict(d_hl) },
+        writer.IndirectObj.{ obj_ref: r_ap_n, id: s.add_stream(ap_stream_d, ap_data) },
+    ];
+    let pdf0 = writer.write_pdf(&s, &wobjs, r_cat, Option.None);
+
+    // Move non-widget index 0 (TextNote, skipping Widget!) to [100, 120, 140, 160]
+    let pdf1 = update_annotation_rect(
+        pdf0.as_slice(),
+        0,
+        0,
+        ops.Rect.{ llx: 100.0, lly: 120.0, urx: 140.0, ury: 160.0 },
+    ).unwrap();
+    let ann1 = read_annotations(pdf1.as_slice()).unwrap();
+    debug.assert(ann1.len() == 2, "2 non-widget annots");
+    debug.assert(ann1[0].rect.llx == 100.0 && ann1[0].rect.lly == 120.0 && ann1[0].rect.urx == 140.0 && ann1[0].rect.ury == 160.0, "TextNote moved");
+
+    // Verify stale /AP removed from TextNote dict and Widget rect untouched
+    let mut d1 = doc.open(vec.Vec.from_slice(pdf1.as_slice())).unwrap();
+    let root1 = d1.trailer_ref("Root").unwrap();
+    let cat1 = d1.get_object(root1.num).unwrap();
+    let pages1 = d1.store.dict_get_ref(cat1, "Pages").unwrap();
+    let mut vis1 = map.HashMap::<u32, bool>.new();
+    let mut pnums1 = vec.Vec::<u32>.new();
+    collect_page_nums(&mut d1, pages1, &mut vis1, &mut pnums1, 0).unwrap();
+    let p0_1 = d1.get_object(pnums1[0]).unwrap();
+    let p0_ann_raw = d1.store.dict_get(p0_1, "Annots").unwrap();
+    let ann_arr_1 = d1.resolve_obj_id(p0_ann_raw).unwrap();
+    let mut e1 = vec.Vec::<idx.Id<types.ObjSlot>>.new();
+    match d1.store.get(ann_arr_1) {
+        types.CosObj.Array(arr) => {
+            e1.extend_from_slice(arr.as_slice());
+        }
+        _ => {}
+    }
+    let w_id = d1.resolve_obj_id(e1[0]).unwrap();
+    let w_rect = read_rect_field(&mut d1, w_id).unwrap();
+    debug.assert(w_rect.llx == 0.0 && w_rect.urx == 40.0, "Widget rect untouched");
+    let note_id = d1.resolve_obj_id(e1[1]).unwrap();
+    debug.assert(d1.store.dict_get(note_id, "AP").is_none(), "stale /AP removed on updated annot");
+
+    // Move Highlight (index 1) with inverted rect -> normalized + QuadPoints updated
+    let pdf2 = update_annotation_rect(
+        pdf1.as_slice(),
+        0,
+        1,
+        ops.Rect.{ llx: 260.0, lly: 290.0, urx: 200.0, ury: 250.0 },
+    ).unwrap();
+    let ann2 = read_annotations(pdf2.as_slice()).unwrap();
+    debug.assert(ann2[1].rect.llx == 200.0 && ann2[1].rect.lly == 250.0 && ann2[1].rect.urx == 260.0 && ann2[1].rect.ury == 290.0, "Highlight rect normalized");
+    match &ann2[1].kind {
+        AnnotKind.Highlight(qp) => {
+            debug.assert(qp.len() == 8, "8 QuadPoints");
+            debug.assert(qp[0] == 200.0 && qp[1] == 290.0 && qp[2] == 260.0 && qp[3] == 290.0, "QuadPoints top edge updated");
+            debug.assert(qp[4] == 200.0 && qp[5] == 250.0 && qp[6] == 260.0 && qp[7] == 250.0, "QuadPoints bottom edge updated");
+        }
+        _ => { debug.assert(false, "expected Highlight"); }
+    }
+
+    // OOB annot_index & OOB page_index -> ObjectNotFound
+    match update_annotation_rect(pdf2.as_slice(), 0, 2, hl_rect) {
+        Result.Err(error.PdfError.ObjectNotFound) => {}
+        _ => { debug.assert(false, "expected ObjectNotFound for OOB annot_index"); }
+    }
+    match update_annotation_rect(pdf2.as_slice(), 3, 0, hl_rect) {
+        Result.Err(error.PdfError.ObjectNotFound) => {}
+        _ => { debug.assert(false, "expected ObjectNotFound for OOB page_index"); }
+    }
+}
+
+fn test_bytes_contain(haystack: &[u8], needle: &str) -> bool {
+    let nb = mem.str_bytes(needle);
+    if nb.len() == 0 {
+        return true;
+    }
+    if haystack.len() < nb.len() {
+        return false;
+    }
+    for i in 0..(haystack.len() - nb.len() + 1) {
+        if haystack[i..(i + nb.len())].eq(nb) {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn approx_eq(a: f64, b: f64) -> bool {
+    let d = if a >= b then a - b else b - a;
+    return d < 1.0e-5;
+}
+
+test fn annot_ink_roundtrip_ap_n_and_update_rect() {
+    let base_pdf = build_two_page_test_pdf();
+
+    let mut s1 = vec.Vec::<(f64, f64)>.new();
+    s1.push((20.0, 40.0));
+    s1.push((60.0, 80.0));
+    let mut s2 = vec.Vec::<(f64, f64)>.new();
+    s2.push((40.0, 100.0));
+    s2.push((80.0, 60.0));
+    let mut strokes = vec.Vec::<vec.Vec<(f64, f64)>>.new();
+    strokes.push(s1);
+    strokes.push(s2);
+
+    let a_ink = ink(0, strokes, (0.8, 0.1, 0.2), 3.0);
+    // Min x=20, max x=80, min y=40, max y=100, padded by 3.0 -> [17, 37, 83, 103]
+    debug.assert(
+        approx_eq(a_ink.rect.llx, 17.0)
+            && approx_eq(a_ink.rect.lly, 37.0)
+            && approx_eq(a_ink.rect.urx, 83.0)
+            && approx_eq(a_ink.rect.ury, 103.0),
+        "ink rect padded by stroke_width",
+    );
+
+    // Empty strokes fallback rect [0, 0, 10, 10]
+    let empty_ink = ink(1, vec.Vec::<vec.Vec<(f64, f64)>>.new(), (0.0, 0.0, 0.0), 2.0);
+    debug.assert(
+        empty_ink.rect.llx == 0.0 && empty_ink.rect.lly == 0.0 && empty_ink.rect.urx == 10.0 && empty_ink.rect.ury == 10.0,
+        "empty ink fallback rect",
+    );
+
+    let batch: [Annotation; 1] = [a_ink];
+    let pdf1 = add_annotations(base_pdf.as_slice(), &batch).unwrap();
+
+    // Verify /Subtype /Ink, /InkList, /BS << /W >>, /AP << /N ref >> in COS
+    let mut d = doc.open(vec.Vec.from_slice(pdf1.as_slice())).unwrap();
+    let root_ref = d.trailer_ref("Root").unwrap();
+    let cat_id = d.get_object(root_ref.num).unwrap();
+    let pages_ref = d.store.dict_get_ref(cat_id, "Pages").unwrap();
+    let mut visited = map.HashMap::<u32, bool>.new();
+    let mut page_nums = vec.Vec::<u32>.new();
+    collect_page_nums(&mut d, pages_ref, &mut visited, &mut page_nums, 0).unwrap();
+    let p0_id = d.get_object(page_nums[0]).unwrap();
+    let annots_raw = d.store.dict_get(p0_id, "Annots").unwrap();
+    let annots_id = d.resolve_obj_id(annots_raw).unwrap();
+    let mut annot_ref_id = idx.Id::<types.ObjSlot>.none();
+    match d.store.get(annots_id) {
+        types.CosObj.Array(arr) => {
+            debug.assert(arr.len() == 1, "1 annot on p0");
+            annot_ref_id = arr[0];
+        }
+        _ => { debug.assert(false, "expected Annots array"); }
+    }
+    let annot_id = d.resolve_obj_id(annot_ref_id).unwrap();
+    debug.assert(d.store.dict_get_name(annot_id, "Subtype").unwrap().eq("Ink"), "/Subtype /Ink");
+    let bs_raw = d.store.dict_get(annot_id, "BS").unwrap();
+    let bs_id = d.resolve_obj_id(bs_raw).unwrap();
+    let w_raw = d.store.dict_get(bs_id, "W").unwrap();
+    debug.assert(approx_eq(read_number(&mut d, w_raw).unwrap().unwrap(), 3.0), "/BS /W 3.0");
+    let ap_raw = d.store.dict_get(annot_id, "AP").unwrap();
+    let ap_id = d.resolve_obj_id(ap_raw).unwrap();
+    let ap_n_raw = d.store.dict_get(ap_id, "N").unwrap();
+    let ap_n_id = d.resolve_obj_id(ap_n_raw).unwrap();
+    debug.assert(d.store.dict_get_name(ap_n_id, "Subtype").unwrap().eq("Form"), "/AP /N is Form XObject");
+    let ap_stm = d.decode_stream(ap_n_id).unwrap();
+    debug.assert(test_bytes_contain(ap_stm.as_slice(), "RG") && test_bytes_contain(ap_stm.as_slice(), "1 J 1 j") && test_bytes_contain(ap_stm.as_slice(), " S Q"), "/AP /N stream has RG, 1 J 1 j, S Q");
+
+    // Read roundtrip
+    let got = read_annotations(pdf1.as_slice()).unwrap();
+    debug.assert(got.len() == 1, "read 1 ink annot");
+    match &got[0].kind {
+        AnnotKind.Ink => {}
+        _ => { debug.assert(false, "expected AnnotKind.Ink"); }
+    }
+    debug.assert(got[0].ink_strokes.len() == 2, "2 ink strokes read back");
+    debug.assert(got[0].ink_strokes[0].len() == 2 && approx_eq(got[0].ink_strokes[0][0].0, 20.0) && approx_eq(got[0].ink_strokes[0][0].1, 40.0), "stroke 0 pt 0");
+    debug.assert(got[0].ink_strokes[1].len() == 2 && approx_eq(got[0].ink_strokes[1][1].0, 80.0) && approx_eq(got[0].ink_strokes[1][1].1, 60.0), "stroke 1 pt 1");
+
+    // Update rect from [17, 37, 83, 103] (w=66, h=66) to [117, 137, 249, 269] (w=132, h=132, 2x scale + (100, 100) shift)
+    let new_r = ops.Rect.{ llx: 117.0, lly: 137.0, urx: 249.0, ury: 269.0 };
+    let pdf2 = update_annotation_rect(pdf1.as_slice(), 0, 0, new_r).unwrap();
+    let got2 = read_annotations(pdf2.as_slice()).unwrap();
+    debug.assert(got2.len() == 1, "still 1 ink annot after move/resize");
+    debug.assert(approx_eq(got2[0].rect.llx, 117.0) && approx_eq(got2[0].rect.ury, 269.0), "updated ink rect");
+    // (20 - 17)/66 * 132 + 117 = 6 + 117 = 123; (40 - 37)/66 * 132 + 137 = 6 + 137 = 143
+    debug.assert(approx_eq(got2[0].ink_strokes[0][0].0, 123.0) && approx_eq(got2[0].ink_strokes[0][0].1, 143.0), "remapped stroke 0 pt 0");
+    // (80 - 17)/66 * 132 + 117 = 126 + 117 = 243; (60 - 37)/66 * 132 + 137 = 46 + 137 = 183
+    debug.assert(approx_eq(got2[0].ink_strokes[1][1].0, 243.0) && approx_eq(got2[0].ink_strokes[1][1].1, 183.0), "remapped stroke 1 pt 1");
+}
+
+test fn annot_update_contents_and_color_roundtrip() {
+    let base_pdf = build_two_page_test_pdf();
+    let r0 = ops.Rect.{ llx: 20.0, lly: 20.0, urx: 100.0, ury: 60.0 };
+    let r1 = ops.Rect.{ llx: 20.0, lly: 80.0, urx: 140.0, ury: 100.0 };
+    let r2 = ops.Rect.{ llx: 20.0, lly: 120.0, urx: 160.0, ury: 160.0 };
+    let r3 = ops.Rect.{ llx: 20.0, lly: 180.0, urx: 160.0, ury: 200.0 };
+
+    let mut s1 = vec.Vec::<(f64, f64)>.new();
+    s1.push((20.0, 220.0));
+    s1.push((80.0, 240.0));
+    let mut strokes = vec.Vec::<vec.Vec<(f64, f64)>>.new();
+    strokes.push(s1);
+
+    let items: [Annotation; 5] = [
+        text_note(0, r0, "Old note"),
+        highlight(0, r1, "Old HL"),
+        free_text(0, r2, "Old FT"),
+        link_uri(0, r3, "https://old.example"),
+        ink(0, strokes, (0.0, 0.0, 1.0), 2.0),
+    ];
+    let pdf0 = add_annotations(base_pdf.as_slice(), &items).unwrap();
+
+    // Update TextNote contents + color
+    let pdf1 = update_annotation(pdf0.as_slice(), 0, 0, "New note — Café", Option.Some((0.9, 0.1, 0.2))).unwrap();
+    // Update Highlight color only (keeping contents)
+    let pdf2 = update_annotation(pdf1.as_slice(), 0, 1, "New HL", Option.Some((0.2, 0.8, 0.3))).unwrap();
+    // Update FreeText contents only (color_rgb = None preserves existing)
+    let pdf3 = update_annotation(pdf2.as_slice(), 0, 2, "New FreeText", Option.None).unwrap();
+    // Update LinkUri -> updates /A /URI
+    let pdf4 = update_annotation(pdf3.as_slice(), 0, 3, "https://new.example", Option.None).unwrap();
+    // Update Ink color -> regenerates /AP /N
+    let pdf5 = update_annotation(pdf4.as_slice(), 0, 4, "Ink note", Option.Some((0.5, 0.25, 0.75))).unwrap();
+
+    let got = read_annotations(pdf5.as_slice()).unwrap();
+    debug.assert(got.len() == 5, "5 annots preserved");
+    debug.assert(got[0].contents.as_str().eq("New note — Café"), "TextNote contents updated");
+    let c0 = got[0].color_rgb.unwrap();
+    debug.assert(approx_eq(c0.0, 0.9) && approx_eq(c0.1, 0.1) && approx_eq(c0.2, 0.2), "TextNote color updated");
+
+    debug.assert(got[1].contents.as_str().eq("New HL"), "Highlight contents updated");
+    let c1 = got[1].color_rgb.unwrap();
+    debug.assert(approx_eq(c1.0, 0.2) && approx_eq(c1.1, 0.8) && approx_eq(c1.2, 0.3), "Highlight color updated");
+
+    debug.assert(got[2].contents.as_str().eq("New FreeText"), "FreeText contents updated");
+
+    match &got[3].kind {
+        AnnotKind.LinkUri(u) => {
+            debug.assert(u.as_str().eq("https://new.example"), "LinkUri /A /URI updated");
+        }
+        _ => { debug.assert(false, "expected LinkUri"); }
+    }
+
+    let c4 = got[4].color_rgb.unwrap();
+    debug.assert(approx_eq(c4.0, 0.5) && approx_eq(c4.1, 0.25) && approx_eq(c4.2, 0.75), "Ink color updated");
+    debug.assert(got[4].contents.as_str().eq("Ink note"), "Ink contents updated");
+
+    // Verify Ink /AP /N regenerated with updated color
+    let mut d = doc.open(vec.Vec.from_slice(pdf5.as_slice())).unwrap();
+    let root_ref = d.trailer_ref("Root").unwrap();
+    let cat_id = d.get_object(root_ref.num).unwrap();
+    let pages_ref = d.store.dict_get_ref(cat_id, "Pages").unwrap();
+    let mut visited = map.HashMap::<u32, bool>.new();
+    let mut page_nums = vec.Vec::<u32>.new();
+    collect_page_nums(&mut d, pages_ref, &mut visited, &mut page_nums, 0).unwrap();
+    let p0_id = d.get_object(page_nums[0]).unwrap();
+    let annots_raw = d.store.dict_get(p0_id, "Annots").unwrap();
+    let annots_id = d.resolve_obj_id(annots_raw).unwrap();
+    let mut ink_elem = idx.Id::<types.ObjSlot>.none();
+    match d.store.get(annots_id) {
+        types.CosObj.Array(arr) => { ink_elem = arr[4]; }
+        _ => {}
+    }
+    let ink_id = d.resolve_obj_id(ink_elem).unwrap();
+    let ap_raw = d.store.dict_get(ink_id, "AP").unwrap();
+    let ap_id = d.resolve_obj_id(ap_raw).unwrap();
+    let ap_n_raw = d.store.dict_get(ap_id, "N").unwrap();
+    let ap_n_id = d.resolve_obj_id(ap_n_raw).unwrap();
+    let ap_stm = d.decode_stream(ap_n_id).unwrap();
+    debug.assert(test_bytes_contain(ap_stm.as_slice(), "0.5 0.25 0.75 RG"), "Ink /AP /N regenerated with new RGB");
+
+    // OOB errors
+    match update_annotation(pdf5.as_slice(), 0, 9, "OOB", Option.None) {
+        Result.Err(error.PdfError.ObjectNotFound) => {}
+        _ => { debug.assert(false, "expected ObjectNotFound on OOB annot_idx"); }
+    }
+    match update_annotation(pdf5.as_slice(), 5, 0, "OOB", Option.None) {
+        Result.Err(error.PdfError.ObjectNotFound) => {}
+        _ => { debug.assert(false, "expected ObjectNotFound on OOB page_idx"); }
+    }
+}
+
+fn read_ap_n_stream_for_page0(pdf_bytes: &[u8], idx_in_annots: usize) -> (string.String, vec.Vec<u8>) {
+    let mut d = doc.open(vec.Vec.from_slice(pdf_bytes)).unwrap();
+    let root_ref = d.trailer_ref("Root").unwrap();
+    let cat_id = d.get_object(root_ref.num).unwrap();
+    let pages_ref = d.store.dict_get_ref(cat_id, "Pages").unwrap();
+    let mut visited = map.HashMap::<u32, bool>.new();
+    let mut page_nums = vec.Vec::<u32>.new();
+    collect_page_nums(&mut d, pages_ref, &mut visited, &mut page_nums, 0).unwrap();
+    let p0_id = d.get_object(page_nums[0]).unwrap();
+    let annots_raw = d.store.dict_get(p0_id, "Annots").unwrap();
+    let annots_id = d.resolve_obj_id(annots_raw).unwrap();
+    let mut elem = idx.Id::<types.ObjSlot>.none();
+    match d.store.get(annots_id) {
+        types.CosObj.Array(arr) => { elem = arr[idx_in_annots]; }
+        _ => { debug.assert(false, "expected Annots array"); }
+    }
+    let aid = d.resolve_obj_id(elem).unwrap();
+    let st = string.String.from_str(d.store.dict_get_name(aid, "Subtype").unwrap());
+    let ap_raw = d.store.dict_get(aid, "AP").unwrap();
+    let ap_id = d.resolve_obj_id(ap_raw).unwrap();
+    let ap_n_raw = d.store.dict_get(ap_id, "N").unwrap();
+    let ap_n_id = d.resolve_obj_id(ap_n_raw).unwrap();
+    let stm = d.decode_stream(ap_n_id).unwrap();
+    return (st, stm);
+}
+
+test fn annot_shapes_square_circle_line_roundtrip_move_and_recolor() {
+    let base_pdf = build_two_page_test_pdf();
+
+    let r_sq = ops.Rect.{ llx: 20.0, lly: 30.0, urx: 120.0, ury: 90.0 };
+    let r_ci = ops.Rect.{ llx: 150.0, lly: 30.0, urx: 230.0, ury: 110.0 };
+    let r_ln = ops.Rect.{ llx: 20.0, lly: 200.0, urx: 180.0, ury: 140.0 };
+
+    let shapes: [Annotation; 3] = [
+        square(0, r_sq, (0.8, 0.2, 0.1), Option.Some((0.9, 0.9, 0.2)), 2.0, "Box note"),
+        circle(0, r_ci, (0.1, 0.5, 0.8), Option.None, 3.0, "Oval note"),
+        line(0, r_ln, (0.2, 0.7, 0.3), 4.0, "Arrow line"),
+    ];
+
+    let pdf1 = add_annotations(base_pdf.as_slice(), &shapes).unwrap();
+
+    // Verify COS /Subtype and /AP /N streams
+    let (st0, stm0) = read_ap_n_stream_for_page0(pdf1.as_slice(), 0);
+    debug.assert(st0.as_str().eq("Square"), "/Subtype /Square");
+    debug.assert(test_bytes_contain(stm0.as_slice(), " re B Q"), "filled Square uses re B Q");
+    let (st1, stm1) = read_ap_n_stream_for_page0(pdf1.as_slice(), 1);
+    debug.assert(st1.as_str().eq("Circle"), "/Subtype /Circle");
+    debug.assert(test_bytes_contain(stm1.as_slice(), " c ") && test_bytes_contain(stm1.as_slice(), "h S Q"), "unfilled Circle uses Bezier c + h S Q");
+    let (st2, stm2) = read_ap_n_stream_for_page0(pdf1.as_slice(), 2);
+    debug.assert(st2.as_str().eq("Line"), "/Subtype /Line");
+    debug.assert(test_bytes_contain(stm2.as_slice(), "1 J ") && test_bytes_contain(stm2.as_slice(), " l S Q"), "Line uses 1 J + l S Q");
+
+    // Roundtrip read_annotations
+    let got = read_annotations(pdf1.as_slice()).unwrap();
+    debug.assert(got.len() == 3, "3 shapes read back");
+    match &got[0].kind {
+        AnnotKind.Square => {}
+        _ => { debug.assert(false, "expected Square"); }
+    }
+    debug.assert(rects_equal(got[0].rect, r_sq), "Square rect");
+    let fc0 = got[0].fill_color_rgb.unwrap();
+    debug.assert(approx_eq(fc0.0, 0.9) && approx_eq(fc0.1, 0.9) && approx_eq(fc0.2, 0.2), "Square /IC fill color");
+    debug.assert(approx_eq(got[0].border_width, 2.0), "Square border_width");
+
+    match &got[1].kind {
+        AnnotKind.Circle => {}
+        _ => { debug.assert(false, "expected Circle"); }
+    }
+    debug.assert(got[1].fill_color_rgb.is_none(), "Circle no fill");
+    debug.assert(approx_eq(got[1].border_width, 3.0), "Circle border_width");
+
+    match &got[2].kind {
+        AnnotKind.Line => {}
+        _ => { debug.assert(false, "expected Line"); }
+    }
+    debug.assert(rects_equal(got[2].rect, r_ln), "Line /L endpoints preserved");
+    debug.assert(approx_eq(got[2].border_width, 4.0), "Line border_width");
+
+    // Move/resize Square, Circle, and Line (preserving Line orientation)
+    let new_sq = ops.Rect.{ llx: 40.0, lly: 50.0, urx: 160.0, ury: 130.0 };
+    let new_ci = ops.Rect.{ llx: 200.0, lly: 60.0, urx: 280.0, ury: 140.0 };
+    let new_ln = ops.Rect.{ llx: 40.0, lly: 250.0, urx: 220.0, ury: 180.0 };
+    let pdf2 = update_annotation_rect(pdf1.as_slice(), 0, 0, new_sq).unwrap();
+    let pdf3 = update_annotation_rect(pdf2.as_slice(), 0, 1, new_ci).unwrap();
+    let pdf4 = update_annotation_rect(pdf3.as_slice(), 0, 2, new_ln).unwrap();
+
+    let got_moved = read_annotations(pdf4.as_slice()).unwrap();
+    debug.assert(rects_equal(got_moved[0].rect, new_sq), "moved Square rect");
+    debug.assert(rects_equal(got_moved[1].rect, new_ci), "moved Circle rect");
+    debug.assert(rects_equal(got_moved[2].rect, new_ln), "moved Line /L endpoints");
+
+    // Recolor Square (preserving /IC), Circle, and Line (contents-only update keeps /AP)
+    let pdf5 = update_annotation(pdf4.as_slice(), 0, 0, "Box moved", Option.Some((0.1, 0.1, 0.9))).unwrap();
+    let pdf6 = update_annotation(pdf5.as_slice(), 0, 1, "Oval moved", Option.Some((0.9, 0.3, 0.5))).unwrap();
+    let pdf7 = update_annotation(pdf6.as_slice(), 0, 2, "Line moved", Option.None).unwrap();
+
+    let got_final = read_annotations(pdf7.as_slice()).unwrap();
+    debug.assert(got_final[0].contents.as_str().eq("Box moved"), "Square contents updated");
+    let sc0 = got_final[0].color_rgb.unwrap();
+    debug.assert(approx_eq(sc0.0, 0.1) && approx_eq(sc0.2, 0.9), "Square stroke recolored");
+    debug.assert(got_final[0].fill_color_rgb.is_some(), "Square /IC preserved after recolor");
+
+    let sc1 = got_final[1].color_rgb.unwrap();
+    debug.assert(approx_eq(sc1.0, 0.9) && approx_eq(sc1.1, 0.3) && approx_eq(sc1.2, 0.5), "Circle stroke recolored");
+    debug.assert(got_final[2].contents.as_str().eq("Line moved"), "Line contents updated");
+
+    let (_, stm0_after) = read_ap_n_stream_for_page0(pdf7.as_slice(), 0);
+    debug.assert(test_bytes_contain(stm0_after.as_slice(), "0.1 0.1 0.9 RG") && test_bytes_contain(stm0_after.as_slice(), " re B Q"), "Square /AP /N regenerated with new stroke and preserved fill");
+    let (_, stm1_after) = read_ap_n_stream_for_page0(pdf7.as_slice(), 1);
+    debug.assert(test_bytes_contain(stm1_after.as_slice(), "0.9 0.3 0.5 RG"), "Circle /AP /N regenerated with new stroke");
+    let (_, stm2_after) = read_ap_n_stream_for_page0(pdf7.as_slice(), 2);
+    debug.assert(test_bytes_contain(stm2_after.as_slice(), "220.0 180.0 l S Q"), "Line /AP /N preserved after contents-only update");
+}
+
+test fn annot_markup_underline_strikeout_and_stamp_roundtrip() {
+    let base_pdf = build_two_page_test_pdf();
+
+    let r_ul = ops.Rect.{ llx: 40.0, lly: 600.0, urx: 200.0, ury: 620.0 };
+    let r_so = ops.Rect.{ llx: 40.0, lly: 560.0, urx: 200.0, ury: 580.0 };
+    let r_st1 = ops.Rect.{ llx: 40.0, lly: 460.0, urx: 180.0, ury: 510.0 };
+    let r_st2 = ops.Rect.{ llx: 200.0, lly: 460.0, urx: 320.0, ury: 510.0 };
+
+    let annots: [Annotation; 4] = [
+        underline(0, r_ul, "Check citation"),
+        strike_out(0, r_so, "Remove phrase"),
+        stamp(0, r_st1, "APPROVED"),
+        stamp(0, r_st2, ""),
+    ];
+
+    let pdf1 = add_annotations(base_pdf.as_slice(), &annots).unwrap();
+
+    let (st0, stm0) = read_ap_n_stream_for_page0(pdf1.as_slice(), 0);
+    debug.assert(st0.as_str().eq("Underline"), "/Subtype /Underline");
+    debug.assert(test_bytes_contain(stm0.as_slice(), " l\nS\n"), "Underline /AP /N stroke");
+    let (st1, stm1) = read_ap_n_stream_for_page0(pdf1.as_slice(), 1);
+    debug.assert(st1.as_str().eq("StrikeOut"), "/Subtype /StrikeOut");
+    debug.assert(test_bytes_contain(stm1.as_slice(), "570") && test_bytes_contain(stm1.as_slice(), " l\nS\n"), "StrikeOut /AP /N mid-height stroke");
+    let (st2, stm2) = read_ap_n_stream_for_page0(pdf1.as_slice(), 2);
+    debug.assert(st2.as_str().eq("Stamp"), "/Subtype /Stamp");
+    debug.assert(test_bytes_contain(stm2.as_slice(), "/F1 ") && test_bytes_contain(stm2.as_slice(), "(APPROVED) Tj"), "Stamp /AP /N Helvetica-Bold label");
+    let (_, stm3) = read_ap_n_stream_for_page0(pdf1.as_slice(), 3);
+    debug.assert(test_bytes_contain(stm3.as_slice(), "(DRAFT) Tj"), "Empty Stamp defaults to DRAFT");
+
+    let got = read_annotations(pdf1.as_slice()).unwrap();
+    debug.assert(got.len() == 4, "4 markup/stamp annots read back");
+    match &got[0].kind {
+        AnnotKind.Underline(qp) => { debug.assert(qp.len() == 8, "Underline QuadPoints"); }
+        _ => { debug.assert(false, "expected Underline"); }
+    }
+    match &got[1].kind {
+        AnnotKind.StrikeOut(qp) => { debug.assert(qp.len() == 8, "StrikeOut QuadPoints"); }
+        _ => { debug.assert(false, "expected StrikeOut"); }
+    }
+    match &got[2].kind {
+        AnnotKind.Stamp(lbl) => { debug.assert(lbl.as_str().eq("APPROVED"), "Stamp APPROVED"); }
+        _ => { debug.assert(false, "expected Stamp"); }
+    }
+    match &got[3].kind {
+        AnnotKind.Stamp(lbl) => { debug.assert(lbl.as_str().eq("DRAFT"), "Stamp DRAFT"); }
+        _ => { debug.assert(false, "expected Stamp"); }
+    }
+
+    // Move and recolor Underline + Stamp
+    let new_ul = ops.Rect.{ llx: 50.0, lly: 610.0, urx: 240.0, ury: 630.0 };
+    let new_st = ops.Rect.{ llx: 60.0, lly: 470.0, urx: 210.0, ury: 525.0 };
+    let pdf2 = update_annotation_rect(pdf1.as_slice(), 0, 0, new_ul).unwrap();
+    let pdf3 = update_annotation_rect(pdf2.as_slice(), 0, 2, new_st).unwrap();
+    let pdf4 = update_annotation(pdf3.as_slice(), 0, 0, "Updated citation", Option.Some((0.0, 0.7, 0.3))).unwrap();
+    let pdf5 = update_annotation(pdf4.as_slice(), 0, 2, "FINAL", Option.Some((0.1, 0.5, 0.2))).unwrap();
+
+    let got_after = read_annotations(pdf5.as_slice()).unwrap();
+    debug.assert(rects_equal(got_after[0].rect, new_ul), "Underline moved");
+    debug.assert(rects_equal(got_after[2].rect, new_st), "Stamp moved");
+    let c_ul = got_after[0].color_rgb.unwrap();
+    debug.assert(approx_eq(c_ul.1, 0.7), "Underline recolored");
+    match &got_after[2].kind {
+        AnnotKind.Stamp(lbl) => { debug.assert(lbl.as_str().eq("FINAL"), "Stamp updated to FINAL"); }
+        _ => { debug.assert(false, "expected Stamp"); }
+    }
+    let (_, stm0_after) = read_ap_n_stream_for_page0(pdf5.as_slice(), 0);
+    debug.assert(test_bytes_contain(stm0_after.as_slice(), "0.0 0.7 0.3 RG"), "Underline /AP /N recolored");
+    let (_, stm2_after) = read_ap_n_stream_for_page0(pdf5.as_slice(), 2);
+    debug.assert(test_bytes_contain(stm2_after.as_slice(), "(FINAL) Tj") && test_bytes_contain(stm2_after.as_slice(), "0.1 0.5 0.2 RG"), "Stamp /AP /N regenerated");
+
+    // External Stamp with /Name /TopSecret and no /Contents
+    let mut s = types.CosStore.new();
+    let r_cat = types.ObjRef.{ num: 1, gen: 0 };
+    let r_pages = types.ObjRef.{ num: 2, gen: 0 };
+    let r_p0 = types.ObjRef.{ num: 3, gen: 0 };
+    let r_an = types.ObjRef.{ num: 4, gen: 0 };
+    let mut cat = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut cat, "Type", s.add_name("Catalog"));
+    types.entries_set(&mut cat, "Pages", s.add_ref(r_pages));
+    let mut kids = vec.Vec::<idx.Id<types.ObjSlot>>.new();
+    kids.push(s.add_ref(r_p0));
+    let mut pages = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut pages, "Type", s.add_name("Pages"));
+    types.entries_set(&mut pages, "Kids", s.add_array(kids));
+    types.entries_set(&mut pages, "Count", s.add_int(1));
+    let mut annots_arr = vec.Vec::<idx.Id<types.ObjSlot>>.new();
+    annots_arr.push(s.add_ref(r_an));
+    let mut p0 = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut p0, "Type", s.add_name("Page"));
+    types.entries_set(&mut p0, "Parent", s.add_ref(r_pages));
+    types.entries_set(&mut p0, "Annots", s.add_array(annots_arr));
+    let mut an_d = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut an_d, "Type", s.add_name("Annot"));
+    types.entries_set(&mut an_d, "Subtype", s.add_name("Stamp"));
+    types.entries_set(&mut an_d, "Name", s.add_name("TopSecret"));
+    types.entries_set(&mut an_d, "Rect", ops.make_rect_array(&mut s, r_st1));
+    let objs: [writer.IndirectObj; 4] = [
+        writer.IndirectObj.{ obj_ref: r_cat, id: s.add_dict(cat) },
+        writer.IndirectObj.{ obj_ref: r_pages, id: s.add_dict(pages) },
+        writer.IndirectObj.{ obj_ref: r_p0, id: s.add_dict(p0) },
+        writer.IndirectObj.{ obj_ref: r_an, id: s.add_dict(an_d) },
+    ];
+    let ext_pdf = writer.write_pdf(&s, &objs, r_cat, Option.None);
+    let ext_got = read_annotations(ext_pdf.as_slice()).unwrap();
+    debug.assert(ext_got.len() == 1, "external Stamp read");
+    match &ext_got[0].kind {
+        AnnotKind.Stamp(lbl) => { debug.assert(lbl.as_str().eq("TopSecret"), "Stamp falls back to /Name"); }
+        _ => { debug.assert(false, "expected Stamp from /Name"); }
+    }
+
+    // Incremental annotation append on unencrypted & AES-128 encrypted PDFs
+    let inc_ft = free_text(0, ops.Rect.{ llx: 72.0, lly: 600.0, urx: 220.0, ury: 628.0 }, "Fast FreeText");
+    let mut d_plain = doc.open(vec.Vec.from_slice(ext_pdf.as_slice())).unwrap();
+    let inc_one: [Annotation; 1] = [inc_ft];
+    let (suf_p, wr_p, ns_p) = try_add_annotations_incremental(&mut d_plain, &inc_one).unwrap().unwrap();
+    d_plain.apply_incremental_suffix(suf_p.as_slice(), wr_p.as_slice(), ns_p);
+    let mut combined_p = vec.Vec::<u8>.with_capacity(ext_pdf.len() + suf_p.len());
+    combined_p.extend_from_slice(ext_pdf.as_slice());
+    combined_p.extend_from_slice(suf_p.as_slice());
+    let via_cached = read_annotations_from_doc(&mut d_plain).unwrap();
+    let via_reopen = read_annotations(combined_p.as_slice()).unwrap();
+    debug.assert(via_cached.len() == 2 && via_reopen.len() == 2, "incremental FreeText appended");
+    debug.assert(via_reopen[1].contents.as_str().eq("Fast FreeText"), "reopened incremental FreeText text");
+
+    let enc_pdf = encrypt.encrypt_pdf(ext_pdf.as_slice(), mem.str_bytes("u"), mem.str_bytes("o"), -3904, true).unwrap();
+    let mut d_enc = doc.open_with_password(vec.Vec.from_slice(enc_pdf.as_slice()), mem.str_bytes("u")).unwrap();
+    let inc_tn = text_note(0, ops.Rect.{ llx: 40.0, lly: 500.0, urx: 64.0, ury: 524.0 }, "Secret Note");
+    let enc_one: [Annotation; 1] = [inc_tn];
+    let (suf_e, wr_e, ns_e) = try_add_annotations_incremental(&mut d_enc, &enc_one).unwrap().unwrap();
+    d_enc.apply_incremental_suffix(suf_e.as_slice(), wr_e.as_slice(), ns_e);
+    let mut combined_e = vec.Vec::<u8>.with_capacity(enc_pdf.len() + suf_e.len());
+    combined_e.extend_from_slice(enc_pdf.as_slice());
+    combined_e.extend_from_slice(suf_e.as_slice());
+    let enc_cached = read_annotations_from_doc(&mut d_enc).unwrap();
+    let enc_reopen = read_annotations_maybe_pw(combined_e.as_slice(), Option.Some(mem.str_bytes("u"))).unwrap();
+    debug.assert(enc_cached.len() == 2 && enc_reopen.len() == 2, "encrypted incremental Note appended");
+    debug.assert(enc_reopen[1].contents.as_str().eq("Secret Note"), "reopened encrypted Note text");
+
+    // Move & delete via incremental suffix on both plain and encrypted PDFs
+    let moved_rect = ops.Rect.{ llx: 120.0, lly: 400.0, urx: 280.0, ury: 430.0 };
+    let (suf_m, wr_m, ns_m) = try_move_annotation_incremental(&mut d_plain, 0, 1, moved_rect).unwrap().unwrap();
+    d_plain.apply_incremental_suffix(suf_m.as_slice(), wr_m.as_slice(), ns_m);
+    combined_p.extend_from_slice(suf_m.as_slice());
+    let after_move_p = read_annotations(combined_p.as_slice()).unwrap();
+    debug.assert(rects_equal(after_move_p[1].rect, moved_rect), "incremental moved FreeText rect");
+
+    let (suf_em, wr_em, ns_em) = try_move_annotation_incremental(&mut d_enc, 0, 1, moved_rect).unwrap().unwrap();
+    d_enc.apply_incremental_suffix(suf_em.as_slice(), wr_em.as_slice(), ns_em);
+    combined_e.extend_from_slice(suf_em.as_slice());
+    let after_move_e = read_annotations_maybe_pw(combined_e.as_slice(), Option.Some(mem.str_bytes("u"))).unwrap();
+    debug.assert(rects_equal(after_move_e[1].rect, moved_rect), "encrypted incremental moved Note rect");
+
+    let (suf_del, wr_del, ns_del) = try_delete_annotation_incremental(&mut d_enc, 0, 1).unwrap().unwrap();
+    d_enc.apply_incremental_suffix(suf_del.as_slice(), wr_del.as_slice(), ns_del);
+    combined_e.extend_from_slice(suf_del.as_slice());
+    let after_del_e = read_annotations_maybe_pw(combined_e.as_slice(), Option.Some(mem.str_bytes("u"))).unwrap();
+    debug.assert(after_del_e.len() == 1, "encrypted incremental delete annot leaves 1");
+}
+
+test fn annot_link_named_destinations_and_dest_dict() {
+    let mut s = types.CosStore.new();
+    let r_cat = types.ObjRef.{ num: 1, gen: 0 };
+    let r_pages = types.ObjRef.{ num: 2, gen: 0 };
+    let r_p0 = types.ObjRef.{ num: 3, gen: 0 };
+    let r_p1 = types.ObjRef.{ num: 4, gen: 0 };
+    let r_p2 = types.ObjRef.{ num: 5, gen: 0 };
+    let r_names = types.ObjRef.{ num: 6, gen: 0 };
+    let r_names_dests = types.ObjRef.{ num: 7, gen: 0 };
+    let r_cat_dests = types.ObjRef.{ num: 8, gen: 0 };
+    let r_dest_dict_obj = types.ObjRef.{ num: 9, gen: 0 };
+    let r_link1 = types.ObjRef.{ num: 10, gen: 0 };
+    let r_link2 = types.ObjRef.{ num: 11, gen: 0 };
+
+    let mut d_cat = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut d_cat, "Type", s.add_name("Catalog"));
+    types.entries_set(&mut d_cat, "Pages", s.add_ref(r_pages));
+    types.entries_set(&mut d_cat, "Names", s.add_ref(r_names));
+    types.entries_set(&mut d_cat, "Dests", s.add_ref(r_cat_dests));
+
+    let kids = vec.Vec.from_slice(&[s.add_ref(r_p0), s.add_ref(r_p1), s.add_ref(r_p2)]);
+    let mut d_pages = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut d_pages, "Type", s.add_name("Pages"));
+    types.entries_set(&mut d_pages, "Kids", s.add_array(kids));
+    types.entries_set(&mut d_pages, "Count", s.add_int(3));
+
+    let mb = vec.Vec.from_slice(&[s.add_int(0), s.add_int(0), s.add_int(612), s.add_int(792)]);
+    let mb_id = s.add_array(mb);
+
+    let mut ann0 = vec.Vec::<idx.Id<types.ObjSlot>>.new();
+    ann0.push(s.add_ref(r_link1));
+    ann0.push(s.add_ref(r_link2));
+
+    let mut d_p0 = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut d_p0, "Type", s.add_name("Page"));
+    types.entries_set(&mut d_p0, "Parent", s.add_ref(r_pages));
+    types.entries_set(&mut d_p0, "MediaBox", mb_id);
+    types.entries_set(&mut d_p0, "Annots", s.add_array(ann0));
+
+    let mut d_p1 = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut d_p1, "Type", s.add_name("Page"));
+    types.entries_set(&mut d_p1, "Parent", s.add_ref(r_pages));
+    types.entries_set(&mut d_p1, "MediaBox", mb_id);
+
+    let mut d_p2 = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut d_p2, "Type", s.add_name("Page"));
+    types.entries_set(&mut d_p2, "Parent", s.add_ref(r_pages));
+    types.entries_set(&mut d_p2, "MediaBox", mb_id);
+
+    // /Names -> /Dests leaf with (sec_two) -> [r_p1 /Fit]
+    let mut d_names = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut d_names, "Dests", s.add_ref(r_names_dests));
+
+    let mut dest_arr1 = vec.Vec::<idx.Id<types.ObjSlot>>.new();
+    dest_arr1.push(s.add_ref(r_p1));
+    dest_arr1.push(s.add_name("Fit"));
+    let mut names_arr = vec.Vec::<idx.Id<types.ObjSlot>>.new();
+    names_arr.push(s.add_str(mem.str_bytes("sec_two")));
+    names_arr.push(s.add_array(dest_arr1));
+    let mut d_names_dests = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut d_names_dests, "Names", s.add_array(names_arr));
+
+    // Catalog /Dests with /Chap3 -> << /D [r_p2 /Fit] >>
+    let mut dest_arr2 = vec.Vec::<idx.Id<types.ObjSlot>>.new();
+    dest_arr2.push(s.add_ref(r_p2));
+    dest_arr2.push(s.add_name("Fit"));
+    let mut d_dest_obj = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut d_dest_obj, "D", s.add_array(dest_arr2));
+    let mut d_cat_dests = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut d_cat_dests, "Chap3", s.add_ref(r_dest_dict_obj));
+
+    // Link 1: /Dest (sec_two) /Border [0 0 0]
+    let b0 = vec.Vec.from_slice(&[s.add_int(0), s.add_int(0), s.add_int(0)]);
+    let r1 = vec.Vec.from_slice(&[s.add_int(10), s.add_int(10), s.add_int(100), s.add_int(30)]);
+    let mut d_link1 = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut d_link1, "Type", s.add_name("Annot"));
+    types.entries_set(&mut d_link1, "Subtype", s.add_name("Link"));
+    types.entries_set(&mut d_link1, "Rect", s.add_array(r1));
+    types.entries_set(&mut d_link1, "Border", s.add_array(b0));
+    types.entries_set(&mut d_link1, "Dest", s.add_str(mem.str_bytes("sec_two")));
+
+    // Link 2: /A << /S /GoTo /D /Chap3 >>
+    let r2 = vec.Vec.from_slice(&[s.add_int(10), s.add_int(40), s.add_int(100), s.add_int(60)]);
+    let mut d_action2 = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut d_action2, "S", s.add_name("GoTo"));
+    types.entries_set(&mut d_action2, "D", s.add_name("Chap3"));
+    let mut d_link2 = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut d_link2, "Type", s.add_name("Annot"));
+    types.entries_set(&mut d_link2, "Subtype", s.add_name("Link"));
+    types.entries_set(&mut d_link2, "Rect", s.add_array(r2));
+    types.entries_set(&mut d_link2, "A", s.add_dict(d_action2));
+
+    let objs: [writer.IndirectObj; 11] = [
+        writer.IndirectObj.{ obj_ref: r_cat, id: s.add_dict(d_cat) },
+        writer.IndirectObj.{ obj_ref: r_pages, id: s.add_dict(d_pages) },
+        writer.IndirectObj.{ obj_ref: r_p0, id: s.add_dict(d_p0) },
+        writer.IndirectObj.{ obj_ref: r_p1, id: s.add_dict(d_p1) },
+        writer.IndirectObj.{ obj_ref: r_p2, id: s.add_dict(d_p2) },
+        writer.IndirectObj.{ obj_ref: r_names, id: s.add_dict(d_names) },
+        writer.IndirectObj.{ obj_ref: r_names_dests, id: s.add_dict(d_names_dests) },
+        writer.IndirectObj.{ obj_ref: r_cat_dests, id: s.add_dict(d_cat_dests) },
+        writer.IndirectObj.{ obj_ref: r_dest_dict_obj, id: s.add_dict(d_dest_obj) },
+        writer.IndirectObj.{ obj_ref: r_link1, id: s.add_dict(d_link1) },
+        writer.IndirectObj.{ obj_ref: r_link2, id: s.add_dict(d_link2) },
+    ];
+    let pdf_bytes = writer.write_pdf(&s, &objs, r_cat, Option.None);
+
+    let got = read_annotations(pdf_bytes.as_slice()).unwrap();
+    debug.assert(got.len() == 2, "both named-dest Link annots returned");
+    match got[0].kind {
+        AnnotKind.LinkGoTo(t) => { debug.assert(t == 1, "link 1 resolves to page 1"); }
+        _ => { debug.assert(false, "expected LinkGoTo for link 1"); }
+    }
+    debug.assert(
+        rects_equal(got[0].rect, ops.Rect.{ llx: 10.0, lly: 10.0, urx: 100.0, ury: 30.0 }),
+        "link 1 rect exact",
+    );
+    match got[1].kind {
+        AnnotKind.LinkGoTo(t) => { debug.assert(t == 2, "link 2 resolves to page 2"); }
+        _ => { debug.assert(false, "expected LinkGoTo for link 2"); }
+    }
+    debug.assert(
+        rects_equal(got[1].rect, ops.Rect.{ llx: 10.0, lly: 40.0, urx: 100.0, ury: 60.0 }),
+        "link 2 rect exact",
+    );
+
+    let after_del = delete_annotation(pdf_bytes.as_slice(), 0, 0).unwrap();
+    let rem = read_annotations(after_del.as_slice()).unwrap();
+    debug.assert(rem.len() == 1, "deleting link 1 leaves link 2");
+    match rem[0].kind {
+        AnnotKind.LinkGoTo(t) => { debug.assert(t == 2, "remaining link 2 still targets page 2"); }
+        _ => { debug.assert(false, "expected remaining LinkGoTo"); }
+    }
+}
+
+test fn annot_color_components_gray_rgb_cmyk() {
+    let g = annot_color_components_to_rgb(&[0.25f64]).unwrap();
+    debug.assert(g.0 == 0.25 && g.1 == 0.25 && g.2 == 0.25, "gray -> equal RGB");
+    let rgb = annot_color_components_to_rgb(&[0.1f64, 0.2, 0.3]).unwrap();
+    debug.assert(rgb.0 == 0.1 && rgb.1 == 0.2 && rgb.2 == 0.3, "RGB passthrough");
+    let k = annot_color_components_to_rgb(&[0.0f64, 0.0, 0.0, 1.0]).unwrap();
+    debug.assert(k.0 == 0.0 && k.1 == 0.0 && k.2 == 0.0, "CMYK K=1 -> black");
+    let cyan = annot_color_components_to_rgb(&[1.0f64, 0.0, 0.0, 0.0]).unwrap();
+    debug.assert(cyan.0 == 0.0 && cyan.1 == 1.0 && cyan.2 == 1.0, "CMYK cyan");
+    debug.assert(annot_color_components_to_rgb(vec.Vec::<f64>.new().as_slice()).is_none(), "empty /C = transparent");
+    debug.assert(annot_color_components_to_rgb(&[0.1f64, 0.2]).is_none(), "2 components invalid");
+}
+
+test fn annot_key_code_matches_names() {
+    debug.assert(annot_key_code(mem.str_bytes("Subtype")) == AK_SUBTYPE, "Subtype");
+    debug.assert(annot_key_code(mem.str_bytes("Rect")) == AK_RECT, "Rect");
+    debug.assert(annot_key_code(mem.str_bytes("Border")) == AK_BORDER, "Border");
+    debug.assert(annot_key_code(mem.str_bytes("Contents")) == AK_VISUAL, "Contents");
+    debug.assert(annot_key_code(mem.str_bytes("C")) == AK_VISUAL, "C");
+    debug.assert(annot_key_code(mem.str_bytes("IC")) == AK_VISUAL, "IC");
+    debug.assert(annot_key_code(mem.str_bytes("BS")) == AK_VISUAL, "BS");
+    debug.assert(annot_key_code(mem.str_bytes("A")) == AK_A, "A");
+    debug.assert(annot_key_code(mem.str_bytes("Dest")) == AK_DEST, "Dest");
+    debug.assert(annot_key_code(mem.str_bytes("FT")) == AK_SIG, "FT");
+    debug.assert(annot_key_code(mem.str_bytes("V")) == AK_SIG, "V");
+    debug.assert(annot_key_code(mem.str_bytes("Parent")) == AK_SIG, "Parent");
+    debug.assert(annot_key_code(mem.str_bytes("Kids")) == AK_SIG, "Kids");
+    debug.assert(annot_key_code(mem.str_bytes("Type")) == AK_OTHER, "Type");
+    debug.assert(annot_key_code(mem.str_bytes("D")) == AK_OTHER, "D");
+    debug.assert(annot_key_code(mem.str_bytes("ICx")) == AK_OTHER, "ICx");
+    debug.assert(annot_key_code(mem.str_bytes("")) == AK_OTHER, "empty");
+}

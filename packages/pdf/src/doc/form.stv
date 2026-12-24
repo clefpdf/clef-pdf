@@ -1,0 +1,3581 @@
+// PDF 1.7 (§12.7) Interactive Forms (AcroForms): creation, inspection, and filling.
+
+import chars;
+import content.stream;
+import cos.doc;
+import cos.lexer;
+import cos.types;
+import cos.writer;
+import doc.ops;
+import error;
+import std.debug;
+import std.idx;
+import std.map;
+import std.mem;
+import std.string;
+import std.vec;
+
+pub const FIELD_READ_ONLY: u32 = 1;
+pub const FIELD_REQUIRED: u32 = 2;
+pub const FIELD_MULTILINE: u32 = 4096;
+pub const FIELD_COMBO: u32 = 131072;
+
+pub enum FieldKind {
+    Text,
+    Checkbox,
+    Choice(vec.Vec<string.String>),
+}
+
+pub struct FormField {
+    pub name: string.String,
+    pub page_index: usize,
+    pub rect: ops.Rect,
+    pub kind: FieldKind,
+    pub value: string.String,
+    pub default_value: string.String,
+    pub flags: u32,
+    pub font_size: f64,
+}
+
+pub fn text_field(name: &str, page_index: usize, rect: ops.Rect, value: &str) -> FormField {
+    return FormField.{
+        name: string.String.from_str(name),
+        page_index: page_index,
+        rect: rect,
+        kind: FieldKind.Text,
+        value: string.String.from_str(value),
+        default_value: string.String.from_str(value),
+        flags: 0,
+        font_size: 12.0,
+    };
+}
+
+pub fn checkbox_field(name: &str, page_index: usize, rect: ops.Rect, checked: bool) -> FormField {
+    let val = if checked then "Yes" else "Off";
+    return FormField.{
+        name: string.String.from_str(name),
+        page_index: page_index,
+        rect: rect,
+        kind: FieldKind.Checkbox,
+        value: string.String.from_str(val),
+        default_value: string.String.from_str(val),
+        flags: 0,
+        font_size: 12.0,
+    };
+}
+
+pub fn choice_field(
+    name: &str,
+    page_index: usize,
+    rect: ops.Rect,
+    options: &[string.String],
+    selected: &str,
+) -> FormField {
+    let mut opts = vec.Vec::<string.String>.with_capacity(options.len());
+    for opt in options {
+        opts.push(string.String.from_str(opt.as_str()));
+    }
+    return FormField.{
+        name: string.String.from_str(name),
+        page_index: page_index,
+        rect: rect,
+        kind: FieldKind.Choice(opts),
+        value: string.String.from_str(selected),
+        default_value: string.String.from_str(selected),
+        flags: FIELD_COMBO,
+        font_size: 12.0,
+    };
+}
+
+fn join_field_name(parent: &str, partial: &str) -> string.String {
+    let plen = parent.len();
+    let clen = partial.len();
+    if clen == 0 {
+        return string.String.from_str(parent);
+    }
+    if plen == 0 {
+        return string.String.from_str(partial);
+    }
+    let mut buf = vec.Vec::<u8>.with_capacity(plen + 1 + clen);
+    buf.extend_from_slice(mem.str_bytes(parent));
+    buf.push(chars.DOT);
+    buf.extend_from_slice(mem.str_bytes(partial));
+    return match string.String.from_utf8(buf) {
+        Result.Ok(s) => s,
+        Result.Err(_) => string.String.from_str(partial),
+    };
+}
+
+fn build_da_bytes(font_size: f64) -> vec.Vec<u8> {
+    let mut out = vec.Vec::<u8>.new();
+    out.extend_from_slice(mem.str_bytes("/Helv "));
+    writer.write_pdf_real(font_size, &mut out);
+    out.extend_from_slice(mem.str_bytes(" Tf 0 g"));
+    return out;
+}
+
+fn emit_type1_font(
+    store: &mut types.CosStore,
+    objs: &mut vec.Vec<writer.IndirectObj>,
+    next_num: &mut u32,
+    base_font: &str,
+) -> types.ObjRef {
+    let mut dict = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut dict, "Type", store.add_name("Font"));
+    types.entries_set(&mut dict, "Subtype", store.add_name("Type1"));
+    types.entries_set(&mut dict, "BaseFont", store.add_name(base_font));
+    return writer.alloc_indirect(objs, next_num, store.add_dict(dict));
+}
+
+fn rect_dims(rect: ops.Rect) -> (f64, f64) {
+    let w = if rect.urx >= rect.llx then rect.urx - rect.llx else rect.llx - rect.urx;
+    let h = if rect.ury >= rect.lly then rect.ury - rect.lly else rect.lly - rect.ury;
+    return (w, h);
+}
+
+fn make_form_xobject(
+    store: &mut types.CosStore,
+    objs: &mut vec.Vec<writer.IndirectObj>,
+    next_num: &mut u32,
+    width: f64,
+    height: f64,
+    font_key: &str,
+    font_ref: types.ObjRef,
+    stream_data: vec.Vec<u8>,
+) -> types.ObjRef {
+    let bbox = vec.Vec.from_slice(&[store.add_real(0.0), store.add_real(0.0), store.add_real(width), store.add_real(height)]);
+
+    let mut font_map = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut font_map, font_key, store.add_ref(font_ref));
+    let mut res_dict = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut res_dict, "Font", store.add_dict(font_map));
+
+    let mut st_dict = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut st_dict, "Type", store.add_name("XObject"));
+    types.entries_set(&mut st_dict, "Subtype", store.add_name("Form"));
+    types.entries_set(&mut st_dict, "BBox", store.add_array(bbox));
+    types.entries_set(&mut st_dict, "Resources", store.add_dict(res_dict));
+    let data_len = stream_data.len();
+    types.entries_set(&mut st_dict, "Length", store.add_int(data_len as% i64));
+
+    let st_id = store.add_stream(st_dict, stream_data);
+    return writer.alloc_indirect(objs, next_num, st_id);
+}
+
+fn push_utf8_slice(out: &mut vec.Vec<string.String>, slice: &[u8]) {
+    let mut buf = vec.Vec::<u8>.with_capacity(slice.len());
+    buf.extend_from_slice(slice);
+    match string.String.from_utf8(buf) {
+        Result.Ok(s) => { out.push(s); }
+        Result.Err(_) => {}
+    }
+}
+
+fn wrap_text_lines(text: &str, max_width: f64, font_size: f64) -> vec.Vec<string.String> {
+    let mut out = vec.Vec::<string.String>.new();
+    let bytes = mem.str_bytes(text);
+    let char_w = 0.52 * font_size;
+    let mut max_chars: usize = 1;
+    if max_width > 0.0 && char_w > 0.0 {
+        let raw_max = max_width / char_w;
+        if raw_max >= 1.0 {
+            max_chars = raw_max as| usize;
+        }
+    }
+
+    let mut p_start: usize = 0;
+    let len = bytes.len();
+    while p_start <= len {
+        let mut p_end = p_start;
+        while p_end < len && bytes[p_end] != chars.LF {
+            p_end = p_end + 1;
+        }
+        let mut line_end = p_end;
+        if line_end > p_start && bytes[line_end - 1] == chars.CR {
+            line_end = line_end - 1;
+        }
+
+        if p_start == line_end {
+            out.push(string.String.new());
+        } else {
+            let mut pos = p_start;
+            while pos < line_end {
+                if line_end - pos <= max_chars {
+                    push_utf8_slice(&mut out, &bytes[pos..line_end]);
+                    pos = line_end;
+                } else {
+                    let mut end = pos + max_chars;
+                    while end > pos && (bytes[end] & 0xC0) == 0x80 {
+                        end = end - 1;
+                    }
+                    if end == pos {
+                        end = pos + 1;
+                        while end < line_end && (bytes[end] & 0xC0) == 0x80 {
+                            end = end + 1;
+                        }
+                    }
+                    let mut space_pos: Option<usize> = Option.None;
+                    let mut k = end;
+                    while k > pos {
+                        k = k - 1;
+                        if bytes[k] == chars.SPACE {
+                            space_pos = Option.Some(k);
+                            break;
+                        }
+                    }
+                    match space_pos {
+                        Option.Some(sp) => {
+                            push_utf8_slice(&mut out, &bytes[pos..sp]);
+                            pos = sp + 1;
+                        }
+                        Option.None => {
+                            push_utf8_slice(&mut out, &bytes[pos..end]);
+                            pos = end;
+                        }
+                    }
+                }
+            }
+        }
+
+        if p_end >= len {
+            break;
+        }
+        p_start = p_end + 1;
+    }
+
+    return out;
+}
+
+fn draw_text_field_box(cb: &mut stream.ContentBuilder, width: f64, height: f64) {
+    if width > 0.0 && height > 0.0 {
+        cb.set_fill_rgb(1.0, 1.0, 1.0);
+        cb.rect(0.0, 0.0, width, height);
+        cb.fill();
+        cb.set_stroke_rgb(0.6, 0.6, 0.6);
+        cb.set_line_width(0.5);
+        cb.rect(0.0, 0.0, width, height);
+        cb.stroke();
+    }
+}
+
+fn build_text_appearance_data(width: f64, height: f64, font_size: f64, text: &str) -> vec.Vec<u8> {
+    let mut cb = stream.ContentBuilder.new();
+    cb.save_state();
+    draw_text_field_box(&mut cb, width, height);
+    if text.len() > 0 {
+        let fs = if font_size > 0.0 then font_size else 12.0;
+        let ty = if height > fs then (height - fs) * 0.5 + 2.0 else 2.0;
+        cb.begin_text();
+        cb.set_fill_rgb(0.0, 0.0, 0.0);
+        cb.set_font("Helv", fs);
+        cb.text_move(2.0, ty);
+        cb.show_text(text);
+        cb.end_text();
+    }
+    cb.restore_state();
+    return cb.finish();
+}
+
+fn build_multiline_text_appearance_data(
+    width: f64,
+    height: f64,
+    font_size: f64,
+    text: &str,
+    is_multiline: bool,
+) -> vec.Vec<u8> {
+    let has_nl = mem.str_bytes(text).find_byte(chars.LF).is_some();
+    if !is_multiline && !has_nl {
+        return build_text_appearance_data(width, height, font_size, text);
+    }
+
+    let mut cb = stream.ContentBuilder.new();
+    cb.save_state();
+    draw_text_field_box(&mut cb, width, height);
+    if text.len() > 0 {
+        let fs = if font_size > 0.0 then font_size else 12.0;
+        let avail_w = if width > 4.0 then width - 4.0 else width;
+        let lines = wrap_text_lines(text, avail_w, fs);
+        if !lines.is_empty() {
+            let start_y = if height > fs + 2.0 then height - fs - 2.0 else 2.0;
+            let leading = fs * 1.2;
+            cb.begin_text();
+            cb.set_fill_rgb(0.0, 0.0, 0.0);
+            cb.set_font("Helv", fs);
+            cb.text_move(2.0, start_y);
+            for i in 0..lines.len() {
+                if i > 0 {
+                    cb.text_move(0.0, -leading);
+                }
+                if lines[i].len() > 0 {
+                    cb.show_text(lines[i].as_str());
+                }
+            }
+            cb.end_text();
+        }
+    }
+    cb.restore_state();
+    return cb.finish();
+}
+
+fn build_checkbox_appearance_data(width: f64, height: f64, checked: bool) -> vec.Vec<u8> {
+    let mut cb = stream.ContentBuilder.new();
+    cb.save_state();
+    if width > 0.0 && height > 0.0 {
+        cb.set_fill_rgb(1.0, 1.0, 1.0);
+        cb.rect(0.0, 0.0, width, height);
+        cb.fill();
+        cb.set_stroke_rgb(0.0, 0.0, 0.0);
+        cb.set_line_width(1.0);
+        let bw = if width > 1.0 then width - 1.0 else width;
+        let bh = if height > 1.0 then height - 1.0 else height;
+        cb.rect(0.5, 0.5, bw, bh);
+        cb.stroke();
+    }
+    if checked && width > 2.0 && height > 2.0 {
+        let min_dim = if width < height then width else height;
+        let cx = width * 0.5;
+        let cy = height * 0.5;
+        let s = (min_dim - 2.0) * 0.62;
+        let lw_raw = min_dim * 0.13;
+        let lw_cap = if lw_raw > 3.5 then 3.5 else lw_raw;
+        let lw = if lw_cap < 1.4 then 1.4 else lw_cap;
+        cb.set_stroke_rgb(0.08, 0.14, 0.22);
+        cb.set_line_width(lw);
+        cb.move_to(cx - s * 0.44, cy + s * 0.02);
+        cb.line_to(cx - s * 0.10, cy - s * 0.34);
+        cb.line_to(cx + s * 0.46, cy + s * 0.36);
+        cb.stroke();
+    }
+    cb.restore_state();
+    return cb.finish();
+}
+
+fn build_checkbox_ap_n(
+    store: &mut types.CosStore,
+    objs: &mut vec.Vec<writer.IndirectObj>,
+    next_num: &mut u32,
+    rect: ops.Rect,
+    on_key: &str,
+    zadb_ref: types.ObjRef,
+) -> idx.Id<types.ObjSlot> {
+    let (w, h) = rect_dims(rect);
+    let yes_data = build_checkbox_appearance_data(w, h, true);
+    let off_data = build_checkbox_appearance_data(w, h, false);
+    let yes_ref = make_form_xobject(store, objs, next_num, w, h, "ZaDb", zadb_ref, yes_data);
+    let off_ref = make_form_xobject(store, objs, next_num, w, h, "ZaDb", zadb_ref, off_data);
+
+    let mut n_dict = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut n_dict, on_key, store.add_ref(yes_ref));
+    types.entries_set(&mut n_dict, "Off", store.add_ref(off_ref));
+    return store.add_dict(n_dict);
+}
+
+fn merge_dr_fonts(
+    store: &mut types.CosStore,
+    objs: &[writer.IndirectObj],
+    existing_dr_opt: Option<idx.Id<types.ObjSlot>>,
+    helv_ref: types.ObjRef,
+    zadb_ref: types.ObjRef,
+) -> idx.Id<types.ObjSlot> {
+    let mut dr_entries = vec.Vec::<types.DictEntry>.new();
+    let mut font_entries = vec.Vec::<types.DictEntry>.new();
+
+    match existing_dr_opt {
+        Option.Some(dr_raw) => {
+            match ops.resolve_dst_obj_id(store, objs, dr_raw) {
+                Option.Some(dr_id) => {
+                    let mut raw_dr_entries = vec.Vec::<types.DictEntry>.new();
+                    match store.get(dr_id) {
+                        types.CosObj.Dict(es) => {
+                            raw_dr_entries = types.clone_dict_entries(es.as_slice());
+                        }
+                        _ => {}
+                    }
+                    dr_entries = raw_dr_entries;
+                    match types.entries_get(dr_entries.as_slice(), "Font") {
+                        Option.Some(f_raw) => {
+                            match ops.resolve_dst_obj_id(store, objs, f_raw) {
+                                Option.Some(f_id) => {
+                                    match store.get(f_id) {
+                                        types.CosObj.Dict(fes) => {
+                                            font_entries = types.clone_dict_entries(fes.as_slice());
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                                Option.None => {}
+                            }
+                        }
+                        Option.None => {}
+                    }
+                }
+                Option.None => {}
+            }
+        }
+        Option.None => {}
+    }
+
+    types.entries_set(&mut font_entries, "Helv", store.add_ref(helv_ref));
+    types.entries_set(&mut font_entries, "ZaDb", store.add_ref(zadb_ref));
+    types.entries_set(&mut dr_entries, "Font", store.add_dict(font_entries));
+    return store.add_dict(dr_entries);
+}
+
+pub fn write_acroform_to_store(
+    store: &mut types.CosStore,
+    objs: &mut vec.Vec<writer.IndirectObj>,
+    next_num: &mut u32,
+    cat_id: idx.Id<types.ObjSlot>,
+    page_refs: &[types.ObjRef],
+    page_ids: &[idx.Id<types.ObjSlot>],
+    fields: &[FormField],
+) -> Result<(), error.PdfError> {
+    if fields.len() == 0 {
+        return Result.Ok(());
+    }
+    for f in fields {
+        if f.page_index >= page_refs.len() || f.page_index >= page_ids.len() {
+            return Result.Err(error.PdfError.ObjectNotFound);
+        }
+    }
+
+    let helv_ref = emit_type1_font(store, objs, next_num, "Helvetica");
+    let zadb_ref = emit_type1_font(store, objs, next_num, "ZapfDingbats");
+
+    let mut page_widgets = vec.Vec::<vec.Vec<types.ObjRef>>.with_capacity(page_ids.len());
+    for _ in 0..page_ids.len() {
+        page_widgets.push(vec.Vec::<types.ObjRef>.new());
+    }
+    let mut new_field_refs = vec.Vec::<types.ObjRef>.with_capacity(fields.len());
+
+    for f in fields {
+        let mut wdict = vec.Vec::<types.DictEntry>.new();
+        types.entries_set(&mut wdict, "Type", store.add_name("Annot"));
+        types.entries_set(&mut wdict, "Subtype", store.add_name("Widget"));
+        types.entries_set(&mut wdict, "Rect", ops.make_rect_array(store, f.rect));
+        types.entries_set(&mut wdict, "P", store.add_ref(page_refs[f.page_index]));
+        types.entries_set(&mut wdict, "F", store.add_int(4));
+        types.entries_set(
+            &mut wdict,
+            "T",
+            store.add_str_vec(ops.encode_pdf_text_string(f.name.as_str())),
+        );
+        if f.flags != 0 {
+            types.entries_set(&mut wdict, "Ff", store.add_int(f.flags as i64));
+        }
+        types.entries_set(&mut wdict, "DA", store.add_str_vec(build_da_bytes(f.font_size)));
+
+        let (w, h) = rect_dims(f.rect);
+        match &f.kind {
+            FieldKind.Text => {
+                types.entries_set(&mut wdict, "FT", store.add_name("Tx"));
+                types.entries_set(
+                    &mut wdict,
+                    "V",
+                    store.add_str_vec(ops.encode_pdf_text_string(f.value.as_str())),
+                );
+                if f.default_value.len() > 0 {
+                    types.entries_set(
+                        &mut wdict,
+                        "DV",
+                        store.add_str_vec(ops.encode_pdf_text_string(f.default_value.as_str())),
+                    );
+                }
+                let ap_data = build_multiline_text_appearance_data(
+                    w,
+                    h,
+                    f.font_size,
+                    f.value.as_str(),
+                    (f.flags & FIELD_MULTILINE) != 0,
+                );
+                let ap_ref = make_form_xobject(store, objs, next_num, w, h, "Helv", helv_ref, ap_data);
+                let mut ap_dict = vec.Vec::<types.DictEntry>.new();
+                types.entries_set(&mut ap_dict, "N", store.add_ref(ap_ref));
+                types.entries_set(&mut wdict, "AP", store.add_dict(ap_dict));
+            }
+            FieldKind.Checkbox => {
+                types.entries_set(&mut wdict, "FT", store.add_name("Btn"));
+                let is_on = f.value.len() > 0 && !f.value.as_str().eq("Off");
+                let state_name = if is_on then "Yes" else "Off";
+                types.entries_set(&mut wdict, "V", store.add_name(state_name));
+                types.entries_set(&mut wdict, "AS", store.add_name(state_name));
+                if f.default_value.len() > 0 {
+                    let dv_on = !f.default_value.as_str().eq("Off");
+                    types.entries_set(&mut wdict, "DV", store.add_name(if dv_on then "Yes" else "Off"));
+                }
+                let n_dict_id = build_checkbox_ap_n(store, objs, next_num, f.rect, "Yes", zadb_ref);
+                let mut ap_dict = vec.Vec::<types.DictEntry>.new();
+                types.entries_set(&mut ap_dict, "N", n_dict_id);
+                types.entries_set(&mut wdict, "AP", store.add_dict(ap_dict));
+            }
+            FieldKind.Choice(opts) => {
+                types.entries_set(&mut wdict, "FT", store.add_name("Ch"));
+                types.entries_set(
+                    &mut wdict,
+                    "V",
+                    store.add_str_vec(ops.encode_pdf_text_string(f.value.as_str())),
+                );
+                if f.default_value.len() > 0 {
+                    types.entries_set(
+                        &mut wdict,
+                        "DV",
+                        store.add_str_vec(ops.encode_pdf_text_string(f.default_value.as_str())),
+                    );
+                }
+                let mut opt_arr = vec.Vec::<idx.Id<types.ObjSlot>>.with_capacity(opts.len());
+                for opt in opts {
+                    opt_arr.push(store.add_str_vec(ops.encode_pdf_text_string(opt.as_str())));
+                }
+                types.entries_set(&mut wdict, "Opt", store.add_array(opt_arr));
+
+                let ap_data = build_multiline_text_appearance_data(
+                    w,
+                    h,
+                    f.font_size,
+                    f.value.as_str(),
+                    (f.flags & FIELD_MULTILINE) != 0,
+                );
+                let ap_ref = make_form_xobject(store, objs, next_num, w, h, "Helv", helv_ref, ap_data);
+                let mut ap_dict = vec.Vec::<types.DictEntry>.new();
+                types.entries_set(&mut ap_dict, "N", store.add_ref(ap_ref));
+                types.entries_set(&mut wdict, "AP", store.add_dict(ap_dict));
+            }
+        }
+
+        let w_ref = writer.alloc_indirect(objs, next_num, store.add_dict(wdict));
+        new_field_refs.push(w_ref);
+        page_widgets[f.page_index].push(w_ref);
+    }
+
+    for p in 0..page_ids.len() {
+        if !page_widgets[p].is_empty() {
+            ops.append_page_annots(store, objs, page_ids[p], page_widgets[p].as_slice());
+        }
+    }
+
+    let mut all_fields = vec.Vec::<idx.Id<types.ObjSlot>>.new();
+    let mut existing_af_id_opt: Option<idx.Id<types.ObjSlot>> = Option.None;
+    let mut existing_dr_opt: Option<idx.Id<types.ObjSlot>> = Option.None;
+
+    match store.dict_get(cat_id, "AcroForm") {
+        Option.Some(af_raw) => {
+            match ops.resolve_dst_obj_id(store, objs.as_slice(), af_raw) {
+                Option.Some(af_id) => {
+                    existing_af_id_opt = Option.Some(af_id);
+                    existing_dr_opt = store.dict_get(af_id, "DR");
+                    match store.dict_get(af_id, "Fields") {
+                        Option.Some(f_raw) => {
+                            match ops.resolve_dst_obj_id(store, objs.as_slice(), f_raw) {
+                                Option.Some(f_id) => {
+                                    match store.get(f_id) {
+                                        types.CosObj.Array(arr) => {
+                                            all_fields.extend_from_slice(arr.as_slice());
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                                Option.None => {}
+                            }
+                        }
+                        Option.None => {}
+                    }
+                }
+                Option.None => {}
+            }
+        }
+        Option.None => {}
+    }
+
+    for nfr in &new_field_refs {
+        all_fields.push(store.add_ref(*nfr));
+    }
+
+    let fields_arr_id = store.add_array(all_fields);
+    let need_app_id = store.add_bool(true);
+    let dr_id = merge_dr_fonts(store, objs.as_slice(), existing_dr_opt, helv_ref, zadb_ref);
+    let da_id = store.add_str(mem.str_bytes("/Helv 12 Tf 0 g"));
+
+    match existing_af_id_opt {
+        Option.Some(af_id) => {
+            match store.get_mut(af_id) {
+                types.CosObj.Dict(es) => {
+                    types.entries_set(es, "Fields", fields_arr_id);
+                    types.entries_set(es, "NeedAppearances", need_app_id);
+                    types.entries_set(es, "DR", dr_id);
+                    if types.entries_get(es.as_slice(), "DA").is_none() {
+                        types.entries_set(es, "DA", da_id);
+                    }
+                }
+                _ => {}
+            }
+        }
+        Option.None => {
+            let mut af_dict = vec.Vec::<types.DictEntry>.new();
+            types.entries_set(&mut af_dict, "Fields", fields_arr_id);
+            types.entries_set(&mut af_dict, "NeedAppearances", need_app_id);
+            types.entries_set(&mut af_dict, "DR", dr_id);
+            types.entries_set(&mut af_dict, "DA", da_id);
+            let af_ref = writer.alloc_indirect(objs, next_num, store.add_dict(af_dict));
+            let af_ref_id = store.add_ref(af_ref);
+            match store.get_mut(cat_id) {
+                types.CosObj.Dict(es) => {
+                    types.entries_set(es, "AcroForm", af_ref_id);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    return Result.Ok(());
+}
+
+pub fn add_form_fields_maybe_pw(
+    pdf_bytes: &[u8],
+    pw_opt: Option<&[u8]>,
+    fields: &[FormField],
+) -> Result<vec.Vec<u8>, error.PdfError> {
+    let mut copied = ops.copy_all_pages_full_maybe_pw(pdf_bytes, pw_opt)?;
+    let cat_id = match ops.find_dst_obj_id(copied.objs.as_slice(), copied.cat_ref.num) {
+        Option.Some(id) => id,
+        Option.None => copied.objs[0].id,
+    };
+    write_acroform_to_store(
+        &mut copied.store,
+        &mut copied.objs,
+        &mut copied.next_obj_num,
+        cat_id,
+        copied.page_refs.as_slice(),
+        copied.page_ids.as_slice(),
+        fields,
+    )?;
+    return Result.Ok(writer.write_pdf(&copied.store, copied.objs.as_slice(), copied.cat_ref, copied.info_ref));
+}
+
+pub fn add_form_fields_preserving(pdf_bytes: &[u8], fields: &[FormField]) -> Result<vec.Vec<u8>, error.PdfError> {
+    return add_form_fields_maybe_pw(pdf_bytes, Option.None, fields);
+}
+
+pub fn add_form_fields(pdf_bytes: &[u8], fields: &[FormField]) -> Result<vec.Vec<u8>, error.PdfError> {
+    return add_form_fields_maybe_pw(pdf_bytes, Option.None, fields);
+}
+
+// ============================================================================
+// Form reading (read_form_fields)
+// ============================================================================
+
+rec fn collect_page_maps_node(
+    d: &mut doc.PdfDocument,
+    node_ref: types.ObjRef,
+    page_count: &mut usize,
+    page_map: &mut map.HashMap<u32, usize>,
+    annot_to_page: &mut map.HashMap<u32, usize>,
+    visited: &mut map.HashMap<u32, bool>,
+    depth: u32,
+) -> Result<(), error.PdfError> {
+    if depth > 128 || visited.contains_key(&node_ref.num) {
+        return Result.Ok(());
+    }
+    let _ = visited.insert(node_ref.num, true);
+
+    let Result.Ok(node_id) = d.get_object(node_ref.num) else {
+        return Result.Ok(());
+    };
+    let mut is_page = false;
+    if doc.is_page_leaf(&d.store, node_id) {
+        is_page = true;
+    }
+    if is_page {
+        let p_idx = *page_count;
+        *page_count = p_idx + 1;
+        let _ = page_map.insert(node_ref.num, p_idx);
+
+        match d.store.dict_get(node_id, "Annots") {
+            Option.Some(ann_raw) => {
+                let ann_id = d.resolve_obj_id(ann_raw)?;
+                match d.store.get(ann_id) {
+                    types.CosObj.Array(arr) => {
+                        for item in arr {
+                            match d.store.get(*item) {
+                                types.CosObj.Ref(ar) => {
+                                    let _ = annot_to_page.insert(ar.num, p_idx);
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Option.None => {}
+        }
+        return Result.Ok(());
+    }
+
+    let mut kid_refs = vec.Vec::<types.ObjRef>.new();
+    match d.store.dict_get(node_id, "Kids") {
+        Option.Some(kids_raw) => {
+            let kids_id = d.resolve_obj_id(kids_raw).unwrap_or(kids_raw);
+            match d.store.get(kids_id) {
+                types.CosObj.Array(arr) => {
+                    for item in arr {
+                        match d.store.get(*item) {
+                            types.CosObj.Ref(kr) => {
+                                kid_refs.push(*kr);
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        Option.None => {}
+    }
+
+    for kr in &kid_refs {
+        collect_page_maps_node(d, *kr, page_count, page_map, annot_to_page, visited, depth + 1)?;
+    }
+    return Result.Ok(());
+}
+
+fn collect_page_maps(
+    d: &mut doc.PdfDocument,
+) -> Result<(map.HashMap<u32, usize>, map.HashMap<u32, usize>), error.PdfError> {
+    // Runs page-tree recovery (once) if the tree is broken, so this walk sees the same pages.
+    let _ = d.page_count();
+    let mut page_map = map.HashMap::<u32, usize>.new();
+    let mut annot_to_page = map.HashMap::<u32, usize>.new();
+    let Option.Some(root_ref) = d.trailer_ref("Root") else {
+        return Result.Ok((page_map, annot_to_page));
+    };
+    let cat_id = d.get_object(root_ref.num)?;
+    let Option.Some(pages_ref) = d.store.dict_get_ref(cat_id, "Pages") else {
+        return Result.Ok((page_map, annot_to_page));
+    };
+    let mut visited = map.HashMap::<u32, bool>.new();
+    let mut page_count: usize = 0;
+    collect_page_maps_node(
+        d,
+        pages_ref,
+        &mut page_count,
+        &mut page_map,
+        &mut annot_to_page,
+        &mut visited,
+        0,
+    )?;
+    return Result.Ok((page_map, annot_to_page));
+}
+
+fn parse_da_font_size(da: &str) -> f64 {
+    if da.len() == 0 {
+        return 12.0;
+    }
+    let mut lex = lexer.new(mem.str_bytes(da));
+    let mut prev_num: Option<f64> = Option.None;
+    loop {
+        let tok_res = lex.next_token();
+        let mut done = false;
+        match tok_res {
+            Result.Ok(tok) => {
+                match tok {
+                    lexer.Token.Eof => { done = true; }
+                    lexer.Token.Int(n) => { prev_num = Option.Some(n as~ f64); }
+                    lexer.Token.Real(r) => { prev_num = Option.Some(r); }
+                    lexer.Token.Keyword(kw) => {
+                        if kw.as_str().eq("Tf") {
+                            match prev_num {
+                                Option.Some(sz) => { return sz; }
+                                Option.None => {}
+                            }
+                        }
+                        prev_num = Option.None;
+                    }
+                    _ => { prev_num = Option.None; }
+                }
+            }
+            Result.Err(_) => { done = true; }
+        }
+        if done {
+            break;
+        }
+    }
+    return 12.0;
+}
+
+fn doc_cos_number(d: &mut doc.PdfDocument, id: idx.Id<types.ObjSlot>) -> Result<f64, error.PdfError> {
+    let resolved = d.resolve_obj_id(id)?;
+    return match d.store.get(resolved) {
+        types.CosObj.Int(n) => Result.Ok(*n as~ f64),
+        types.CosObj.Real(r) => Result.Ok(*r),
+        _ => Result.Ok(0.0),
+    };
+}
+
+fn doc_read_rect(d: &mut doc.PdfDocument, dict_id: idx.Id<types.ObjSlot>) -> Result<ops.Rect, error.PdfError> {
+    let mut rect_raw = idx.Id::<types.ObjSlot>.none();
+    match d.store.dict_get(dict_id, "Rect") {
+        Option.Some(id) => { rect_raw = id; }
+        Option.None => {
+            return Result.Ok(ops.Rect.{ llx: 0.0, lly: 0.0, urx: 0.0, ury: 0.0 });
+        }
+    }
+    let rect_id = d.resolve_obj_id(rect_raw)?;
+    let mut elem_ids = vec.Vec::<idx.Id<types.ObjSlot>>.new();
+    match d.store.get(rect_id) {
+        types.CosObj.Array(arr) => {
+            elem_ids.extend_from_slice(arr.as_slice());
+        }
+        _ => {}
+    }
+    if elem_ids.len() < 4 {
+        return Result.Ok(ops.Rect.{ llx: 0.0, lly: 0.0, urx: 0.0, ury: 0.0 });
+    }
+    let llx = doc_cos_number(d, elem_ids[0])?;
+    let lly = doc_cos_number(d, elem_ids[1])?;
+    let urx = doc_cos_number(d, elem_ids[2])?;
+    let ury = doc_cos_number(d, elem_ids[3])?;
+    return Result.Ok(ops.Rect.{ llx: llx, lly: lly, urx: urx, ury: ury });
+}
+
+fn decode_doc_text_opt(
+    d: &mut doc.PdfDocument,
+    val_opt: Option<idx.Id<types.ObjSlot>>,
+) -> Result<string.String, error.PdfError> {
+    let Option.Some(raw_id) = val_opt else {
+        return Result.Ok(string.String.new());
+    };
+    let resolved = d.resolve_obj_id(raw_id)?;
+    return match d.store.get(resolved) {
+        types.CosObj.Str(bytes) => Result.Ok(ops.decode_pdf_text_string(bytes.as_slice())),
+        types.CosObj.Name(s) => Result.Ok(string.String.from_str(s.as_str())),
+        _ => Result.Ok(string.String.new()),
+    };
+}
+
+fn decode_doc_btn_opt(
+    d: &mut doc.PdfDocument,
+    val_opt: Option<idx.Id<types.ObjSlot>>,
+) -> Result<string.String, error.PdfError> {
+    let Option.Some(raw_id) = val_opt else {
+        return Result.Ok(string.String.new());
+    };
+    let resolved = d.resolve_obj_id(raw_id)?;
+    return match d.store.get(resolved) {
+        types.CosObj.Name(s) => Result.Ok(string.String.from_str(s.as_str())),
+        types.CosObj.Str(bytes) => Result.Ok(ops.decode_pdf_text_string(bytes.as_slice())),
+        _ => Result.Ok(string.String.new()),
+    };
+}
+
+fn decode_doc_choice_opt(
+    d: &mut doc.PdfDocument,
+    val_opt: Option<idx.Id<types.ObjSlot>>,
+) -> Result<string.String, error.PdfError> {
+    let Option.Some(raw_id) = val_opt else {
+        return Result.Ok(string.String.new());
+    };
+    let resolved = d.resolve_obj_id(raw_id)?;
+    let mut first_elem: Option<idx.Id<types.ObjSlot>> = Option.None;
+    let mut direct = string.String.new();
+    let mut is_array = false;
+    match d.store.get(resolved) {
+        types.CosObj.Str(bytes) => {
+            direct = ops.decode_pdf_text_string(bytes.as_slice());
+        }
+        types.CosObj.Name(s) => {
+            direct = string.String.from_str(s.as_str());
+        }
+        types.CosObj.Array(arr) => {
+            is_array = true;
+            if !arr.is_empty() {
+                first_elem = Option.Some(arr[0]);
+            }
+        }
+        _ => {}
+    }
+    if !is_array {
+        return Result.Ok(direct);
+    }
+    return decode_doc_text_opt(d, first_elem);
+}
+
+fn parse_doc_opt_array(
+    d: &mut doc.PdfDocument,
+    opt_val: Option<idx.Id<types.ObjSlot>>,
+) -> Result<vec.Vec<string.String>, error.PdfError> {
+    let mut opts = vec.Vec::<string.String>.new();
+    let Option.Some(raw_id) = opt_val else {
+        return Result.Ok(opts);
+    };
+    let resolved = d.resolve_obj_id(raw_id)?;
+    let mut items = vec.Vec::<idx.Id<types.ObjSlot>>.new();
+    match d.store.get(resolved) {
+        types.CosObj.Array(arr) => {
+            items.extend_from_slice(arr.as_slice());
+        }
+        _ => {}
+    }
+    for item in &items {
+        let item_id = d.resolve_obj_id(*item)?;
+        let mut pair_ids = vec.Vec::<idx.Id<types.ObjSlot>>.new();
+        let mut got_str = false;
+        let mut str_val = string.String.new();
+        match d.store.get(item_id) {
+            types.CosObj.Str(bytes) => {
+                got_str = true;
+                str_val = ops.decode_pdf_text_string(bytes.as_slice());
+            }
+            types.CosObj.Array(pair) => {
+                pair_ids.extend_from_slice(pair.as_slice());
+            }
+            _ => {}
+        }
+        if got_str {
+            opts.push(str_val);
+        } else if !pair_ids.is_empty() {
+            let first = decode_doc_text_opt(d, Option.Some(pair_ids[0]))?;
+            if first.len() > 0 || pair_ids.len() == 1 {
+                opts.push(first);
+            } else {
+                opts.push(decode_doc_text_opt(d, Option.Some(pair_ids[1]))?);
+            }
+        }
+    }
+    return Result.Ok(opts);
+}
+
+rec fn walk_read_field(
+    d: &mut doc.PdfDocument,
+    raw_id: idx.Id<types.ObjSlot>,
+    parent_name: &str,
+    inh_ft: &str,
+    inh_ff: u32,
+    inh_da: &str,
+    inh_v: Option<idx.Id<types.ObjSlot>>,
+    inh_dv: Option<idx.Id<types.ObjSlot>>,
+    inh_opt: Option<idx.Id<types.ObjSlot>>,
+    page_map: &map.HashMap<u32, usize>,
+    annot_to_page: &map.HashMap<u32, usize>,
+    visited: &mut map.HashMap<u32, bool>,
+    out: &mut vec.Vec<FormField>,
+    depth: u32,
+) -> Result<(), error.PdfError> {
+    if depth > 128 {
+        return Result.Err(error.PdfError.RecursionLimit);
+    }
+
+    let mut self_obj_num: Option<u32> = Option.None;
+    match d.store.get(raw_id) {
+        types.CosObj.Ref(r) => {
+            if visited.contains_key(&r.num) {
+                return Result.Err(error.PdfError.RecursionLimit);
+            }
+            let _ = visited.insert(r.num, true);
+            self_obj_num = Option.Some(r.num);
+        }
+        _ => {}
+    }
+
+    let node_id = d.resolve_obj_id(raw_id)?;
+    match d.store.get(node_id) {
+        types.CosObj.Dict(_) => {}
+        _ => { return Result.Ok(()); }
+    }
+
+    let t_opt = d.store.dict_get(node_id, "T");
+    let partial = decode_doc_text_opt(d, t_opt)?;
+    let qual_name = join_field_name(parent_name, partial.as_str());
+
+    let mut cur_ft = string.String.from_str(inh_ft);
+    match d.store.dict_get(node_id, "FT") {
+        Option.Some(ft_raw) => {
+            let ft_id = d.resolve_obj_id(ft_raw)?;
+            match d.store.get(ft_id) {
+                types.CosObj.Name(s) => {
+                    cur_ft = string.String.from_str(s.as_str());
+                }
+                _ => {}
+            }
+        }
+        Option.None => {}
+    }
+
+    let mut cur_ff = inh_ff;
+    match d.store.dict_get(node_id, "Ff") {
+        Option.Some(ff_raw) => {
+            let ff_id = d.resolve_obj_id(ff_raw)?;
+            match d.store.get(ff_id) {
+                types.CosObj.Int(n) => {
+                    cur_ff = (*n) as% u32;
+                }
+                _ => {}
+            }
+        }
+        Option.None => {}
+    }
+
+    let mut cur_da = string.String.from_str(inh_da);
+    match d.store.dict_get(node_id, "DA") {
+        Option.Some(da_raw) => {
+            let da_s = decode_doc_text_opt(d, Option.Some(da_raw))?;
+            if da_s.len() > 0 {
+                cur_da = da_s;
+            }
+        }
+        Option.None => {}
+    }
+
+    let cur_v = match d.store.dict_get(node_id, "V") {
+        Option.Some(v) => Option.Some(v),
+        Option.None => inh_v,
+    };
+    let cur_dv = match d.store.dict_get(node_id, "DV") {
+        Option.Some(dv) => Option.Some(dv),
+        Option.None => inh_dv,
+    };
+    let cur_opt = match d.store.dict_get(node_id, "Opt") {
+        Option.Some(opt_id) => Option.Some(opt_id),
+        Option.None => inh_opt,
+    };
+
+    let mut kid_ids = vec.Vec::<idx.Id<types.ObjSlot>>.new();
+    match d.store.dict_get(node_id, "Kids") {
+        Option.Some(kids_raw) => {
+            let kids_id = d.resolve_obj_id(kids_raw)?;
+            match d.store.get(kids_id) {
+                types.CosObj.Array(arr) => {
+                    kid_ids.extend_from_slice(arr.as_slice());
+                }
+                _ => {}
+            }
+        }
+        Option.None => {}
+    }
+
+    if !kid_ids.is_empty() {
+        for kid_id in &kid_ids {
+            walk_read_field(
+                d,
+                *kid_id,
+                qual_name.as_str(),
+                cur_ft.as_str(),
+                cur_ff,
+                cur_da.as_str(),
+                cur_v,
+                cur_dv,
+                cur_opt,
+                page_map,
+                annot_to_page,
+                visited,
+                out,
+                depth + 1,
+            )?;
+        }
+        return Result.Ok(());
+    }
+
+    let ft_s = cur_ft.as_str();
+    match ft_s {
+        "Tx" | "Btn" | "Ch" => {}
+        _ => { return Result.Ok(()); }
+    }
+
+    let mut page_index: usize = 0;
+    let mut found_page = false;
+    match d.store.dict_get(node_id, "P") {
+        Option.Some(p_raw) => {
+            match d.store.get(p_raw) {
+                types.CosObj.Ref(pr) => {
+                    match page_map.get(&pr.num) {
+                        Option.Some(idx_v) => {
+                            page_index = *idx_v;
+                            found_page = true;
+                        }
+                        Option.None => {}
+                    }
+                }
+                _ => {}
+            }
+        }
+        Option.None => {}
+    }
+    if !found_page {
+        match self_obj_num {
+            Option.Some(onum) => {
+                match annot_to_page.get(&onum) {
+                    Option.Some(idx_v) => {
+                        page_index = *idx_v;
+                    }
+                    Option.None => {}
+                }
+            }
+            Option.None => {}
+        }
+    }
+
+    let rect = doc_read_rect(d, node_id)?;
+    let font_size = parse_da_font_size(cur_da.as_str());
+
+    match ft_s {
+        "Tx" => {
+            let val = decode_doc_text_opt(d, cur_v)?;
+            let def_val = decode_doc_text_opt(d, cur_dv)?;
+            out.push(
+                FormField.{
+                    name: qual_name,
+                    page_index: page_index,
+                    rect: rect,
+                    kind: FieldKind.Text,
+                    value: val,
+                    default_value: def_val,
+                    flags: cur_ff,
+                    font_size: font_size,
+                },
+            );
+        }
+        "Btn" => {
+            let mut val = decode_doc_btn_opt(d, cur_v)?;
+            if val.len() == 0 {
+                let as_opt = d.store.dict_get(node_id, "AS");
+                val = decode_doc_btn_opt(d, as_opt)?;
+            }
+            if val.len() == 0 {
+                val = string.String.from_str("Off");
+            }
+            let def_val = decode_doc_btn_opt(d, cur_dv)?;
+            out.push(
+                FormField.{
+                    name: qual_name,
+                    page_index: page_index,
+                    rect: rect,
+                    kind: FieldKind.Checkbox,
+                    value: val,
+                    default_value: def_val,
+                    flags: cur_ff,
+                    font_size: font_size,
+                },
+            );
+        }
+        _ => {
+            let opts = parse_doc_opt_array(d, cur_opt)?;
+            let val = decode_doc_choice_opt(d, cur_v)?;
+            let def_val = decode_doc_choice_opt(d, cur_dv)?;
+            out.push(
+                FormField.{
+                    name: qual_name,
+                    page_index: page_index,
+                    rect: rect,
+                    kind: FieldKind.Choice(opts),
+                    value: val,
+                    default_value: def_val,
+                    flags: cur_ff,
+                    font_size: font_size,
+                },
+            );
+        }
+    }
+
+    return Result.Ok(());
+}
+
+pub fn read_form_fields_from_doc(
+    d: &mut doc.PdfDocument,
+) -> Result<vec.Vec<FormField>, error.PdfError> {
+    let mut out = vec.Vec::<FormField>.new();
+
+    let Option.Some(root_ref) = d.trailer_ref("Root") else {
+        return Result.Ok(out);
+    };
+    let cat_id = d.get_object(root_ref.num)?;
+
+    let Option.Some(af_raw) = d.store.dict_get(cat_id, "AcroForm") else {
+        return Result.Ok(out);
+    };
+    let af_id = d.resolve_obj_id(af_raw)?;
+    let af_da_opt = d.store.dict_get(af_id, "DA");
+    let af_da = decode_doc_text_opt(d, af_da_opt)?;
+
+    let Option.Some(fields_raw) = d.store.dict_get(af_id, "Fields") else {
+        return Result.Ok(out);
+    };
+    let fields_id = d.resolve_obj_id(fields_raw)?;
+
+    let mut root_field_ids = vec.Vec::<idx.Id<types.ObjSlot>>.new();
+    match d.store.get(fields_id) {
+        types.CosObj.Array(arr) => {
+            root_field_ids.extend_from_slice(arr.as_slice());
+        }
+        _ => { return Result.Ok(out); }
+    }
+    if root_field_ids.is_empty() {
+        return Result.Ok(out);
+    }
+
+    let (page_map, annot_to_page) = collect_page_maps(d)?;
+
+    let mut visited = map.HashMap::<u32, bool>.new();
+    for rfid in &root_field_ids {
+        walk_read_field(
+            d,
+            *rfid,
+            "",
+            "",
+            0,
+            af_da.as_str(),
+            Option.None,
+            Option.None,
+            Option.None,
+            &page_map,
+            &annot_to_page,
+            &mut visited,
+            &mut out,
+            0,
+        )?;
+    }
+
+    return Result.Ok(out);
+}
+
+pub fn read_form_fields_maybe_pw(
+    pdf_bytes: &[u8],
+    password_opt: Option<&[u8]>,
+) -> Result<vec.Vec<FormField>, error.PdfError> {
+    let mut d = doc.open_maybe_with_password(vec.Vec.from_slice(pdf_bytes), password_opt)?;
+    return read_form_fields_from_doc(&mut d);
+}
+
+pub fn read_form_fields(pdf_bytes: &[u8]) -> Result<vec.Vec<FormField>, error.PdfError> {
+    return read_form_fields_maybe_pw(pdf_bytes, Option.None);
+}
+
+// ============================================================================
+// Form filling (fill_form_fields)
+// ============================================================================
+
+fn find_fill_value(values: &[(string.String, string.String)], name: &str) -> Option<usize> {
+    for i in 0..values.len() {
+        if values[i].0.as_str().eq(name) {
+            return Option.Some(i);
+        }
+    }
+    return Option.None;
+}
+
+fn dst_read_rect(
+    store: &types.CosStore,
+    objs: &[writer.IndirectObj],
+    dict_id: idx.Id<types.ObjSlot>,
+) -> ops.Rect {
+    let fallback = ops.Rect.{ llx: 0.0, lly: 0.0, urx: 14.0, ury: 14.0 };
+    let Option.Some(rect_raw) = store.dict_get(dict_id, "Rect") else {
+        return fallback;
+    };
+    let Option.Some(rect_id) = ops.resolve_dst_obj_id(store, objs, rect_raw) else {
+        return fallback;
+    };
+    let mut elem_ids = vec.Vec::<idx.Id<types.ObjSlot>>.new();
+    match store.get(rect_id) {
+        types.CosObj.Array(arr) => {
+            elem_ids.extend_from_slice(arr.as_slice());
+        }
+        _ => {}
+    }
+    if elem_ids.len() < 4 {
+        return fallback;
+    }
+    let mut coords: [f64; 4] = [0.0, 0.0, 14.0, 14.0];
+    for i in 0..4usize {
+        match ops.resolve_dst_obj_id(store, objs, elem_ids[i]) {
+            Option.Some(cid) => {
+                match store.get(cid) {
+                    types.CosObj.Int(n) => { coords[i] = *n as~ f64; }
+                    types.CosObj.Real(r) => { coords[i] = *r; }
+                    _ => {}
+                }
+            }
+            Option.None => {}
+        }
+    }
+    return ops.Rect.{ llx: coords[0], lly: coords[1], urx: coords[2], ury: coords[3] };
+}
+
+fn dst_read_str_opt(
+    store: &types.CosStore,
+    objs: &[writer.IndirectObj],
+    dict_id: idx.Id<types.ObjSlot>,
+    key: &str,
+) -> Option<string.String> {
+    let raw_id = store.dict_get(dict_id, key)?;
+    let id = ops.resolve_dst_obj_id(store, objs, raw_id)?;
+    return match store.get(id) {
+        types.CosObj.Str(bytes) => Option.Some(ops.decode_pdf_text_string(bytes.as_slice())),
+        _ => Option.None,
+    };
+}
+
+fn dst_read_u32_opt(
+    store: &types.CosStore,
+    objs: &[writer.IndirectObj],
+    dict_id: idx.Id<types.ObjSlot>,
+    key: &str,
+) -> Option<u32> {
+    let raw_id = store.dict_get(dict_id, key)?;
+    let id = ops.resolve_dst_obj_id(store, objs, raw_id)?;
+    return match store.get(id) {
+        types.CosObj.Int(n) => Option.Some((*n) as% u32),
+        _ => Option.None,
+    };
+}
+
+fn ensure_acroform_font(
+    copied: &mut ops.CopiedPdf,
+    af_id: idx.Id<types.ObjSlot>,
+    cached_opt: &mut Option<types.ObjRef>,
+    font_key: &str,
+    base_font: &str,
+) -> types.ObjRef {
+    match *cached_opt {
+        Option.Some(r) => { return r; }
+        Option.None => {}
+    }
+
+    match copied.store.dict_get(af_id, "DR") {
+        Option.Some(dr_raw) => {
+            match ops.resolve_dst_obj_id(&copied.store, copied.objs.as_slice(), dr_raw) {
+                Option.Some(dr_id) => {
+                    match copied.store.dict_get(dr_id, "Font") {
+                        Option.Some(f_raw) => {
+                            match ops.resolve_dst_obj_id(&copied.store, copied.objs.as_slice(), f_raw) {
+                                Option.Some(f_id) => {
+                                    match copied.store.dict_get_ref(f_id, font_key) {
+                                        Option.Some(fr) => {
+                                            *cached_opt = Option.Some(fr);
+                                            return fr;
+                                        }
+                                        Option.None => {}
+                                    }
+                                }
+                                Option.None => {}
+                            }
+                        }
+                        Option.None => {}
+                    }
+                }
+                Option.None => {}
+            }
+        }
+        Option.None => {}
+    }
+
+    let r = emit_type1_font(&mut copied.store, &mut copied.objs, &mut copied.next_obj_num, base_font);
+    *cached_opt = Option.Some(r);
+    return r;
+}
+
+fn ensure_zadb_font(
+    copied: &mut ops.CopiedPdf,
+    af_id: idx.Id<types.ObjSlot>,
+    zadb_ref_opt: &mut Option<types.ObjRef>,
+) -> types.ObjRef {
+    return ensure_acroform_font(copied, af_id, zadb_ref_opt, "ZaDb", "ZapfDingbats");
+}
+
+fn ensure_helv_font(
+    copied: &mut ops.CopiedPdf,
+    af_id: idx.Id<types.ObjSlot>,
+    helv_ref_opt: &mut Option<types.ObjRef>,
+) -> types.ObjRef {
+    return ensure_acroform_font(copied, af_id, helv_ref_opt, "Helv", "Helvetica");
+}
+
+fn update_text_or_choice_appearance(
+    copied: &mut ops.CopiedPdf,
+    af_id: idx.Id<types.ObjSlot>,
+    widget_id: idx.Id<types.ObjSlot>,
+    value: &str,
+    da_str: &str,
+    flags: u32,
+    helv_ref_opt: &mut Option<types.ObjRef>,
+) {
+    let mut eff_da = string.String.from_str(da_str);
+    match dst_read_str_opt(&copied.store, copied.objs.as_slice(), widget_id, "DA") {
+        Option.Some(s) => {
+            if s.len() > 0 {
+                eff_da = s;
+            }
+        }
+        Option.None => {}
+    }
+    let eff_flags = match dst_read_u32_opt(&copied.store, copied.objs.as_slice(), widget_id, "Ff") {
+        Option.Some(f) => f,
+        Option.None => flags,
+    };
+    let font_size = parse_da_font_size(eff_da.as_str());
+    let is_multiline = (eff_flags & FIELD_MULTILINE) != 0;
+    let rect = dst_read_rect(&copied.store, copied.objs.as_slice(), widget_id);
+    let (w, h) = rect_dims(rect);
+    let helv_ref = ensure_helv_font(copied, af_id, helv_ref_opt);
+    let ap_data = build_multiline_text_appearance_data(w, h, font_size, value, is_multiline);
+    let ap_ref = make_form_xobject(
+        &mut copied.store,
+        &mut copied.objs,
+        &mut copied.next_obj_num,
+        w,
+        h,
+        "Helv",
+        helv_ref,
+        ap_data,
+    );
+    let mut ap_dict = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut ap_dict, "N", copied.store.add_ref(ap_ref));
+    let ap_id = copied.store.add_dict(ap_dict);
+    match copied.store.get_mut(widget_id) {
+        types.CosObj.Dict(es) => {
+            types.entries_set(es, "AP", ap_id);
+        }
+        _ => {}
+    }
+}
+
+fn update_btn_appearance(
+    copied: &mut ops.CopiedPdf,
+    af_id: idx.Id<types.ObjSlot>,
+    node_id: idx.Id<types.ObjSlot>,
+    state_name: &str,
+    zadb_ref_opt: &mut Option<types.ObjRef>,
+) {
+    let mut existing_n_id_opt: Option<idx.Id<types.ObjSlot>> = Option.None;
+    let mut has_state = false;
+    let mut has_off = false;
+
+    match copied.store.dict_get(node_id, "AP") {
+        Option.Some(ap_raw) => {
+            match ops.resolve_dst_obj_id(&copied.store, copied.objs.as_slice(), ap_raw) {
+                Option.Some(ap_id) => {
+                    match copied.store.dict_get(ap_id, "N") {
+                        Option.Some(n_raw) => {
+                            match ops.resolve_dst_obj_id(&copied.store, copied.objs.as_slice(), n_raw) {
+                                Option.Some(n_id) => {
+                                    match copied.store.get(n_id) {
+                                        types.CosObj.Dict(es) => {
+                                            existing_n_id_opt = Option.Some(n_id);
+                                            has_state = types.entries_get(es.as_slice(), state_name).is_some();
+                                            has_off = types.entries_get(es.as_slice(), "Off").is_some();
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                                Option.None => {}
+                            }
+                        }
+                        Option.None => {}
+                    }
+                }
+                Option.None => {}
+            }
+        }
+        Option.None => {}
+    }
+
+    if has_state && has_off {
+        return;
+    }
+
+    let zadb_ref = ensure_zadb_font(copied, af_id, zadb_ref_opt);
+    let rect = dst_read_rect(&copied.store, copied.objs.as_slice(), node_id);
+    let (w, h) = rect_dims(rect);
+    let on_key = if state_name.eq("Off") then "Yes" else state_name;
+
+    match existing_n_id_opt {
+        Option.Some(n_id) => {
+            let mut add_on_ref: Option<types.ObjRef> = Option.None;
+            let mut add_off_ref: Option<types.ObjRef> = Option.None;
+            if !has_state && !state_name.eq("Off") {
+                let on_data = build_checkbox_appearance_data(w, h, true);
+                add_on_ref = Option.Some(
+                    make_form_xobject(
+                        &mut copied.store,
+                        &mut copied.objs,
+                        &mut copied.next_obj_num,
+                        w,
+                        h,
+                        "ZaDb",
+                        zadb_ref,
+                        on_data,
+                    ),
+                );
+            }
+            if !has_off {
+                let off_data = build_checkbox_appearance_data(w, h, false);
+                add_off_ref = Option.Some(
+                    make_form_xobject(
+                        &mut copied.store,
+                        &mut copied.objs,
+                        &mut copied.next_obj_num,
+                        w,
+                        h,
+                        "ZaDb",
+                        zadb_ref,
+                        off_data,
+                    ),
+                );
+            }
+            let on_ref_id = match add_on_ref {
+                Option.Some(r) => Option.Some(copied.store.add_ref(r)),
+                Option.None => Option.None,
+            };
+            let off_ref_id = match add_off_ref {
+                Option.Some(r) => Option.Some(copied.store.add_ref(r)),
+                Option.None => Option.None,
+            };
+            match copied.store.get_mut(n_id) {
+                types.CosObj.Dict(es) => {
+                    match on_ref_id {
+                        Option.Some(id) => { types.entries_set(es, on_key, id); }
+                        Option.None => {}
+                    }
+                    match off_ref_id {
+                        Option.Some(id) => { types.entries_set(es, "Off", id); }
+                        Option.None => {}
+                    }
+                }
+                _ => {}
+            }
+        }
+        Option.None => {
+            let n_dict_id = build_checkbox_ap_n(
+                &mut copied.store,
+                &mut copied.objs,
+                &mut copied.next_obj_num,
+                rect,
+                on_key,
+                zadb_ref,
+            );
+            let mut ap_dict = vec.Vec::<types.DictEntry>.new();
+            types.entries_set(&mut ap_dict, "N", n_dict_id);
+            let ap_id = copied.store.add_dict(ap_dict);
+            match copied.store.get_mut(node_id) {
+                types.CosObj.Dict(es) => {
+                    types.entries_set(es, "AP", ap_id);
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+rec fn fill_field_node(
+    copied: &mut ops.CopiedPdf,
+    af_id: idx.Id<types.ObjSlot>,
+    raw_id: idx.Id<types.ObjSlot>,
+    parent_name: &str,
+    inh_ft: &str,
+    inh_da: &str,
+    inh_ff: u32,
+    values: &[(string.String, string.String)],
+    helv_ref_opt: &mut Option<types.ObjRef>,
+    zadb_ref_opt: &mut Option<types.ObjRef>,
+    visited: &mut map.HashMap<u32, bool>,
+    depth: u32,
+) -> Result<(), error.PdfError> {
+    if depth > 128 {
+        return Result.Err(error.PdfError.RecursionLimit);
+    }
+
+    match copied.store.get(raw_id) {
+        types.CosObj.Ref(r) => {
+            if visited.contains_key(&r.num) {
+                return Result.Err(error.PdfError.RecursionLimit);
+            }
+            let _ = visited.insert(r.num, true);
+        }
+        _ => {}
+    }
+
+    let Option.Some(node_id) = ops.resolve_dst_obj_id(&copied.store, copied.objs.as_slice(), raw_id) else {
+        return Result.Ok(());
+    };
+    match copied.store.get(node_id) {
+        types.CosObj.Dict(_) => {}
+        _ => { return Result.Ok(()); }
+    }
+
+    let mut partial = string.String.new();
+    match copied.store.dict_get(node_id, "T") {
+        Option.Some(t_raw) => {
+            match ops.resolve_dst_obj_id(&copied.store, copied.objs.as_slice(), t_raw) {
+                Option.Some(t_id) => {
+                    match copied.store.get(t_id) {
+                        types.CosObj.Str(bytes) => {
+                            partial = ops.decode_pdf_text_string(bytes.as_slice());
+                        }
+                        _ => {}
+                    }
+                }
+                Option.None => {}
+            }
+        }
+        Option.None => {}
+    }
+    let qual_name = join_field_name(parent_name, partial.as_str());
+
+    let mut cur_ft = string.String.from_str(inh_ft);
+    match copied.store.dict_get(node_id, "FT") {
+        Option.Some(ft_raw) => {
+            match ops.resolve_dst_obj_id(&copied.store, copied.objs.as_slice(), ft_raw) {
+                Option.Some(ft_id) => {
+                    match copied.store.get(ft_id) {
+                        types.CosObj.Name(s) => {
+                            cur_ft = string.String.from_str(s.as_str());
+                        }
+                        _ => {}
+                    }
+                }
+                Option.None => {}
+            }
+        }
+        Option.None => {}
+    }
+
+    let mut cur_da = string.String.from_str(inh_da);
+    match dst_read_str_opt(&copied.store, copied.objs.as_slice(), node_id, "DA") {
+        Option.Some(da_s) => {
+            if da_s.len() > 0 {
+                cur_da = da_s;
+            }
+        }
+        Option.None => {}
+    }
+
+    let mut cur_ff = inh_ff;
+    match dst_read_u32_opt(&copied.store, copied.objs.as_slice(), node_id, "Ff") {
+        Option.Some(ff_val) => { cur_ff = ff_val; }
+        Option.None => {}
+    }
+
+    let mut kid_ids = vec.Vec::<idx.Id<types.ObjSlot>>.new();
+    match copied.store.dict_get(node_id, "Kids") {
+        Option.Some(kids_raw) => {
+            match ops.resolve_dst_obj_id(&copied.store, copied.objs.as_slice(), kids_raw) {
+                Option.Some(kids_id) => {
+                    match copied.store.get(kids_id) {
+                        types.CosObj.Array(arr) => {
+                            kid_ids.extend_from_slice(arr.as_slice());
+                        }
+                        _ => {}
+                    }
+                }
+                Option.None => {}
+            }
+        }
+        Option.None => {}
+    }
+
+    match find_fill_value(values, qual_name.as_str()) {
+        Option.Some(val_idx) => {
+            let new_val = values[val_idx].1.as_str();
+            let ft_s = cur_ft.as_str();
+            match ft_s {
+                "Tx" | "Ch" => {
+                    let v_id = copied.store.add_str_vec(ops.encode_pdf_text_string(new_val));
+                    match copied.store.get_mut(node_id) {
+                        types.CosObj.Dict(es) => {
+                            types.entries_set(es, "V", v_id);
+                        }
+                        _ => {}
+                    }
+                    let is_widget = kid_ids.is_empty()
+                        || copied.store.dict_get(node_id, "Subtype").is_some()
+                        || copied.store.dict_get(node_id, "Rect").is_some();
+                    if is_widget {
+                        update_text_or_choice_appearance(
+                            copied,
+                            af_id,
+                            node_id,
+                            new_val,
+                            cur_da.as_str(),
+                            cur_ff,
+                            helv_ref_opt,
+                        );
+                    }
+                    for kid_raw in &kid_ids {
+                        match ops.resolve_dst_obj_id(&copied.store, copied.objs.as_slice(), *kid_raw) {
+                            Option.Some(kid_id) => {
+                                match copied.store.get(kid_id) {
+                                    types.CosObj.Dict(_) => {
+                                        update_text_or_choice_appearance(
+                                            copied,
+                                            af_id,
+                                            kid_id,
+                                            new_val,
+                                            cur_da.as_str(),
+                                            cur_ff,
+                                            helv_ref_opt,
+                                        );
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            Option.None => {}
+                        }
+                    }
+                }
+                "Btn" => {
+                    let is_off = new_val.len() == 0 || new_val.eq("Off");
+                    let state_name = if is_off then "Off" else new_val;
+                    let v_id = copied.store.add_name(state_name);
+                    let as_id = copied.store.add_name(state_name);
+                    let is_widget = kid_ids.is_empty() || copied.store.dict_get(node_id, "Subtype").is_some();
+                    match copied.store.get_mut(node_id) {
+                        types.CosObj.Dict(es) => {
+                            types.entries_set(es, "V", v_id);
+                            if is_widget {
+                                types.entries_set(es, "AS", as_id);
+                            }
+                        }
+                        _ => {}
+                    }
+                    if is_widget {
+                        update_btn_appearance(copied, af_id, node_id, state_name, zadb_ref_opt);
+                    }
+                }
+                _ => {}
+            }
+        }
+        Option.None => {}
+    }
+
+    for kid_id in &kid_ids {
+        fill_field_node(
+            copied,
+            af_id,
+            *kid_id,
+            qual_name.as_str(),
+            cur_ft.as_str(),
+            cur_da.as_str(),
+            cur_ff,
+            values,
+            helv_ref_opt,
+            zadb_ref_opt,
+            visited,
+            depth + 1,
+        )?;
+    }
+
+    return Result.Ok(());
+}
+
+fn doc_find_acroform_font_ref(
+    d: &mut doc.PdfDocument,
+    af_id: idx.Id<types.ObjSlot>,
+    font_key: &str,
+) -> Result<Option<types.ObjRef>, error.PdfError> {
+    match d.store.dict_get(af_id, "DR") {
+        Option.Some(dr_raw) => {
+            let dr_id = d.resolve_obj_id(dr_raw)?;
+            match d.store.dict_get(dr_id, "Font") {
+                Option.Some(f_raw) => {
+                    let f_id = d.resolve_obj_id(f_raw)?;
+                    return Result.Ok(d.store.dict_get_ref(f_id, font_key));
+                }
+                Option.None => {}
+            }
+        }
+        Option.None => {}
+    }
+    return Result.Ok(Option.None);
+}
+
+fn ensure_inc_font(
+    d: &mut doc.PdfDocument,
+    af_id: idx.Id<types.ObjSlot>,
+    tmp_store: &mut types.CosStore,
+    updated_objs: &mut vec.Vec<writer.IndirectObj>,
+    next_num: &mut u32,
+    cached_opt: &mut Option<types.ObjRef>,
+    need_dr_update: &mut bool,
+    font_key: &str,
+    base_font: &str,
+) -> Result<types.ObjRef, error.PdfError> {
+    match *cached_opt {
+        Option.Some(r) => { return Result.Ok(r); }
+        Option.None => {}
+    }
+    match doc_find_acroform_font_ref(d, af_id, font_key)? {
+        Option.Some(fr) => {
+            *cached_opt = Option.Some(fr);
+            return Result.Ok(fr);
+        }
+        Option.None => {}
+    }
+    let fr = emit_type1_font(tmp_store, updated_objs, next_num, base_font);
+    *cached_opt = Option.Some(fr);
+    *need_dr_update = true;
+    return Result.Ok(fr);
+}
+
+fn clone_or_reuse_font_subdict(
+    d: &mut doc.PdfDocument,
+    tmp_store: &mut types.CosStore,
+    existing_dr_opt: Option<idx.Id<types.ObjSlot>>,
+    helv_ref_opt: Option<types.ObjRef>,
+    zadb_ref_opt: Option<types.ObjRef>,
+) -> Result<idx.Id<types.ObjSlot>, error.PdfError> {
+    let mut dr_entries = vec.Vec::<types.DictEntry>.new();
+    let mut font_entries = vec.Vec::<types.DictEntry>.new();
+    match existing_dr_opt {
+        Option.Some(dr_raw) => {
+            let dr_id = d.resolve_obj_id(dr_raw)?;
+            match d.store.get(dr_id) {
+                types.CosObj.Dict(es) => {
+                    for e in es {
+                        dr_entries.push(types.DictEntry.{
+                            key: string.String.from_str(e.key.as_str()),
+                            val: doc.clone_cos_obj_shallow(&d.store, d.src_bytes(), tmp_store, e.val, 0),
+                        });
+                    }
+                }
+                _ => {}
+            }
+            match d.store.dict_get(dr_id, "Font") {
+                Option.Some(f_raw) => {
+                    let f_id = d.resolve_obj_id(f_raw)?;
+                    match d.store.get(f_id) {
+                        types.CosObj.Dict(fes) => {
+                            for fe in fes {
+                                font_entries.push(types.DictEntry.{
+                                    key: string.String.from_str(fe.key.as_str()),
+                                    val: doc.clone_cos_obj_shallow(&d.store, d.src_bytes(), tmp_store, fe.val, 0),
+                                });
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                Option.None => {}
+            }
+        }
+        Option.None => {}
+    }
+    match helv_ref_opt {
+        Option.Some(hr) => { types.entries_set(&mut font_entries, "Helv", tmp_store.add_ref(hr)); }
+        Option.None => {}
+    }
+    match zadb_ref_opt {
+        Option.Some(zr) => { types.entries_set(&mut font_entries, "ZaDb", tmp_store.add_ref(zr)); }
+        Option.None => {}
+    }
+    types.entries_set(&mut dr_entries, "Font", tmp_store.add_dict(font_entries));
+    return Result.Ok(tmp_store.add_dict(dr_entries));
+}
+
+struct IncFillTarget {
+    is_btn: bool,
+    node_ref: types.ObjRef,
+    node_id: idx.Id<types.ObjSlot>,
+    eff_da: string.String,
+    eff_flags: u32,
+    is_widget: bool,
+    kid_refs: vec.Vec<(types.ObjRef, idx.Id<types.ObjSlot>)>,
+}
+
+rec fn collect_inc_fill_targets(
+    d: &mut doc.PdfDocument,
+    raw_id: idx.Id<types.ObjSlot>,
+    parent_name: &str,
+    inh_ft: &str,
+    inh_da: &str,
+    inh_ff: u32,
+    target_name: &str,
+    visited: &mut map.HashMap<u32, bool>,
+    out: &mut vec.Vec<IncFillTarget>,
+    has_non_ref: &mut bool,
+    depth: u32,
+) -> Result<(), error.PdfError> {
+    if depth > 128 || *has_non_ref {
+        return Result.Ok(());
+    }
+    let mut self_ref_opt: Option<types.ObjRef> = Option.None;
+    let mut node_id = raw_id;
+    match d.store.get(raw_id) {
+        types.CosObj.Ref(r) => {
+            if visited.contains_key(&r.num) {
+                return Result.Err(error.PdfError.RecursionLimit);
+            }
+            let _ = visited.insert(r.num, true);
+            self_ref_opt = Option.Some(*r);
+            node_id = d.get_object(r.num)?;
+        }
+        _ => {}
+    }
+    match d.store.get(node_id) {
+        types.CosObj.Dict(_) => {}
+        _ => { return Result.Ok(()); }
+    }
+
+    let partial_raw = d.store.dict_get(node_id, "T");
+    let partial = decode_doc_text_opt(d, partial_raw)?;
+    let qual_name = join_field_name(parent_name, partial.as_str());
+
+    let mut cur_ft = string.String.from_str(inh_ft);
+    match d.store.dict_get(node_id, "FT") {
+        Option.Some(ft_raw) => {
+            let ft_id = d.resolve_obj_id(ft_raw)?;
+            match d.store.get(ft_id) {
+                types.CosObj.Name(s) => { cur_ft = string.String.from_str(s.as_str()); }
+                _ => {}
+            }
+        }
+        Option.None => {}
+    }
+
+    let mut cur_da = string.String.from_str(inh_da);
+    let node_da_raw = d.store.dict_get(node_id, "DA");
+    let node_da = decode_doc_text_opt(d, node_da_raw)?;
+    if node_da.len() > 0 {
+        cur_da = node_da;
+    }
+
+    let mut cur_ff = inh_ff;
+    match d.store.dict_get(node_id, "Ff") {
+        Option.Some(ff_raw) => {
+            let ff_id = d.resolve_obj_id(ff_raw)?;
+            match d.store.get(ff_id) {
+                types.CosObj.Int(n) => { cur_ff = (*n) as% u32; }
+                _ => {}
+            }
+        }
+        Option.None => {}
+    }
+
+    let mut kid_raws = vec.Vec::<idx.Id<types.ObjSlot>>.new();
+    match d.store.dict_get(node_id, "Kids") {
+        Option.Some(kids_raw) => {
+            let kids_id = d.resolve_obj_id(kids_raw)?;
+            match d.store.get(kids_id) {
+                types.CosObj.Array(arr) => {
+                    kid_raws.extend_from_slice(arr.as_slice());
+                }
+                _ => {}
+            }
+        }
+        Option.None => {}
+    }
+
+    if qual_name.as_str().eq(target_name) {
+        let ft_s = cur_ft.as_str();
+        let is_tx_ch = ft_s.eq("Tx") || ft_s.eq("Ch");
+        let is_btn = ft_s.eq("Btn");
+        if is_tx_ch || is_btn {
+            match self_ref_opt {
+                Option.Some(nr) => {
+                    let mut krefs = vec.Vec::<(types.ObjRef, idx.Id<types.ObjSlot>)>.new();
+                    if is_tx_ch {
+                        let mut krefs_only = vec.Vec::<types.ObjRef>.with_capacity(kid_raws.len());
+                        for kr_raw in &kid_raws {
+                            match d.store.get(*kr_raw) {
+                                types.CosObj.Ref(kr) => { krefs_only.push(*kr); }
+                                _ => {
+                                    *has_non_ref = true;
+                                    return Result.Ok(());
+                                }
+                            }
+                        }
+                        for kr_ref in &krefs_only {
+                            let kr = *kr_ref;
+                            let kid_id = d.get_object(kr.num)?;
+                            match d.store.get(kid_id) {
+                                types.CosObj.Dict(_) => { krefs.push((kr, kid_id)); }
+                                _ => {}
+                            }
+                        }
+                    }
+                    let is_w = if is_tx_ch
+                        then (kid_raws.is_empty() || d.store.dict_get(node_id, "Subtype").is_some() || d.store.dict_get(node_id, "Rect").is_some())
+                        else (kid_raws.is_empty() || d.store.dict_get(node_id, "Subtype").is_some());
+                    out.push(IncFillTarget.{
+                        is_btn: is_btn,
+                        node_ref: nr,
+                        node_id: node_id,
+                        eff_da: string.String.from_str(cur_da.as_str()),
+                        eff_flags: cur_ff,
+                        is_widget: is_w,
+                        kid_refs: krefs,
+                    });
+                }
+                Option.None => {
+                    *has_non_ref = true;
+                    return Result.Ok(());
+                }
+            }
+        }
+    }
+
+    for kid_raw in &kid_raws {
+        collect_inc_fill_targets(
+            d,
+            *kid_raw,
+            qual_name.as_str(),
+            cur_ft.as_str(),
+            cur_da.as_str(),
+            cur_ff,
+            target_name,
+            visited,
+            out,
+            has_non_ref,
+            depth + 1,
+        )?;
+    }
+    return Result.Ok(());
+}
+
+fn update_inc_tx_widget(
+    d: &mut doc.PdfDocument,
+    tmp_store: &mut types.CosStore,
+    updated_objs: &mut vec.Vec<writer.IndirectObj>,
+    next_num: &mut u32,
+    w_src_id: idx.Id<types.ObjSlot>,
+    cloned_w_id: idx.Id<types.ObjSlot>,
+    value: &str,
+    parent_da: &str,
+    parent_flags: u32,
+    helv_ref: types.ObjRef,
+) -> Result<(), error.PdfError> {
+    let mut eff_da = string.String.from_str(parent_da);
+    let w_da_raw = d.store.dict_get(w_src_id, "DA");
+    let w_da = decode_doc_text_opt(d, w_da_raw)?;
+    if w_da.len() > 0 {
+        eff_da = w_da;
+    }
+    let mut eff_flags = parent_flags;
+    match d.store.dict_get(w_src_id, "Ff") {
+        Option.Some(ff_raw) => {
+            let ff_id = d.resolve_obj_id(ff_raw)?;
+            match d.store.get(ff_id) {
+                types.CosObj.Int(n) => { eff_flags = (*n) as% u32; }
+                _ => {}
+            }
+        }
+        Option.None => {}
+    }
+    let font_size = parse_da_font_size(eff_da.as_str());
+    let is_multiline = (eff_flags & FIELD_MULTILINE) != 0;
+    let rect = doc_read_rect(d, w_src_id)?;
+    let (w, h) = rect_dims(rect);
+    let ap_data = build_multiline_text_appearance_data(w, h, font_size, value, is_multiline);
+    let ap_ref = make_form_xobject(tmp_store, updated_objs, next_num, w, h, "Helv", helv_ref, ap_data);
+    let mut ap_dict = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut ap_dict, "N", tmp_store.add_ref(ap_ref));
+    let ap_id = tmp_store.add_dict(ap_dict);
+    match tmp_store.get_mut(cloned_w_id) {
+        types.CosObj.Dict(es) => { types.entries_set(es, "AP", ap_id); }
+        _ => {}
+    }
+    return Result.Ok(());
+}
+
+pub fn try_fill_form_field_incremental(
+    d: &mut doc.PdfDocument,
+    field_name: &str,
+    value: &str,
+) -> Result<Option<(vec.Vec<u8>, vec.Vec<(u32, u16, usize)>, u32)>, error.PdfError> {
+    let Option.Some(meta) = d.prepare_incremental() else {
+        return Result.Ok(Option.None);
+    };
+
+    let cat_id = d.get_object(meta.root_ref.num)?;
+    let Option.Some(af_raw) = d.store.dict_get(cat_id, "AcroForm") else {
+        return Result.Ok(Option.None);
+    };
+    let types.CosObj.Ref(r) = d.store.get(af_raw) else {
+        return Result.Ok(Option.None);
+    };
+    let af_ref = *r;
+    let af_id = d.get_object(af_ref.num)?;
+
+    let Option.Some(fields_raw) = d.store.dict_get(af_id, "Fields") else {
+        return Result.Ok(Option.None);
+    };
+    let fields_id = d.resolve_obj_id(fields_raw)?;
+    let types.CosObj.Array(arr) = d.store.get(fields_id) else {
+        return Result.Ok(Option.None);
+    };
+    let root_field_ids = vec.Vec.from_slice(arr.as_slice());
+
+    let af_da_raw = d.store.dict_get(af_id, "DA");
+    let af_da = decode_doc_text_opt(d, af_da_raw)?;
+    let mut visited = map.HashMap::<u32, bool>.new();
+    let mut targets = vec.Vec::<IncFillTarget>.new();
+    let mut has_non_ref = false;
+    for rfid in &root_field_ids {
+        collect_inc_fill_targets(
+            d,
+            *rfid,
+            "",
+            "",
+            af_da.as_str(),
+            0,
+            field_name,
+            &mut visited,
+            &mut targets,
+            &mut has_non_ref,
+            0,
+        )?;
+        if has_non_ref {
+            return Result.Ok(Option.None);
+        }
+    }
+    if targets.is_empty() {
+        return Result.Ok(Option.None);
+    }
+
+    let mut next_num: u32 = meta.next_num;
+    let mut tmp_store = types.CosStore.new();
+    let mut updated_objs = vec.Vec::<writer.IndirectObj>.new();
+    let mut helv_ref_opt: Option<types.ObjRef> = Option.None;
+    let mut zadb_ref_opt: Option<types.ObjRef> = Option.None;
+    let mut need_dr_update = false;
+
+    for t in &targets {
+        let cloned_node_id = doc.clone_cos_obj_shallow(&d.store, d.src_bytes(), &mut tmp_store, t.node_id, 0);
+        if !t.is_btn {
+            let v_id = tmp_store.add_str_vec(ops.encode_pdf_text_string(value));
+            match tmp_store.get_mut(cloned_node_id) {
+                types.CosObj.Dict(es) => { types.entries_set(es, "V", v_id); }
+                _ => { return Result.Ok(Option.None); }
+            }
+            if t.is_widget || !t.kid_refs.is_empty() {
+                let h_ref = ensure_inc_font(
+                    d,
+                    af_id,
+                    &mut tmp_store,
+                    &mut updated_objs,
+                    &mut next_num,
+                    &mut helv_ref_opt,
+                    &mut need_dr_update,
+                    "Helv",
+                    "Helvetica",
+                )?;
+                if t.is_widget {
+                    update_inc_tx_widget(
+                        d,
+                        &mut tmp_store,
+                        &mut updated_objs,
+                        &mut next_num,
+                        t.node_id,
+                        cloned_node_id,
+                        value,
+                        t.eff_da.as_str(),
+                        t.eff_flags,
+                        h_ref,
+                    )?;
+                }
+                for kpair in &t.kid_refs {
+                    let (kref, ksrc_id) = *kpair;
+                    let cloned_kid_id = doc.clone_cos_obj_shallow(&d.store, d.src_bytes(), &mut tmp_store, ksrc_id, 0);
+                    update_inc_tx_widget(
+                        d,
+                        &mut tmp_store,
+                        &mut updated_objs,
+                        &mut next_num,
+                        ksrc_id,
+                        cloned_kid_id,
+                        value,
+                        t.eff_da.as_str(),
+                        t.eff_flags,
+                        h_ref,
+                    )?;
+                    updated_objs.push(writer.IndirectObj.{ obj_ref: kref, id: cloned_kid_id });
+                }
+            }
+        } else {
+            let is_off = value.len() == 0 || value.eq("Off");
+            let state_name = if is_off then "Off" else value;
+            let v_id = tmp_store.add_name(state_name);
+            let as_id = tmp_store.add_name(state_name);
+            match tmp_store.get_mut(cloned_node_id) {
+                types.CosObj.Dict(es) => {
+                    types.entries_set(es, "V", v_id);
+                    if t.is_widget {
+                        types.entries_set(es, "AS", as_id);
+                    }
+                }
+                _ => { return Result.Ok(Option.None); }
+            }
+            if t.is_widget {
+                let mut existing_n_ref_opt: Option<(types.ObjRef, idx.Id<types.ObjSlot>)> = Option.None;
+                let mut existing_n_inline: Option<idx.Id<types.ObjSlot>> = Option.None;
+                let mut has_state = false;
+                let mut has_off = false;
+                match d.store.dict_get(t.node_id, "AP") {
+                    Option.Some(ap_raw) => {
+                        let ap_id = d.resolve_obj_id(ap_raw)?;
+                        match d.store.dict_get(ap_id, "N") {
+                            Option.Some(n_raw) => {
+                                let mut n_id = n_raw;
+                                let mut n_ref_copy_opt: Option<types.ObjRef> = Option.None;
+                                match d.store.get(n_raw) {
+                                    types.CosObj.Ref(nr) => { n_ref_copy_opt = Option.Some(*nr); }
+                                    types.CosObj.Dict(es) => {
+                                        existing_n_inline = Option.Some(n_raw);
+                                        has_state = types.entries_get(es.as_slice(), state_name).is_some();
+                                        has_off = types.entries_get(es.as_slice(), "Off").is_some();
+                                    }
+                                    _ => {}
+                                }
+                                match n_ref_copy_opt {
+                                    Option.Some(nr_copy) => {
+                                        n_id = d.get_object(nr_copy.num)?;
+                                        match d.store.get(n_id) {
+                                            types.CosObj.Dict(es) => {
+                                                existing_n_ref_opt = Option.Some((nr_copy, n_id));
+                                                has_state = types.entries_get(es.as_slice(), state_name).is_some();
+                                                has_off = types.entries_get(es.as_slice(), "Off").is_some();
+                                            }
+                                            _ => {}
+                                        }
+                                    }
+                                    Option.None => {}
+                                }
+                            }
+                            Option.None => {}
+                        }
+                    }
+                    Option.None => {}
+                }
+
+                if !(has_state && has_off) {
+                    let zadb_ref = ensure_inc_font(
+                        d,
+                        af_id,
+                        &mut tmp_store,
+                        &mut updated_objs,
+                        &mut next_num,
+                        &mut zadb_ref_opt,
+                        &mut need_dr_update,
+                        "ZaDb",
+                        "ZapfDingbats",
+                    )?;
+                    let rect = doc_read_rect(d, t.node_id)?;
+                    let (w, h) = rect_dims(rect);
+                    let on_key = if state_name.eq("Off") then "Yes" else state_name;
+                    if existing_n_ref_opt.is_some() {
+                        let (nr, n_src_id) = existing_n_ref_opt.unwrap();
+                        let cloned_n = doc.clone_cos_obj_shallow(&d.store, d.src_bytes(), &mut tmp_store, n_src_id, 0);
+                        let mut add_on: Option<idx.Id<types.ObjSlot>> = Option.None;
+                        let mut add_off: Option<idx.Id<types.ObjSlot>> = Option.None;
+                        if !has_state && !state_name.eq("Off") {
+                            let on_data = build_checkbox_appearance_data(w, h, true);
+                            let on_ref = make_form_xobject(&mut tmp_store, &mut updated_objs, &mut next_num, w, h, "ZaDb", zadb_ref, on_data);
+                            add_on = Option.Some(tmp_store.add_ref(on_ref));
+                        }
+                        if !has_off {
+                            let off_data = build_checkbox_appearance_data(w, h, false);
+                            let off_ref = make_form_xobject(&mut tmp_store, &mut updated_objs, &mut next_num, w, h, "ZaDb", zadb_ref, off_data);
+                            add_off = Option.Some(tmp_store.add_ref(off_ref));
+                        }
+                        match tmp_store.get_mut(cloned_n) {
+                            types.CosObj.Dict(es) => {
+                                match add_on {
+                                    Option.Some(id) => { types.entries_set(es, on_key, id); }
+                                    Option.None => {}
+                                }
+                                match add_off {
+                                    Option.Some(id) => { types.entries_set(es, "Off", id); }
+                                    Option.None => {}
+                                }
+                            }
+                            _ => {}
+                        }
+                        updated_objs.push(writer.IndirectObj.{ obj_ref: nr, id: cloned_n });
+                    } else if existing_n_inline.is_some() {
+                        let mut add_on: Option<idx.Id<types.ObjSlot>> = Option.None;
+                        let mut add_off: Option<idx.Id<types.ObjSlot>> = Option.None;
+                        if !has_state && !state_name.eq("Off") {
+                            let on_data = build_checkbox_appearance_data(w, h, true);
+                            let on_ref = make_form_xobject(&mut tmp_store, &mut updated_objs, &mut next_num, w, h, "ZaDb", zadb_ref, on_data);
+                            add_on = Option.Some(tmp_store.add_ref(on_ref));
+                        }
+                        if !has_off {
+                            let off_data = build_checkbox_appearance_data(w, h, false);
+                            let off_ref = make_form_xobject(&mut tmp_store, &mut updated_objs, &mut next_num, w, h, "ZaDb", zadb_ref, off_data);
+                            add_off = Option.Some(tmp_store.add_ref(off_ref));
+                        }
+                        match tmp_store.dict_get(cloned_node_id, "AP") {
+                            Option.Some(ap_id) => {
+                                match tmp_store.dict_get(ap_id, "N") {
+                                    Option.Some(n_id) => {
+                                        match tmp_store.get_mut(n_id) {
+                                            types.CosObj.Dict(es) => {
+                                                match add_on {
+                                                    Option.Some(id) => { types.entries_set(es, on_key, id); }
+                                                    Option.None => {}
+                                                }
+                                                match add_off {
+                                                    Option.Some(id) => { types.entries_set(es, "Off", id); }
+                                                    Option.None => {}
+                                                }
+                                            }
+                                            _ => {}
+                                        }
+                                    }
+                                    Option.None => {}
+                                }
+                            }
+                            Option.None => {}
+                        }
+                    } else {
+                        let n_dict_id = build_checkbox_ap_n(&mut tmp_store, &mut updated_objs, &mut next_num, rect, on_key, zadb_ref);
+                        let mut ap_dict = vec.Vec::<types.DictEntry>.new();
+                        types.entries_set(&mut ap_dict, "N", n_dict_id);
+                        let ap_id = tmp_store.add_dict(ap_dict);
+                        match tmp_store.get_mut(cloned_node_id) {
+                            types.CosObj.Dict(es) => { types.entries_set(es, "AP", ap_id); }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        }
+        updated_objs.push(writer.IndirectObj.{ obj_ref: t.node_ref, id: cloned_node_id });
+    }
+
+    let mut need_app_true = false;
+    match d.store.dict_get(af_id, "NeedAppearances") {
+        Option.Some(na_raw) => {
+            let na_id = d.resolve_obj_id(na_raw)?;
+            match d.store.get(na_id) {
+                types.CosObj.Bool(b) => { need_app_true = *b; }
+                _ => {}
+            }
+        }
+        Option.None => {}
+    }
+
+    if need_dr_update || !need_app_true {
+        let cloned_af = doc.clone_cos_obj_shallow(&d.store, d.src_bytes(), &mut tmp_store, af_id, 0);
+        let na_id = tmp_store.add_bool(true);
+        let af_dr_raw = d.store.dict_get(af_id, "DR");
+        let new_dr_opt = if need_dr_update
+            then Option.Some(clone_or_reuse_font_subdict(d, &mut tmp_store, af_dr_raw, helv_ref_opt, zadb_ref_opt)?)
+            else Option.None;
+        match tmp_store.get_mut(cloned_af) {
+            types.CosObj.Dict(es) => {
+                types.entries_set(es, "NeedAppearances", na_id);
+                match new_dr_opt {
+                    Option.Some(dr_id) => { types.entries_set(es, "DR", dr_id); }
+                    Option.None => {}
+                }
+            }
+            _ => {}
+        }
+        updated_objs.push(writer.IndirectObj.{ obj_ref: af_ref, id: cloned_af });
+    }
+
+    let res = d.finalize_incremental(meta, &mut tmp_store, updated_objs.as_slice(), next_num)?;
+    return Result.Ok(Option.Some(res));
+}
+
+pub fn fill_form_fields_maybe_pw(
+    pdf_bytes: &[u8],
+    password_opt: Option<&[u8]>,
+    values: &[(string.String, string.String)],
+) -> Result<vec.Vec<u8>, error.PdfError> {
+    let mut copied = ops.copy_all_pages_catalog_maybe_pw(pdf_bytes, password_opt, ops.KEEP_CATALOG_ALL)?;
+    let cat_id = match ops.find_dst_obj_id(copied.objs.as_slice(), copied.cat_ref.num) {
+        Option.Some(id) => id,
+        Option.None => copied.objs[0].id,
+    };
+
+    let mut af_raw = idx.Id::<types.ObjSlot>.none();
+    match copied.store.dict_get(cat_id, "AcroForm") {
+        Option.Some(id) => { af_raw = id; }
+        Option.None => {
+            return Result.Ok(writer.write_pdf(&copied.store, copied.objs.as_slice(), copied.cat_ref, Option.None));
+        }
+    }
+
+    let mut af_id = idx.Id::<types.ObjSlot>.none();
+    match ops.resolve_dst_obj_id(&copied.store, copied.objs.as_slice(), af_raw) {
+        Option.Some(id) => { af_id = id; }
+        Option.None => {
+            return Result.Ok(writer.write_pdf(&copied.store, copied.objs.as_slice(), copied.cat_ref, Option.None));
+        }
+    }
+
+    let need_app_id = copied.store.add_bool(true);
+    match copied.store.get_mut(af_id) {
+        types.CosObj.Dict(es) => {
+            types.entries_set(es, "NeedAppearances", need_app_id);
+        }
+        _ => {}
+    }
+
+    let mut fields_raw = idx.Id::<types.ObjSlot>.none();
+    match copied.store.dict_get(af_id, "Fields") {
+        Option.Some(id) => { fields_raw = id; }
+        Option.None => {
+            return Result.Ok(writer.write_pdf(&copied.store, copied.objs.as_slice(), copied.cat_ref, Option.None));
+        }
+    }
+
+    let mut fields_id = idx.Id::<types.ObjSlot>.none();
+    match ops.resolve_dst_obj_id(&copied.store, copied.objs.as_slice(), fields_raw) {
+        Option.Some(id) => { fields_id = id; }
+        Option.None => {
+            return Result.Ok(writer.write_pdf(&copied.store, copied.objs.as_slice(), copied.cat_ref, Option.None));
+        }
+    }
+
+    let mut root_field_ids = vec.Vec::<idx.Id<types.ObjSlot>>.new();
+    match copied.store.get(fields_id) {
+        types.CosObj.Array(arr) => {
+            root_field_ids.extend_from_slice(arr.as_slice());
+        }
+        _ => {
+            return Result.Ok(writer.write_pdf(&copied.store, copied.objs.as_slice(), copied.cat_ref, Option.None));
+        }
+    }
+
+    let mut af_da = string.String.new();
+    match dst_read_str_opt(&copied.store, copied.objs.as_slice(), af_id, "DA") {
+        Option.Some(s) => { af_da = s; }
+        Option.None => {}
+    }
+
+    let mut helv_ref_opt: Option<types.ObjRef> = Option.None;
+    let mut zadb_ref_opt: Option<types.ObjRef> = Option.None;
+    let mut visited = map.HashMap::<u32, bool>.new();
+    for rfid in &root_field_ids {
+        fill_field_node(
+            &mut copied,
+            af_id,
+            *rfid,
+            "",
+            "",
+            af_da.as_str(),
+            0,
+            values,
+            &mut helv_ref_opt,
+            &mut zadb_ref_opt,
+            &mut visited,
+            0,
+        )?;
+    }
+
+    return Result.Ok(writer.write_pdf(&copied.store, copied.objs.as_slice(), copied.cat_ref, Option.None));
+}
+
+pub fn fill_form_fields(
+    pdf_bytes: &[u8],
+    values: &[(string.String, string.String)],
+) -> Result<vec.Vec<u8>, error.PdfError> {
+    return fill_form_fields_maybe_pw(pdf_bytes, Option.None, values);
+}
+
+// ============================================================================
+// Form field deletion (delete_form_field)
+// ============================================================================
+
+rec fn collect_subtree_obj_nums(
+    store: &types.CosStore,
+    objs: &[writer.IndirectObj],
+    raw_id: idx.Id<types.ObjSlot>,
+    removed_nums: &mut map.HashMap<u32, bool>,
+    visited: &mut map.HashMap<u32, bool>,
+    depth: u32,
+) {
+    if depth > 128 {
+        return;
+    }
+    match store.get(raw_id) {
+        types.CosObj.Ref(r) => {
+            if visited.contains_key(&r.num) {
+                return;
+            }
+            let _ = visited.insert(r.num, true);
+            let _ = removed_nums.insert(r.num, true);
+        }
+        _ => {}
+    }
+    let mut node_id = idx.Id::<types.ObjSlot>.none();
+    match ops.resolve_dst_obj_id(store, objs, raw_id) {
+        Option.Some(id) => { node_id = id; }
+        Option.None => { return; }
+    }
+    let mut kid_ids = vec.Vec::<idx.Id<types.ObjSlot>>.new();
+    match store.dict_get(node_id, "Kids") {
+        Option.Some(kids_raw) => {
+            match ops.resolve_dst_obj_id(store, objs, kids_raw) {
+                Option.Some(kids_id) => {
+                    match store.get(kids_id) {
+                        types.CosObj.Array(arr) => {
+                            kid_ids.extend_from_slice(arr.as_slice());
+                        }
+                        _ => {}
+                    }
+                }
+                Option.None => {}
+            }
+        }
+        Option.None => {}
+    }
+    for kid_id in &kid_ids {
+        collect_subtree_obj_nums(store, objs, *kid_id, removed_nums, visited, depth + 1);
+    }
+}
+
+rec fn filter_field_array(
+    copied: &mut ops.CopiedPdf,
+    arr_items: &[idx.Id<types.ObjSlot>],
+    parent_name: &str,
+    target_name: &str,
+    removed_nums: &mut map.HashMap<u32, bool>,
+    visited: &mut map.HashMap<u32, bool>,
+    removed_count: &mut usize,
+    depth: u32,
+) -> Result<vec.Vec<idx.Id<types.ObjSlot>>, error.PdfError> {
+    if depth > 128 {
+        return Result.Err(error.PdfError.RecursionLimit);
+    }
+    let mut kept = vec.Vec::<idx.Id<types.ObjSlot>>.with_capacity(arr_items.len());
+    for item in arr_items {
+        let raw_id = *item;
+        match copied.store.get(raw_id) {
+            types.CosObj.Ref(r) => {
+                if visited.contains_key(&r.num) {
+                    return Result.Err(error.PdfError.RecursionLimit);
+                }
+                let _ = visited.insert(r.num, true);
+            }
+            _ => {}
+        }
+
+        let mut node_id = idx.Id::<types.ObjSlot>.none();
+        let mut has_node = false;
+        match ops.resolve_dst_obj_id(&copied.store, copied.objs.as_slice(), raw_id) {
+            Option.Some(id) => {
+                node_id = id;
+                has_node = true;
+            }
+            Option.None => {}
+        }
+        if !has_node {
+            kept.push(raw_id);
+            continue;
+        }
+        if !copied.store.is_dict(node_id) {
+            kept.push(raw_id);
+            continue;
+        }
+
+        let partial = match dst_read_str_opt(&copied.store, copied.objs.as_slice(), node_id, "T") {
+            Option.Some(s) => s,
+            Option.None => string.String.new(),
+        };
+        let qual_name = join_field_name(parent_name, partial.as_str());
+        let matches_full = qual_name.len() > 0 && qual_name.as_str().eq(target_name);
+        let matches_leaf = partial.len() > 0 && partial.as_str().eq(target_name);
+
+        if matches_full || matches_leaf {
+            *removed_count = *removed_count + 1;
+            let mut sub_vis = map.HashMap::<u32, bool>.new();
+            collect_subtree_obj_nums(&copied.store, copied.objs.as_slice(), raw_id, removed_nums, &mut sub_vis, 0);
+            continue;
+        }
+
+        let mut kid_ids = vec.Vec::<idx.Id<types.ObjSlot>>.new();
+        match copied.store.dict_get(node_id, "Kids") {
+            Option.Some(kids_raw) => {
+                match ops.resolve_dst_obj_id(&copied.store, copied.objs.as_slice(), kids_raw) {
+                    Option.Some(kids_id) => {
+                        match copied.store.get(kids_id) {
+                            types.CosObj.Array(arr) => {
+                                kid_ids.extend_from_slice(arr.as_slice());
+                            }
+                            _ => {}
+                        }
+                    }
+                    Option.None => {}
+                }
+            }
+            Option.None => {}
+        }
+
+        if !kid_ids.is_empty() {
+            let before = *removed_count;
+            let kept_kids = filter_field_array(
+                copied,
+                kid_ids.as_slice(),
+                qual_name.as_str(),
+                target_name,
+                removed_nums,
+                visited,
+                removed_count,
+                depth + 1,
+            )?;
+            if *removed_count > before {
+                if kept_kids.is_empty()
+                    && copied.store.dict_get(node_id, "Subtype").is_none()
+                    && copied.store.dict_get(node_id, "Rect").is_none() {
+                    continue;
+                }
+                let new_kids_id = copied.store.add_array(kept_kids);
+                match copied.store.get_mut(node_id) {
+                    types.CosObj.Dict(es) => {
+                        types.entries_set(es, "Kids", new_kids_id);
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        kept.push(raw_id);
+    }
+    return Result.Ok(kept);
+}
+
+pub fn delete_form_field_maybe_pw(
+    pdf_bytes: &[u8],
+    pw_opt: Option<&[u8]>,
+    field_name: &str,
+) -> Result<vec.Vec<u8>, error.PdfError> {
+    if field_name.len() == 0 {
+        return Result.Err(error.PdfError.ObjectNotFound);
+    }
+    let mut copied = ops.copy_all_pages_full_maybe_pw(pdf_bytes, pw_opt)?;
+    let cat_id = match ops.find_dst_obj_id(copied.objs.as_slice(), copied.cat_ref.num) {
+        Option.Some(id) => id,
+        Option.None => copied.objs[0].id,
+    };
+
+    let af_raw = copied.store.dict_get(cat_id, "AcroForm").ok_or(error.PdfError.ObjectNotFound)?;
+    let af_id = ops.resolve_dst_obj_id(&copied.store, copied.objs.as_slice(), af_raw).ok_or(error.PdfError.ObjectNotFound)?;
+    let fields_raw = copied.store.dict_get(af_id, "Fields").ok_or(error.PdfError.ObjectNotFound)?;
+    let fields_id = ops.resolve_dst_obj_id(&copied.store, copied.objs.as_slice(), fields_raw).ok_or(error.PdfError.ObjectNotFound)?;
+
+    let root_fields: vec.Vec<idx.Id<types.ObjSlot>>;
+    match copied.store.get(fields_id) {
+        types.CosObj.Array(arr) => {
+            root_fields = vec.Vec.from_slice(arr.as_slice());
+        }
+        _ => {
+            return Result.Err(error.PdfError.ObjectNotFound);
+        }
+    }
+
+    let mut removed_nums = map.HashMap::<u32, bool>.new();
+    let mut visited = map.HashMap::<u32, bool>.new();
+    let mut removed_count: usize = 0;
+    let kept_roots = filter_field_array(
+        &mut copied,
+        root_fields.as_slice(),
+        "",
+        field_name,
+        &mut removed_nums,
+        &mut visited,
+        &mut removed_count,
+        0,
+    )?;
+
+    if removed_count == 0 {
+        return Result.Err(error.PdfError.ObjectNotFound);
+    }
+
+    let new_fields_id = copied.store.add_array(kept_roots);
+    match copied.store.get_mut(af_id) {
+        types.CosObj.Dict(es) => {
+            types.entries_set(es, "Fields", new_fields_id);
+        }
+        _ => {}
+    }
+
+    for pi in 0..copied.page_ids.len() {
+        let page_id = copied.page_ids[pi];
+        match copied.store.dict_get(page_id, "Annots") {
+            Option.Some(ann_raw) => {
+                match ops.resolve_dst_obj_id(&copied.store, copied.objs.as_slice(), ann_raw) {
+                    Option.Some(ann_id) => {
+                        let mut filtered = vec.Vec::<idx.Id<types.ObjSlot>>.new();
+                        let mut changed = false;
+                        match copied.store.get(ann_id) {
+                            types.CosObj.Array(arr) => {
+                                for item in arr {
+                                    let mut drop = false;
+                                    match copied.store.get(*item) {
+                                        types.CosObj.Ref(ar) => {
+                                            if removed_nums.contains_key(&ar.num) {
+                                                drop = true;
+                                                changed = true;
+                                            }
+                                        }
+                                        _ => {}
+                                    }
+                                    if !drop {
+                                        filtered.push(*item);
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                        if changed {
+                            match copied.store.get_mut(ann_id) {
+                                types.CosObj.Array(arr) => {
+                                    *arr = filtered;
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    Option.None => {}
+                }
+            }
+            Option.None => {}
+        }
+    }
+
+    return Result.Ok(writer.write_pdf(&copied.store, copied.objs.as_slice(), copied.cat_ref, copied.info_ref));
+}
+
+pub fn delete_form_field(pdf_bytes: &[u8], field_name: &str) -> Result<vec.Vec<u8>, error.PdfError> {
+    return delete_form_field_maybe_pw(pdf_bytes, Option.None, field_name);
+}
+
+// ============================================================================
+// Unit tests
+// ============================================================================
+
+fn build_blank_two_page_pdf() -> vec.Vec<u8> {
+    let mut s = types.CosStore.new();
+    let r_cat = types.ObjRef.{ num: 1, gen: 0 };
+    let r_pages = types.ObjRef.{ num: 2, gen: 0 };
+    let r_p0 = types.ObjRef.{ num: 3, gen: 0 };
+    let r_p1 = types.ObjRef.{ num: 4, gen: 0 };
+
+    let mut d_cat = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut d_cat, "Type", s.add_name("Catalog"));
+    types.entries_set(&mut d_cat, "Pages", s.add_ref(r_pages));
+
+    let mbox = vec.Vec.from_slice(&[s.add_int(0), s.add_int(0), s.add_int(612), s.add_int(792)]);
+    let mbox_id = s.add_array(mbox);
+
+    let mut kids = vec.Vec::<idx.Id<types.ObjSlot>>.new();
+    kids.push(s.add_ref(r_p0));
+    kids.push(s.add_ref(r_p1));
+
+    let mut d_pages = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut d_pages, "Type", s.add_name("Pages"));
+    types.entries_set(&mut d_pages, "Kids", s.add_array(kids));
+    types.entries_set(&mut d_pages, "Count", s.add_int(2));
+    types.entries_set(&mut d_pages, "MediaBox", mbox_id);
+
+    let mut d_p0 = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut d_p0, "Type", s.add_name("Page"));
+    types.entries_set(&mut d_p0, "Parent", s.add_ref(r_pages));
+
+    let mut d_p1 = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut d_p1, "Type", s.add_name("Page"));
+    types.entries_set(&mut d_p1, "Parent", s.add_ref(r_pages));
+
+    let mut objs = vec.Vec::<writer.IndirectObj>.new();
+    objs.push(writer.IndirectObj.{ obj_ref: r_cat, id: s.add_dict(d_cat) });
+    objs.push(writer.IndirectObj.{ obj_ref: r_pages, id: s.add_dict(d_pages) });
+    objs.push(writer.IndirectObj.{ obj_ref: r_p0, id: s.add_dict(d_p0) });
+    objs.push(writer.IndirectObj.{ obj_ref: r_p1, id: s.add_dict(d_p1) });
+
+    return writer.write_pdf(&s, objs.as_slice(), r_cat, Option.None);
+}
+
+fn assert_rect_eq(a: ops.Rect, b: ops.Rect, msg: &str) {
+    debug.assert(
+        a.llx == b.llx && a.lly == b.lly && a.urx == b.urx && a.ury == b.ury,
+        msg,
+    );
+}
+
+test fn form_roundtrip_and_oob() {
+    let base_pdf = build_blank_two_page_pdf();
+
+    // Empty fields -> no AcroForm added
+    let empty_fields: [FormField; 0] = [];
+    let no_form = add_form_fields(base_pdf.as_slice(), &empty_fields).unwrap();
+    debug.assert(read_form_fields(no_form.as_slice()).unwrap().is_empty(), "no fields");
+
+    // Out-of-bounds page_index -> ObjectNotFound
+    let bad_field = text_field("oob", 2, ops.Rect.{ llx: 10.0, lly: 10.0, urx: 100.0, ury: 30.0 }, "x");
+    let bad_arr: [FormField; 1] = [bad_field];
+    match add_form_fields(base_pdf.as_slice(), &bad_arr) {
+        Result.Err(error.PdfError.ObjectNotFound) => {}
+        _ => { debug.assert(false, "expected ObjectNotFound for OOB page_index"); }
+    }
+
+    let r_name = ops.Rect.{ llx: 72.0, lly: 700.0, urx: 272.0, ury: 720.0 };
+    let r_agree = ops.Rect.{ llx: 72.0, lly: 660.0, urx: 86.0, ury: 674.0 };
+    let r_news = ops.Rect.{ llx: 72.0, lly: 630.0, urx: 86.0, ury: 644.0 };
+    let r_country = ops.Rect.{ llx: 72.0, lly: 580.0, urx: 220.0, ury: 600.0 };
+
+    let mut f_name = text_field("full_name", 0, r_name, "Alice — Café");
+    f_name.flags = FIELD_REQUIRED | FIELD_MULTILINE;
+    f_name.font_size = 14.0;
+
+    let f_agree = checkbox_field("agree", 0, r_agree, true);
+    let f_news = checkbox_field("newsletter", 1, r_news, false);
+
+    let mut opts = vec.Vec::<string.String>.new();
+    opts.push(string.String.from_str("US"));
+    opts.push(string.String.from_str("CA"));
+    opts.push(string.String.from_str("UK"));
+    let f_country = choice_field("country", 1, r_country, opts.as_slice(), "CA");
+
+    let mut fields = vec.Vec::<FormField>.new();
+    fields.push(f_name);
+    fields.push(f_agree);
+    fields.push(f_news);
+    fields.push(f_country);
+
+    let pdf_with_form = add_form_fields(base_pdf.as_slice(), fields.as_slice()).unwrap();
+
+    // Verify COS AcroForm structure
+    let mut d = doc.open(vec.Vec.from_slice(pdf_with_form.as_slice())).unwrap();
+    let cat_id = d.get_object(d.trailer_ref("Root").unwrap().num).unwrap();
+    let af_ref = d.store.dict_get_ref(cat_id, "AcroForm").unwrap();
+    let af_id = d.get_object(af_ref.num).unwrap();
+    match d.store.get(d.store.dict_get(af_id, "NeedAppearances").unwrap()) {
+        types.CosObj.Bool(b) => { debug.assert(*b, "NeedAppearances true"); }
+        _ => { debug.assert(false, "expected Bool NeedAppearances"); }
+    }
+    let dr_raw = d.store.dict_get(af_id, "DR").unwrap();
+    let dr_id = d.resolve_obj_id(dr_raw).unwrap();
+    let font_raw = d.store.dict_get(dr_id, "Font").unwrap();
+    let font_id = d.resolve_obj_id(font_raw).unwrap();
+    debug.assert(d.store.dict_get(font_id, "Helv").is_some(), "/Helv in /DR /Font");
+    debug.assert(d.store.dict_get(font_id, "ZaDb").is_some(), "/ZaDb in /DR /Font");
+
+    // Roundtrip read_form_fields
+    let got = read_form_fields(pdf_with_form.as_slice()).unwrap();
+    debug.assert(got.len() == 4, "4 fields roundtrip");
+
+    debug.assert(got[0].name.as_str().eq("full_name"), "name 0");
+    debug.assert(got[0].page_index == 0, "page 0");
+    assert_rect_eq(got[0].rect, r_name, "rect 0");
+    match &got[0].kind {
+        FieldKind.Text => {}
+        _ => { debug.assert(false, "expected Text"); }
+    }
+    debug.assert(got[0].value.as_str().eq("Alice — Café"), "value 0");
+    debug.assert(got[0].default_value.as_str().eq("Alice — Café"), "default 0");
+    debug.assert(got[0].flags == (FIELD_REQUIRED | FIELD_MULTILINE), "flags 0");
+    debug.assert(got[0].font_size == 14.0, "font_size 0");
+
+    debug.assert(got[1].name.as_str().eq("agree"), "name 1");
+    debug.assert(got[1].page_index == 0, "page 1");
+    assert_rect_eq(got[1].rect, r_agree, "rect 1");
+    match &got[1].kind {
+        FieldKind.Checkbox => {}
+        _ => { debug.assert(false, "expected Checkbox 1"); }
+    }
+    debug.assert(got[1].value.as_str().eq("Yes"), "checked value");
+
+    debug.assert(got[2].name.as_str().eq("newsletter"), "name 2");
+    debug.assert(got[2].page_index == 1, "page 2");
+    match &got[2].kind {
+        FieldKind.Checkbox => {}
+        _ => { debug.assert(false, "expected Checkbox 2"); }
+    }
+    debug.assert(got[2].value.as_str().eq("Off"), "unchecked value");
+
+    debug.assert(got[3].name.as_str().eq("country"), "name 3");
+    debug.assert(got[3].page_index == 1, "page 3");
+    debug.assert(got[3].flags == FIELD_COMBO, "flags 3");
+    debug.assert(got[3].value.as_str().eq("CA"), "choice value");
+    match &got[3].kind {
+        FieldKind.Choice(read_opts) => {
+            debug.assert(read_opts.len() == 3, "3 choice options");
+            debug.assert(read_opts[0].as_str().eq("US"), "opt 0");
+            debug.assert(read_opts[1].as_str().eq("CA"), "opt 1");
+            debug.assert(read_opts[2].as_str().eq("UK"), "opt 2");
+        }
+        _ => { debug.assert(false, "expected Choice"); }
+    }
+
+    // Adding an extra field preserves existing fields
+    let extra = text_field("notes", 1, ops.Rect.{ llx: 72.0, lly: 500.0, urx: 300.0, ury: 520.0 }, "keep me");
+    let extra_arr: [FormField; 1] = [extra];
+    let appended = add_form_fields(pdf_with_form.as_slice(), &extra_arr).unwrap();
+    let got_appended = read_form_fields(appended.as_slice()).unwrap();
+    debug.assert(got_appended.len() == 5, "5 fields after append");
+    debug.assert(got_appended[4].name.as_str().eq("notes"), "appended field name");
+}
+
+test fn form_fill_updates_and_preserves() {
+    let base_pdf = build_blank_two_page_pdf();
+    let r0 = ops.Rect.{ llx: 72.0, lly: 700.0, urx: 272.0, ury: 720.0 };
+    let r1 = ops.Rect.{ llx: 72.0, lly: 660.0, urx: 86.0, ury: 674.0 };
+    let r2 = ops.Rect.{ llx: 72.0, lly: 630.0, urx: 86.0, ury: 644.0 };
+    let r3 = ops.Rect.{ llx: 72.0, lly: 580.0, urx: 220.0, ury: 600.0 };
+    let r4 = ops.Rect.{ llx: 72.0, lly: 540.0, urx: 220.0, ury: 560.0 };
+
+    let mut opts = vec.Vec::<string.String>.new();
+    opts.push(string.String.from_str("US"));
+    opts.push(string.String.from_str("CA"));
+    opts.push(string.String.from_str("UK"));
+
+    let mut fields = vec.Vec::<FormField>.new();
+    fields.push(text_field("full_name", 0, r0, "Alice"));
+    fields.push(checkbox_field("agree", 0, r1, true));
+    fields.push(checkbox_field("newsletter", 1, r2, false));
+    fields.push(choice_field("country", 1, r3, opts.as_slice(), "CA"));
+    fields.push(text_field("untouched", 0, r4, "original"));
+
+    let form_pdf = add_form_fields(base_pdf.as_slice(), fields.as_slice()).unwrap();
+
+    let mut updates = vec.Vec::<(string.String, string.String)>.new();
+    updates.push((string.String.from_str("full_name"), string.String.from_str("Bob")));
+    updates.push((string.String.from_str("agree"), string.String.from_str("Off")));
+    updates.push((string.String.from_str("newsletter"), string.String.from_str("Yes")));
+    updates.push((string.String.from_str("country"), string.String.from_str("UK")));
+
+    let filled = fill_form_fields(form_pdf.as_slice(), updates.as_slice()).unwrap();
+    let got = read_form_fields(filled.as_slice()).unwrap();
+    debug.assert(got.len() == 5, "5 fields remain");
+    debug.assert(got[0].value.as_str().eq("Bob"), "full_name updated");
+    debug.assert(got[1].value.as_str().eq("Off"), "agree unchecked");
+    debug.assert(got[2].value.as_str().eq("Yes"), "newsletter checked");
+    debug.assert(got[3].value.as_str().eq("UK"), "country updated");
+    debug.assert(got[4].value.as_str().eq("original"), "untouched preserved");
+
+    // Verify regenerated /AP /N on updated Tx/Ch and /AS updated on Btn
+    let mut d = doc.open(filled).unwrap();
+    let cat_id = d.get_object(d.trailer_ref("Root").unwrap().num).unwrap();
+    let af_raw = d.store.dict_get(cat_id, "AcroForm").unwrap();
+    let af_id = d.resolve_obj_id(af_raw).unwrap();
+    match d.store.get(d.store.dict_get(af_id, "NeedAppearances").unwrap()) {
+        types.CosObj.Bool(b) => { debug.assert(*b, "NeedAppearances true after fill"); }
+        _ => { debug.assert(false, "expected NeedAppearances bool"); }
+    }
+    let fields_raw = d.store.dict_get(af_id, "Fields").unwrap();
+    let fields_id = d.resolve_obj_id(fields_raw).unwrap();
+    let mut f_refs = vec.Vec::<idx.Id<types.ObjSlot>>.new();
+    match d.store.get(fields_id) {
+        types.CosObj.Array(arr) => {
+            f_refs.extend_from_slice(arr.as_slice());
+        }
+        _ => {}
+    }
+    let f0_id = d.resolve_obj_id(f_refs[0]).unwrap();
+    let f0_ap_raw = d.store.dict_get(f0_id, "AP").unwrap();
+    let f0_ap = d.resolve_obj_id(f0_ap_raw).unwrap();
+    let f0_n_raw = d.store.dict_get(f0_ap, "N").unwrap();
+    let f0_n = d.resolve_obj_id(f0_n_raw).unwrap();
+    let f0_ap_bytes = d.decode_stream(f0_n).unwrap();
+    debug.assert(f0_ap_bytes.as_slice().contains(mem.str_bytes("(Bob)")), "regenerated /AP /N on updated Tx has new value");
+    let f1_id = d.resolve_obj_id(f_refs[1]).unwrap();
+    debug.assert(d.store.dict_get_name(f1_id, "AS").unwrap().eq("Off"), "agree /AS is /Off");
+    let f2_id = d.resolve_obj_id(f_refs[2]).unwrap();
+    debug.assert(d.store.dict_get_name(f2_id, "AS").unwrap().eq("Yes"), "newsletter /AS is /Yes");
+    let f3_id = d.resolve_obj_id(f_refs[3]).unwrap();
+    let f3_ap_raw = d.store.dict_get(f3_id, "AP").unwrap();
+    let f3_ap = d.resolve_obj_id(f3_ap_raw).unwrap();
+    let f3_n_raw = d.store.dict_get(f3_ap, "N").unwrap();
+    let f3_n = d.resolve_obj_id(f3_n_raw).unwrap();
+    let f3_ap_bytes = d.decode_stream(f3_n).unwrap();
+    debug.assert(f3_ap_bytes.as_slice().contains(mem.str_bytes("(UK)")), "regenerated /AP /N on updated Ch has new value");
+    let f4_id = d.resolve_obj_id(f_refs[4]).unwrap();
+    debug.assert(d.store.dict_get(f4_id, "AP").is_some(), "untouched field keeps /AP");
+}
+
+test fn form_read_and_fill_hierarchical_kids() {
+    let mut s = types.CosStore.new();
+    let r_cat = types.ObjRef.{ num: 1, gen: 0 };
+    let r_pages = types.ObjRef.{ num: 2, gen: 0 };
+    let r_p0 = types.ObjRef.{ num: 3, gen: 0 };
+    let r_af = types.ObjRef.{ num: 4, gen: 0 };
+    let r_person = types.ObjRef.{ num: 5, gen: 0 };
+    let r_first = types.ObjRef.{ num: 6, gen: 0 };
+    let r_last = types.ObjRef.{ num: 7, gen: 0 };
+    let r_lang = types.ObjRef.{ num: 8, gen: 0 };
+
+    let mut d_cat = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut d_cat, "Type", s.add_name("Catalog"));
+    types.entries_set(&mut d_cat, "Pages", s.add_ref(r_pages));
+    types.entries_set(&mut d_cat, "AcroForm", s.add_ref(r_af));
+
+    let mut pkids = vec.Vec::<idx.Id<types.ObjSlot>>.new();
+    pkids.push(s.add_ref(r_p0));
+    let mut d_pages = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut d_pages, "Type", s.add_name("Pages"));
+    types.entries_set(&mut d_pages, "Kids", s.add_array(pkids));
+    types.entries_set(&mut d_pages, "Count", s.add_int(1));
+
+    let annots = vec.Vec.from_slice(&[s.add_ref(r_first), s.add_ref(r_last), s.add_ref(r_lang)]);
+    let mut d_p0 = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut d_p0, "Type", s.add_name("Page"));
+    types.entries_set(&mut d_p0, "Parent", s.add_ref(r_pages));
+    types.entries_set(&mut d_p0, "Annots", s.add_array(annots));
+
+    let mut af_fields = vec.Vec::<idx.Id<types.ObjSlot>>.new();
+    af_fields.push(s.add_ref(r_person));
+    af_fields.push(s.add_ref(r_lang));
+    let mut d_af = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut d_af, "Fields", s.add_array(af_fields));
+    types.entries_set(&mut d_af, "DA", s.add_str(mem.str_bytes("/Helv 11 Tf 0 g")));
+
+    // Parent field "person" provides inherited /FT /Tx and /Ff FIELD_READ_ONLY
+    let mut person_kids = vec.Vec::<idx.Id<types.ObjSlot>>.new();
+    person_kids.push(s.add_ref(r_first));
+    person_kids.push(s.add_ref(r_last));
+    let mut d_person = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut d_person, "T", s.add_str(mem.str_bytes("person")));
+    types.entries_set(&mut d_person, "FT", s.add_name("Tx"));
+    types.entries_set(&mut d_person, "Ff", s.add_int(FIELD_READ_ONLY as i64));
+    types.entries_set(&mut d_person, "Kids", s.add_array(person_kids));
+
+    let mut d_first = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut d_first, "Subtype", s.add_name("Widget"));
+    types.entries_set(&mut d_first, "T", s.add_str(mem.str_bytes("first")));
+    types.entries_set(&mut d_first, "V", s.add_str(mem.str_bytes("Ada")));
+    types.entries_set(&mut d_first, "Rect", ops.make_rect_array(&mut s, ops.Rect.{ llx: 10.0, lly: 10.0, urx: 110.0, ury: 30.0 }));
+    types.entries_set(&mut d_first, "P", s.add_ref(r_p0));
+
+    let mut d_last = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut d_last, "Subtype", s.add_name("Widget"));
+    types.entries_set(&mut d_last, "T", s.add_str(mem.str_bytes("last")));
+    types.entries_set(&mut d_last, "V", s.add_str(mem.str_bytes("Lovelace")));
+    types.entries_set(&mut d_last, "Rect", ops.make_rect_array(&mut s, ops.Rect.{ llx: 10.0, lly: 40.0, urx: 110.0, ury: 60.0 }));
+
+    // Choice field with 2-element /Opt pairs
+    let mut pair1 = vec.Vec::<idx.Id<types.ObjSlot>>.new();
+    pair1.push(s.add_str(mem.str_bytes("en")));
+    pair1.push(s.add_str(mem.str_bytes("English")));
+    let mut pair2 = vec.Vec::<idx.Id<types.ObjSlot>>.new();
+    pair2.push(s.add_str(mem.str_bytes("de")));
+    pair2.push(s.add_str(mem.str_bytes("Deutsch")));
+    let mut lang_opts = vec.Vec::<idx.Id<types.ObjSlot>>.new();
+    lang_opts.push(s.add_array(pair1));
+    lang_opts.push(s.add_array(pair2));
+
+    let mut d_lang = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut d_lang, "Subtype", s.add_name("Widget"));
+    types.entries_set(&mut d_lang, "T", s.add_str(mem.str_bytes("lang")));
+    types.entries_set(&mut d_lang, "FT", s.add_name("Ch"));
+    types.entries_set(&mut d_lang, "Opt", s.add_array(lang_opts));
+    types.entries_set(&mut d_lang, "V", s.add_str(mem.str_bytes("de")));
+    types.entries_set(&mut d_lang, "Rect", ops.make_rect_array(&mut s, ops.Rect.{ llx: 10.0, lly: 80.0, urx: 110.0, ury: 100.0 }));
+    types.entries_set(&mut d_lang, "P", s.add_ref(r_p0));
+
+    let mut objs = vec.Vec::<writer.IndirectObj>.new();
+    objs.push(writer.IndirectObj.{ obj_ref: r_cat, id: s.add_dict(d_cat) });
+    objs.push(writer.IndirectObj.{ obj_ref: r_pages, id: s.add_dict(d_pages) });
+    objs.push(writer.IndirectObj.{ obj_ref: r_p0, id: s.add_dict(d_p0) });
+    objs.push(writer.IndirectObj.{ obj_ref: r_af, id: s.add_dict(d_af) });
+    objs.push(writer.IndirectObj.{ obj_ref: r_person, id: s.add_dict(d_person) });
+    objs.push(writer.IndirectObj.{ obj_ref: r_first, id: s.add_dict(d_first) });
+    objs.push(writer.IndirectObj.{ obj_ref: r_last, id: s.add_dict(d_last) });
+    objs.push(writer.IndirectObj.{ obj_ref: r_lang, id: s.add_dict(d_lang) });
+
+    let pdf = writer.write_pdf(&s, objs.as_slice(), r_cat, Option.None);
+    let got = read_form_fields(pdf.as_slice()).unwrap();
+    debug.assert(got.len() == 3, "3 leaf fields");
+
+    debug.assert(got[0].name.as_str().eq("person.first"), "person.first");
+    debug.assert(got[0].value.as_str().eq("Ada"), "Ada");
+    debug.assert(got[0].flags == FIELD_READ_ONLY, "inherited flags on first");
+    debug.assert(got[0].font_size == 11.0, "inherited DA font size 11");
+    debug.assert(got[0].page_index == 0, "page 0 via /P");
+
+    debug.assert(got[1].name.as_str().eq("person.last"), "person.last");
+    debug.assert(got[1].value.as_str().eq("Lovelace"), "Lovelace");
+    debug.assert(got[1].flags == FIELD_READ_ONLY, "inherited flags on last");
+    debug.assert(got[1].page_index == 0, "page 0 fallback via /Annots");
+
+    debug.assert(got[2].name.as_str().eq("lang"), "lang");
+    debug.assert(got[2].value.as_str().eq("de"), "lang value de");
+    match &got[2].kind {
+        FieldKind.Choice(lopts) => {
+            debug.assert(lopts.len() == 2, "2 opt pairs");
+            debug.assert(lopts[0].as_str().eq("en"), "opt pair 0");
+            debug.assert(lopts[1].as_str().eq("de"), "opt pair 1");
+        }
+        _ => { debug.assert(false, "expected Choice for lang"); }
+    }
+
+    // Fill nested dotted name
+    let mut updates = vec.Vec::<(string.String, string.String)>.new();
+    updates.push((string.String.from_str("person.first"), string.String.from_str("Grace")));
+    let filled = fill_form_fields(pdf.as_slice(), updates.as_slice()).unwrap();
+    let got2 = read_form_fields(filled.as_slice()).unwrap();
+    debug.assert(got2[0].value.as_str().eq("Grace"), "person.first updated");
+    debug.assert(got2[1].value.as_str().eq("Lovelace"), "person.last unchanged");
+
+    // Verify inherited DA font size (11) used in regenerated /AP /N on person.first
+    let mut d2 = doc.open(filled).unwrap();
+    let cat2 = d2.get_object(d2.trailer_ref("Root").unwrap().num).unwrap();
+    let af2_raw = d2.store.dict_get(cat2, "AcroForm").unwrap();
+    let af2 = d2.resolve_obj_id(af2_raw).unwrap();
+    let flds2_raw = d2.store.dict_get(af2, "Fields").unwrap();
+    let flds2 = d2.resolve_obj_id(flds2_raw).unwrap();
+    let mut p_ref_id = idx.Id::<types.ObjSlot>.none();
+    match d2.store.get(flds2) {
+        types.CosObj.Array(arr) => { p_ref_id = arr[0]; }
+        _ => {}
+    }
+    let person_id = d2.resolve_obj_id(p_ref_id).unwrap();
+    let pkids_raw = d2.store.dict_get(person_id, "Kids").unwrap();
+    let pkids_id = d2.resolve_obj_id(pkids_raw).unwrap();
+    let mut first_ref_id = idx.Id::<types.ObjSlot>.none();
+    match d2.store.get(pkids_id) {
+        types.CosObj.Array(arr) => { first_ref_id = arr[0]; }
+        _ => {}
+    }
+    let first_id = d2.resolve_obj_id(first_ref_id).unwrap();
+    let first_ap_raw = d2.store.dict_get(first_id, "AP").unwrap();
+    let first_ap = d2.resolve_obj_id(first_ap_raw).unwrap();
+    let first_n_raw = d2.store.dict_get(first_ap, "N").unwrap();
+    let first_n = d2.resolve_obj_id(first_n_raw).unwrap();
+    let first_stream = d2.decode_stream(first_n).unwrap();
+    debug.assert(first_stream.as_slice().contains(mem.str_bytes("/Helv 11")), "inherited DA font size 11 in regenerated /AP /N");
+    debug.assert(first_stream.as_slice().contains(mem.str_bytes("(Grace)")), "new value in regenerated /AP /N");
+}
+
+test fn form_fill_regenerates_multiline_and_kid_ap_n() {
+    let base_pdf = build_blank_two_page_pdf();
+    let mut multi = text_field(
+        "bio",
+        0,
+        ops.Rect.{ llx: 50.0, lly: 500.0, urx: 150.0, ury: 600.0 },
+        "old",
+    );
+    multi.flags = FIELD_MULTILINE;
+    multi.font_size = 10.0;
+    let fields: [FormField; 1] = [multi];
+    let pdf1 = add_form_fields(base_pdf.as_slice(), &fields).unwrap();
+
+    // Fill with explicit newline and a long line that must wrap inside width=100 (avail=96, char_w=5.2 -> ~18 chars/line)
+    let mut updates = vec.Vec::<(string.String, string.String)>.new();
+    updates.push((
+        string.String.from_str("bio"),
+        string.String.from_str("Line one\nThis second line is quite long and wraps"),
+    ));
+    let filled = fill_form_fields(pdf1.as_slice(), updates.as_slice()).unwrap();
+
+    let mut d = doc.open(filled).unwrap();
+    let cat_id = d.get_object(d.trailer_ref("Root").unwrap().num).unwrap();
+    let af_raw = d.store.dict_get(cat_id, "AcroForm").unwrap();
+    let af_id = d.resolve_obj_id(af_raw).unwrap();
+    let flds_raw = d.store.dict_get(af_id, "Fields").unwrap();
+    let flds_id = d.resolve_obj_id(flds_raw).unwrap();
+    let mut w_raw = idx.Id::<types.ObjSlot>.none();
+    match d.store.get(flds_id) {
+        types.CosObj.Array(arr) => { w_raw = arr[0]; }
+        _ => {}
+    }
+    let w_id = d.resolve_obj_id(w_raw).unwrap();
+    let ap_raw = d.store.dict_get(w_id, "AP").unwrap();
+    let ap_id = d.resolve_obj_id(ap_raw).unwrap();
+    let n_raw = d.store.dict_get(ap_id, "N").unwrap();
+    let n_id = d.resolve_obj_id(n_raw).unwrap();
+    debug.assert(d.store.dict_get_name(n_id, "Subtype").unwrap().eq("Form"), "/AP /N is Form XObject");
+
+    let ap_bytes = d.decode_stream(n_id).unwrap();
+    debug.assert(ap_bytes.as_slice().contains(mem.str_bytes("/Helv 10.0 Tf")), "uses field font size 10");
+    debug.assert(ap_bytes.as_slice().contains(mem.str_bytes("(Line one)")), "first line present");
+    debug.assert(ap_bytes.as_slice().contains(mem.str_bytes("-12.0 Td")), "leading 10 * 1.2 = 12 downwards");
+    debug.assert(ap_bytes.as_slice().contains(mem.str_bytes("(This second line)")), "wrapped second line");
+    debug.assert(ap_bytes.as_slice().contains(mem.str_bytes("(wraps)")), "wrapped tail word");
+
+    // Also test parent field with widget /Kids (no /T on child widgets)
+    let mut s = types.CosStore.new();
+    let r_cat = types.ObjRef.{ num: 1, gen: 0 };
+    let r_pages = types.ObjRef.{ num: 2, gen: 0 };
+    let r_p0 = types.ObjRef.{ num: 3, gen: 0 };
+    let r_af = types.ObjRef.{ num: 4, gen: 0 };
+    let r_parent = types.ObjRef.{ num: 5, gen: 0 };
+    let r_k0 = types.ObjRef.{ num: 6, gen: 0 };
+    let r_k1 = types.ObjRef.{ num: 7, gen: 0 };
+
+    let mut d_cat = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut d_cat, "Type", s.add_name("Catalog"));
+    types.entries_set(&mut d_cat, "Pages", s.add_ref(r_pages));
+    types.entries_set(&mut d_cat, "AcroForm", s.add_ref(r_af));
+
+    let mut pkids = vec.Vec::<idx.Id<types.ObjSlot>>.new();
+    pkids.push(s.add_ref(r_p0));
+    let mut d_pages = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut d_pages, "Type", s.add_name("Pages"));
+    types.entries_set(&mut d_pages, "Kids", s.add_array(pkids));
+    types.entries_set(&mut d_pages, "Count", s.add_int(1));
+
+    let mut p_annots = vec.Vec::<idx.Id<types.ObjSlot>>.new();
+    p_annots.push(s.add_ref(r_k0));
+    p_annots.push(s.add_ref(r_k1));
+    let mut d_p0 = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut d_p0, "Type", s.add_name("Page"));
+    types.entries_set(&mut d_p0, "Parent", s.add_ref(r_pages));
+    types.entries_set(&mut d_p0, "Annots", s.add_array(p_annots));
+
+    let mut af_fields = vec.Vec::<idx.Id<types.ObjSlot>>.new();
+    af_fields.push(s.add_ref(r_parent));
+    let mut d_af = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut d_af, "Fields", s.add_array(af_fields));
+    types.entries_set(&mut d_af, "DA", s.add_str(mem.str_bytes("/Helv 9 Tf 0 g")));
+
+    let mut f_kids = vec.Vec::<idx.Id<types.ObjSlot>>.new();
+    f_kids.push(s.add_ref(r_k0));
+    f_kids.push(s.add_ref(r_k1));
+    let mut d_parent = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut d_parent, "T", s.add_str(mem.str_bytes("shared")));
+    types.entries_set(&mut d_parent, "FT", s.add_name("Tx"));
+    types.entries_set(&mut d_parent, "Kids", s.add_array(f_kids));
+
+    let mut d_k0 = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut d_k0, "Subtype", s.add_name("Widget"));
+    types.entries_set(&mut d_k0, "Rect", ops.make_rect_array(&mut s, ops.Rect.{ llx: 10.0, lly: 10.0, urx: 110.0, ury: 30.0 }));
+    types.entries_set(&mut d_k0, "P", s.add_ref(r_p0));
+
+    let mut d_k1 = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut d_k1, "Subtype", s.add_name("Widget"));
+    types.entries_set(&mut d_k1, "Rect", ops.make_rect_array(&mut s, ops.Rect.{ llx: 10.0, lly: 50.0, urx: 110.0, ury: 70.0 }));
+    types.entries_set(&mut d_k1, "P", s.add_ref(r_p0));
+
+    let objs: [writer.IndirectObj; 7] = [
+        writer.IndirectObj.{ obj_ref: r_cat, id: s.add_dict(d_cat) },
+        writer.IndirectObj.{ obj_ref: r_pages, id: s.add_dict(d_pages) },
+        writer.IndirectObj.{ obj_ref: r_p0, id: s.add_dict(d_p0) },
+        writer.IndirectObj.{ obj_ref: r_af, id: s.add_dict(d_af) },
+        writer.IndirectObj.{ obj_ref: r_parent, id: s.add_dict(d_parent) },
+        writer.IndirectObj.{ obj_ref: r_k0, id: s.add_dict(d_k0) },
+        writer.IndirectObj.{ obj_ref: r_k1, id: s.add_dict(d_k1) },
+    ];
+    let split_pdf = writer.write_pdf(&s, &objs, r_cat, Option.None);
+    let mut split_upd = vec.Vec::<(string.String, string.String)>.new();
+    split_upd.push((string.String.from_str("shared"), string.String.from_str("Synced")));
+    let split_filled = fill_form_fields(split_pdf.as_slice(), split_upd.as_slice()).unwrap();
+
+    let mut sd = doc.open(split_filled).unwrap();
+    let s_cat = sd.get_object(sd.trailer_ref("Root").unwrap().num).unwrap();
+    let s_af_raw = sd.store.dict_get(s_cat, "AcroForm").unwrap();
+    let s_af = sd.resolve_obj_id(s_af_raw).unwrap();
+    let s_flds_raw = sd.store.dict_get(s_af, "Fields").unwrap();
+    let s_flds = sd.resolve_obj_id(s_flds_raw).unwrap();
+    let mut sp_raw = idx.Id::<types.ObjSlot>.none();
+    match sd.store.get(s_flds) {
+        types.CosObj.Array(arr) => { sp_raw = arr[0]; }
+        _ => {}
+    }
+    let sp_id = sd.resolve_obj_id(sp_raw).unwrap();
+    debug.assert(sd.store.dict_get(sp_id, "AP").is_none(), "non-widget parent has no /AP");
+    let sp_kids_raw = sd.store.dict_get(sp_id, "Kids").unwrap();
+    let sp_kids_id = sd.resolve_obj_id(sp_kids_raw).unwrap();
+    let mut k_refs = vec.Vec::<idx.Id<types.ObjSlot>>.new();
+    match sd.store.get(sp_kids_id) {
+        types.CosObj.Array(arr) => {
+            k_refs.extend_from_slice(arr.as_slice());
+        }
+        _ => {}
+    }
+    for kref in &k_refs {
+        let kid_id = sd.resolve_obj_id(*kref).unwrap();
+        let kid_ap_raw = sd.store.dict_get(kid_id, "AP").unwrap();
+        let kid_ap = sd.resolve_obj_id(kid_ap_raw).unwrap();
+        let kid_n_raw = sd.store.dict_get(kid_ap, "N").unwrap();
+        let kid_n = sd.resolve_obj_id(kid_n_raw).unwrap();
+        let kid_bytes = sd.decode_stream(kid_n).unwrap();
+        debug.assert(kid_bytes.as_slice().contains(mem.str_bytes("/Helv 9.0 Tf")), "kid /AP /N uses inherited DA");
+        debug.assert(kid_bytes.as_slice().contains(mem.str_bytes("(Synced)")), "kid /AP /N updated");
+    }
+}
+
+test fn form_add_form_fields_maybe_pw_appends_and_preserves_existing() {
+    let blank = build_blank_two_page_pdf();
+    let meta = ops.DocMetadata.{
+        title: string.String.from_str("Form Doc"),
+        author: string.String.from_str("Author"),
+        subject: string.String.new(),
+        keywords: string.String.new(),
+        creator: string.String.new(),
+        producer: string.String.new(),
+    };
+    let with_meta = ops.set_metadata(blank.as_slice(), &meta).unwrap();
+    let ol_items: [ops.OutlineItem; 1] = [
+        ops.OutlineItem.{
+            title: string.String.from_str("Section 1"),
+            page_index: 0,
+            level: 0,
+        },
+    ];
+    let with_ol = ops.add_outlines(with_meta.as_slice(), &ol_items).unwrap();
+
+    let init_field = text_field(
+        "existing_name",
+        0,
+        ops.Rect.{ llx: 72.0, lly: 720.0, urx: 240.0, ury: 742.0 },
+        "Initial",
+    );
+    let init_arr: [FormField; 1] = [init_field];
+    let seeded = add_form_fields_maybe_pw(with_ol.as_slice(), Option.None, &init_arr).unwrap();
+
+    // OOB page_index returns ObjectNotFound
+    let bad_field = text_field("bad", 5, ops.Rect.{ llx: 10.0, lly: 10.0, urx: 80.0, ury: 30.0 }, "x");
+    let bad_arr: [FormField; 1] = [bad_field];
+    match add_form_fields_maybe_pw(seeded.as_slice(), Option.None, &bad_arr) {
+        Result.Err(error.PdfError.ObjectNotFound) => {}
+        _ => { debug.assert(false, "expected ObjectNotFound for OOB page_index"); }
+    }
+
+    let mut ch_opts = vec.Vec::<string.String>.new();
+    ch_opts.push(string.String.from_str("Alpha"));
+    ch_opts.push(string.String.from_str("Beta"));
+    ch_opts.push(string.String.from_str("Gamma"));
+
+    let mut new_tx = text_field("new_tx", 0, ops.Rect.{ llx: 72.0, lly: 660.0, urx: 240.0, ury: 684.0 }, "Added");
+    new_tx.font_size = 11.0;
+    let new_chk = checkbox_field("new_chk", 1, ops.Rect.{ llx: 72.0, lly: 620.0, urx: 90.0, ury: 638.0 }, true);
+    let new_ch = choice_field(
+        "new_ch",
+        1,
+        ops.Rect.{ llx: 72.0, lly: 580.0, urx: 220.0, ury: 604.0 },
+        ch_opts.as_slice(),
+        "Beta",
+    );
+    let added: [FormField; 3] = [new_tx, new_chk, new_ch];
+
+    let appended = add_form_fields_preserving(seeded.as_slice(), &added).unwrap();
+
+    // Preserved metadata and outlines
+    let got_meta = ops.read_metadata(appended.as_slice()).unwrap();
+    debug.assert(got_meta.title.as_str().eq("Form Doc"), "preserved /Info title");
+    let got_ol = ops.read_outlines(appended.as_slice()).unwrap();
+    debug.assert(got_ol.len() == 1 && got_ol[0].title.as_str().eq("Section 1"), "preserved /Outlines");
+
+    // All 4 fields readable
+    let got = read_form_fields(appended.as_slice()).unwrap();
+    debug.assert(got.len() == 4, "original + 3 new fields");
+    debug.assert(got[0].name.as_str().eq("existing_name") && got[0].value.as_str().eq("Initial"), "existing field preserved");
+    debug.assert(got[1].name.as_str().eq("new_tx") && got[1].value.as_str().eq("Added") && got[1].font_size == 11.0, "new Tx readable");
+    debug.assert(got[2].name.as_str().eq("new_chk") && got[2].value.as_str().eq("Yes"), "new Btn readable");
+    debug.assert(got[3].name.as_str().eq("new_ch") && got[3].value.as_str().eq("Beta"), "new Ch readable");
+
+    // Verify newly added widgets have /AP /N generated
+    let mut d = doc.open(vec.Vec.from_slice(appended.as_slice())).unwrap();
+    let cat_id = d.get_object(d.trailer_ref("Root").unwrap().num).unwrap();
+    let af_raw = d.store.dict_get(cat_id, "AcroForm").unwrap();
+    let af_id = d.resolve_obj_id(af_raw).unwrap();
+    let fields_raw = d.store.dict_get(af_id, "Fields").unwrap();
+    let fields_id = d.resolve_obj_id(fields_raw).unwrap();
+    let mut f_refs = vec.Vec::<idx.Id<types.ObjSlot>>.new();
+    match d.store.get(fields_id) {
+        types.CosObj.Array(arr) => {
+            f_refs.extend_from_slice(arr.as_slice());
+        }
+        _ => {}
+    }
+    debug.assert(f_refs.len() == 4, "4 entries in /AcroForm /Fields");
+    for fref in &f_refs {
+        let fid = d.resolve_obj_id(*fref).unwrap();
+        debug.assert(d.store.dict_get(fid, "AP").is_some(), "widget has /AP");
+    }
+
+    // All 4 fields (original + newly added) are fillable
+    let mut updates = vec.Vec::<(string.String, string.String)>.new();
+    updates.push((string.String.from_str("existing_name"), string.String.from_str("UpdatedOrig")));
+    updates.push((string.String.from_str("new_tx"), string.String.from_str("UpdatedNew")));
+    updates.push((string.String.from_str("new_chk"), string.String.from_str("Off")));
+    updates.push((string.String.from_str("new_ch"), string.String.from_str("Gamma")));
+
+    let filled = fill_form_fields(appended.as_slice(), updates.as_slice()).unwrap();
+    let after_fill = read_form_fields(filled.as_slice()).unwrap();
+    debug.assert(after_fill.len() == 4, "4 fields after fill");
+    debug.assert(after_fill[0].value.as_str().eq("UpdatedOrig"), "existing field fillable");
+    debug.assert(after_fill[1].value.as_str().eq("UpdatedNew"), "new Tx fillable");
+    debug.assert(after_fill[2].value.as_str().eq("Off"), "new Btn fillable");
+    debug.assert(after_fill[3].value.as_str().eq("Gamma"), "new Ch fillable");
+}
+
+test fn form_delete_field_removes_widget_and_preserves_others() {
+    // Build PDF with:
+    // - non-widget TextNote annotation on page 0
+    // - flat field "alpha" (page 0)
+    // - hierarchical parent "user" with kids "first" (user.first, page 0) and "last" (user.last, page 1)
+    // - catalog /Info, /Outlines, /OCProperties, /Names, /PageLabels
+    let mut s = types.CosStore.new();
+    let r_cat = types.ObjRef.{ num: 1, gen: 0 };
+    let r_pages = types.ObjRef.{ num: 2, gen: 0 };
+    let r_p0 = types.ObjRef.{ num: 3, gen: 0 };
+    let r_p1 = types.ObjRef.{ num: 4, gen: 0 };
+    let r_note = types.ObjRef.{ num: 5, gen: 0 };
+    let r_alpha = types.ObjRef.{ num: 6, gen: 0 };
+    let r_user = types.ObjRef.{ num: 7, gen: 0 };
+    let r_first = types.ObjRef.{ num: 8, gen: 0 };
+    let r_last = types.ObjRef.{ num: 9, gen: 0 };
+    let r_af = types.ObjRef.{ num: 10, gen: 0 };
+    let r_info = types.ObjRef.{ num: 11, gen: 0 };
+    let r_ol = types.ObjRef.{ num: 12, gen: 0 };
+    let r_oi = types.ObjRef.{ num: 13, gen: 0 };
+
+    let mut cat = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut cat, "Type", s.add_name("Catalog"));
+    types.entries_set(&mut cat, "Pages", s.add_ref(r_pages));
+    types.entries_set(&mut cat, "AcroForm", s.add_ref(r_af));
+    types.entries_set(&mut cat, "Outlines", s.add_ref(r_ol));
+    let mut oc = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut oc, "OCGs", s.add_array(vec.Vec::<idx.Id<types.ObjSlot>>.new()));
+    types.entries_set(&mut cat, "OCProperties", s.add_dict(oc));
+    let mut names_d = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut names_d, "Dests", s.add_dict(vec.Vec::<types.DictEntry>.new()));
+    types.entries_set(&mut cat, "Names", s.add_dict(names_d));
+    let mut pl_d = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut pl_d, "Nums", s.add_array(vec.Vec::<idx.Id<types.ObjSlot>>.new()));
+    types.entries_set(&mut cat, "PageLabels", s.add_dict(pl_d));
+
+    let mbox = vec.Vec.from_slice(&[s.add_int(0), s.add_int(0), s.add_int(612), s.add_int(792)]);
+
+    let mut p_kids = vec.Vec::<idx.Id<types.ObjSlot>>.new();
+    p_kids.push(s.add_ref(r_p0));
+    p_kids.push(s.add_ref(r_p1));
+    let mut d_pages = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut d_pages, "Type", s.add_name("Pages"));
+    types.entries_set(&mut d_pages, "Kids", s.add_array(p_kids));
+    types.entries_set(&mut d_pages, "Count", s.add_int(2));
+    types.entries_set(&mut d_pages, "MediaBox", s.add_array(mbox));
+
+    let p0_annots = vec.Vec.from_slice(&[s.add_ref(r_note), s.add_ref(r_alpha), s.add_ref(r_first)]);
+    let mut d_p0 = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut d_p0, "Type", s.add_name("Page"));
+    types.entries_set(&mut d_p0, "Parent", s.add_ref(r_pages));
+    types.entries_set(&mut d_p0, "Annots", s.add_array(p0_annots));
+
+    let mut p1_annots = vec.Vec::<idx.Id<types.ObjSlot>>.new();
+    p1_annots.push(s.add_ref(r_last));
+    let mut d_p1 = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut d_p1, "Type", s.add_name("Page"));
+    types.entries_set(&mut d_p1, "Parent", s.add_ref(r_pages));
+    types.entries_set(&mut d_p1, "Annots", s.add_array(p1_annots));
+
+    let mut d_note = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut d_note, "Type", s.add_name("Annot"));
+    types.entries_set(&mut d_note, "Subtype", s.add_name("Text"));
+    types.entries_set(&mut d_note, "Rect", ops.make_rect_array(&mut s, ops.Rect.{ llx: 10.0, lly: 10.0, urx: 30.0, ury: 30.0 }));
+    types.entries_set(&mut d_note, "Contents", s.add_str(mem.str_bytes("Keep me")));
+
+    let mut d_alpha = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut d_alpha, "Type", s.add_name("Annot"));
+    types.entries_set(&mut d_alpha, "Subtype", s.add_name("Widget"));
+    types.entries_set(&mut d_alpha, "FT", s.add_name("Tx"));
+    types.entries_set(&mut d_alpha, "T", s.add_str(mem.str_bytes("alpha")));
+    types.entries_set(&mut d_alpha, "V", s.add_str(mem.str_bytes("A")));
+    types.entries_set(&mut d_alpha, "Rect", ops.make_rect_array(&mut s, ops.Rect.{ llx: 50.0, lly: 700.0, urx: 200.0, ury: 720.0 }));
+    types.entries_set(&mut d_alpha, "P", s.add_ref(r_p0));
+
+    let mut d_first = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut d_first, "Type", s.add_name("Annot"));
+    types.entries_set(&mut d_first, "Subtype", s.add_name("Widget"));
+    types.entries_set(&mut d_first, "T", s.add_str(mem.str_bytes("first")));
+    types.entries_set(&mut d_first, "V", s.add_str(mem.str_bytes("Ada")));
+    types.entries_set(&mut d_first, "Rect", ops.make_rect_array(&mut s, ops.Rect.{ llx: 50.0, lly: 650.0, urx: 200.0, ury: 670.0 }));
+    types.entries_set(&mut d_first, "P", s.add_ref(r_p0));
+    types.entries_set(&mut d_first, "Parent", s.add_ref(r_user));
+
+    let mut d_last = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut d_last, "Type", s.add_name("Annot"));
+    types.entries_set(&mut d_last, "Subtype", s.add_name("Widget"));
+    types.entries_set(&mut d_last, "T", s.add_str(mem.str_bytes("last")));
+    types.entries_set(&mut d_last, "V", s.add_str(mem.str_bytes("Lovelace")));
+    types.entries_set(&mut d_last, "Rect", ops.make_rect_array(&mut s, ops.Rect.{ llx: 50.0, lly: 600.0, urx: 200.0, ury: 620.0 }));
+    types.entries_set(&mut d_last, "P", s.add_ref(r_p1));
+    types.entries_set(&mut d_last, "Parent", s.add_ref(r_user));
+
+    let mut user_kids = vec.Vec::<idx.Id<types.ObjSlot>>.new();
+    user_kids.push(s.add_ref(r_first));
+    user_kids.push(s.add_ref(r_last));
+    let mut d_user = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut d_user, "FT", s.add_name("Tx"));
+    types.entries_set(&mut d_user, "T", s.add_str(mem.str_bytes("user")));
+    types.entries_set(&mut d_user, "Kids", s.add_array(user_kids));
+
+    let mut af_fields = vec.Vec::<idx.Id<types.ObjSlot>>.new();
+    af_fields.push(s.add_ref(r_alpha));
+    af_fields.push(s.add_ref(r_user));
+    let mut d_af = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut d_af, "Fields", s.add_array(af_fields));
+
+    let mut d_info = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut d_info, "Title", s.add_str(mem.str_bytes("FormDeleteTest")));
+
+    let mut d_ol = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut d_ol, "Type", s.add_name("Outlines"));
+    types.entries_set(&mut d_ol, "First", s.add_ref(r_oi));
+    types.entries_set(&mut d_ol, "Last", s.add_ref(r_oi));
+    types.entries_set(&mut d_ol, "Count", s.add_int(1));
+
+    let mut dest_arr = vec.Vec::<idx.Id<types.ObjSlot>>.new();
+    dest_arr.push(s.add_ref(r_p0));
+    dest_arr.push(s.add_name("Fit"));
+    let mut d_oi = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut d_oi, "Title", s.add_str(mem.str_bytes("Top")));
+    types.entries_set(&mut d_oi, "Parent", s.add_ref(r_ol));
+    types.entries_set(&mut d_oi, "Dest", s.add_array(dest_arr));
+
+    let mut objs = vec.Vec::<writer.IndirectObj>.new();
+    objs.push(writer.IndirectObj.{ obj_ref: r_cat, id: s.add_dict(cat) });
+    objs.push(writer.IndirectObj.{ obj_ref: r_pages, id: s.add_dict(d_pages) });
+    objs.push(writer.IndirectObj.{ obj_ref: r_p0, id: s.add_dict(d_p0) });
+    objs.push(writer.IndirectObj.{ obj_ref: r_p1, id: s.add_dict(d_p1) });
+    objs.push(writer.IndirectObj.{ obj_ref: r_note, id: s.add_dict(d_note) });
+    objs.push(writer.IndirectObj.{ obj_ref: r_alpha, id: s.add_dict(d_alpha) });
+    objs.push(writer.IndirectObj.{ obj_ref: r_user, id: s.add_dict(d_user) });
+    objs.push(writer.IndirectObj.{ obj_ref: r_first, id: s.add_dict(d_first) });
+    objs.push(writer.IndirectObj.{ obj_ref: r_last, id: s.add_dict(d_last) });
+    objs.push(writer.IndirectObj.{ obj_ref: r_af, id: s.add_dict(d_af) });
+    objs.push(writer.IndirectObj.{ obj_ref: r_info, id: s.add_dict(d_info) });
+    objs.push(writer.IndirectObj.{ obj_ref: r_ol, id: s.add_dict(d_ol) });
+    objs.push(writer.IndirectObj.{ obj_ref: r_oi, id: s.add_dict(d_oi) });
+
+    let base_pdf = writer.write_pdf(&s, objs.as_slice(), r_cat, Option.Some(r_info));
+    debug.assert(read_form_fields(base_pdf.as_slice()).unwrap().len() == 3, "3 initial fields");
+
+    // 1. Delete by full dotted name "user.first"
+    let step1 = delete_form_field(base_pdf.as_slice(), "user.first").unwrap();
+    let f1 = read_form_fields(step1.as_slice()).unwrap();
+    debug.assert(f1.len() == 2, "2 fields after deleting user.first");
+    debug.assert(f1[0].name.as_str().eq("alpha") && f1[1].name.as_str().eq("user.last"), "remaining alpha & user.last");
+
+    // Verify page 0 /Annots dropped user.first widget but kept TextNote + alpha
+    let mut d1 = doc.open(vec.Vec.from_slice(step1.as_slice())).unwrap();
+    let pg1 = ops.collect_doc_pages(&mut d1).unwrap();
+    let p0_1 = d1.get_object(pg1[0].page_num).unwrap();
+    let ann0_1_raw = d1.store.dict_get(p0_1, "Annots").unwrap();
+    let ann0_1 = d1.resolve_obj_id(ann0_1_raw).unwrap();
+    match d1.store.get(ann0_1) {
+        types.CosObj.Array(arr) => { debug.assert(arr.len() == 2, "page 0 Annots has Note + alpha"); }
+        _ => { debug.assert(false, "expected Annots array on page 0"); }
+    }
+
+    // Verify catalog entries preserved
+    let c1 = d1.get_object(d1.trailer_ref("Root").unwrap().num).unwrap();
+    debug.assert(d1.store.dict_get(c1, "OCProperties").is_some(), "OCProperties preserved");
+    debug.assert(d1.store.dict_get(c1, "Names").is_some(), "Names preserved");
+    debug.assert(d1.store.dict_get(c1, "PageLabels").is_some(), "PageLabels preserved");
+    debug.assert(ops.read_outlines(step1.as_slice()).unwrap().len() == 1, "Outlines preserved");
+    debug.assert(ops.read_metadata(step1.as_slice()).unwrap().title.as_str().eq("FormDeleteTest"), "Info preserved");
+
+    // 2. Delete by leaf name "last" (removes user.last from /Kids and page 1 /Annots)
+    let step2 = delete_form_field(step1.as_slice(), "last").unwrap();
+    let f2 = read_form_fields(step2.as_slice()).unwrap();
+    debug.assert(f2.len() == 1 && f2[0].name.as_str().eq("alpha"), "only alpha remains");
+
+    let mut d2 = doc.open(vec.Vec.from_slice(step2.as_slice())).unwrap();
+    let pg2 = ops.collect_doc_pages(&mut d2).unwrap();
+    let p1_2 = d2.get_object(pg2[1].page_num).unwrap();
+    let ann1_2_raw = d2.store.dict_get(p1_2, "Annots").unwrap();
+    let ann1_2 = d2.resolve_obj_id(ann1_2_raw).unwrap();
+    match d2.store.get(ann1_2) {
+        types.CosObj.Array(arr) => { debug.assert(arr.is_empty(), "page 1 Annots empty after deleting last"); }
+        _ => { debug.assert(false, "expected Annots array on page 1"); }
+    }
+
+    // 3. Missing field -> ObjectNotFound
+    match delete_form_field(step2.as_slice(), "nonexistent") {
+        Result.Err(error.PdfError.ObjectNotFound) => {}
+        _ => { debug.assert(false, "missing field returns ObjectNotFound"); }
+    }
+}

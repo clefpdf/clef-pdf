@@ -1,0 +1,1300 @@
+// PDF 1.7 embedded image inspection and PNG extraction (/Resources /XObject /Subtype /Image).
+
+import cos.doc;
+import cos.encrypt;
+import cos.types;
+import cos.writer;
+import doc.builder;
+import doc.image;
+import doc.ops;
+import error;
+import flate.deflate;
+import jpeg;
+import jpx;
+import png;
+import render.display_list as dl;
+import render.eval;
+import std.debug;
+import std.idx;
+import std.map;
+import std.mem;
+import std.string;
+import std.vec;
+
+pub struct ExtractedImageInfo {
+    pub page_index: usize,
+    pub obj_num: u32,
+    pub name: string.String,
+    pub width: u32,
+    pub height: u32,
+    pub bpc: u32,
+    pub color_space: string.String,
+    pub filter: string.String,
+    pub encoded_len: usize,
+}
+
+enum ImgCsKind {
+    DeviceGray,
+    DeviceRGB,
+    DeviceCMYK,
+    Indexed,
+    Lab,
+    CalGray,
+    CalRGB,
+}
+
+impl Copy for ImgCsKind {}
+
+struct ImgCsSpec {
+    kind: ImgCsKind,
+    base_kind: ImgCsKind,
+    hival: u32,
+    palette: vec.Vec<u8>,
+    lab_range: [f32; 4],
+    cal_white: [f32; 3],
+    cal_gamma: [f32; 3],
+    cal_matrix: [f32; 9],
+}
+
+struct ImageEntry {
+    info: ExtractedImageInfo,
+    img_id: idx.Id<types.ObjSlot>,
+    res_opt: Option<idx.Id<types.ObjSlot>>,
+    page_res_opt: Option<idx.Id<types.ObjSlot>>,
+}
+
+fn resource_cs_lookup(
+    d: &mut doc.PdfDocument,
+    res_opt: Option<idx.Id<types.ObjSlot>>,
+    name: &str,
+) -> Result<Option<idx.Id<types.ObjSlot>>, error.PdfError> {
+    let Option.Some(res_raw) = res_opt else {
+        return Result.Ok(Option.None);
+    };
+    let res_id = d.resolve_obj_id(res_raw)?;
+    let Option.Some(sub_raw) = d.store.dict_get(res_id, "ColorSpace") else {
+        return Result.Ok(Option.None);
+    };
+    let sub_id = d.resolve_obj_id(sub_raw)?;
+    let Option.Some(v) = d.store.dict_get(sub_id, name) else {
+        return Result.Ok(Option.None);
+    };
+    let rv = d.resolve_obj_id(v)?;
+    return Result.Ok(Option.Some(rv));
+}
+
+fn lookup_cs_resource(
+    d: &mut doc.PdfDocument,
+    res_opt: Option<idx.Id<types.ObjSlot>>,
+    page_res_opt: Option<idx.Id<types.ObjSlot>>,
+    name: &str,
+) -> Result<Option<idx.Id<types.ObjSlot>>, error.PdfError> {
+    match resource_cs_lookup(d, res_opt, name)? {
+        Option.Some(v) => { return Result.Ok(Option.Some(v)); }
+        Option.None => {}
+    }
+    return resource_cs_lookup(d, page_res_opt, name);
+}
+
+fn inspect_filter_name(d: &mut doc.PdfDocument, img_id: idx.Id<types.ObjSlot>) -> Result<string.String, error.PdfError> {
+    let Option.Some(raw) = d.store.dict_get(img_id, "Filter") else {
+        return Result.Ok(string.String.from_str("None"));
+    };
+    let fid = d.resolve_obj_id(raw)?;
+    let mut first_id = idx.Id::<types.ObjSlot>.none();
+    let mut has_first = false;
+    match d.store.get(fid) {
+        types.CosObj.Name(s) => { return Result.Ok(string.String.from_str(s.as_str())); }
+        types.CosObj.Array(arr) => {
+            if !arr.is_empty() {
+                first_id = arr[0];
+                has_first = true;
+            }
+        }
+        _ => {}
+    }
+    if has_first {
+        let rf = d.resolve_obj_id(first_id)?;
+        match d.store.get(rf) {
+            types.CosObj.Name(s) => { return Result.Ok(string.String.from_str(s.as_str())); }
+            _ => {}
+        }
+    }
+    return Result.Ok(string.String.from_str("None"));
+}
+
+rec fn inspect_colorspace_name_rec(
+    d: &mut doc.PdfDocument,
+    cs_id_in: idx.Id<types.ObjSlot>,
+    res_opt: Option<idx.Id<types.ObjSlot>>,
+    page_res_opt: Option<idx.Id<types.ObjSlot>>,
+    depth: u32,
+) -> Result<string.String, error.PdfError> {
+    if depth > 6 {
+        return Result.Ok(string.String.from_str("DeviceRGB"));
+    }
+    let cs_id = d.resolve_obj_id(cs_id_in)?;
+    let mut name_s = string.String.new();
+    let mut is_name = false;
+    let mut is_dict = false;
+    let mut first_elem = idx.Id::<types.ObjSlot>.none();
+    let mut has_elem = false;
+    match d.store.get(cs_id) {
+        types.CosObj.Name(s) => {
+            is_name = true;
+            name_s = string.String.from_str(s.as_str());
+        }
+        types.CosObj.Array(arr) => {
+            if !arr.is_empty() {
+                first_elem = arr[0];
+                has_elem = true;
+            }
+        }
+        types.CosObj.Dict(_) => {
+            is_dict = true;
+        }
+        _ => {}
+    }
+
+    if is_name {
+        match name_s.as_str() {
+            "G" => { return Result.Ok(string.String.from_str("DeviceGray")); }
+            "RGB" => { return Result.Ok(string.String.from_str("DeviceRGB")); }
+            "CMYK" => { return Result.Ok(string.String.from_str("DeviceCMYK")); }
+            "DeviceGray" | "DeviceRGB" | "DeviceCMYK" | "CalGray" | "CalRGB" | "Lab" => {
+                return Result.Ok(name_s);
+            }
+            _ => {}
+        }
+        match lookup_cs_resource(d, res_opt, page_res_opt, name_s.as_str())? {
+            Option.Some(found) => {
+                return inspect_colorspace_name_rec(d, found, res_opt, page_res_opt, depth + 1);
+            }
+            Option.None => { return Result.Ok(name_s); }
+        }
+    }
+
+    if has_elem {
+        let head_id = d.resolve_obj_id(first_elem)?;
+        match d.store.get(head_id) {
+            types.CosObj.Name(hn) => { return Result.Ok(string.String.from_str(hn.as_str())); }
+            _ => {}
+        }
+    }
+
+    if is_dict {
+        if d.store.dict_get(cs_id, "Matrix").is_some() {
+            return Result.Ok(string.String.from_str("CalRGB"));
+        }
+        if d.store.dict_get(cs_id, "Range").is_some() {
+            return Result.Ok(string.String.from_str("Lab"));
+        }
+        return Result.Ok(string.String.from_str("CalGray"));
+    }
+
+    return Result.Ok(string.String.from_str("DeviceRGB"));
+}
+
+fn inspect_image_entry(
+    d: &mut doc.PdfDocument,
+    page_index: usize,
+    xname: &str,
+    obj_num: u32,
+    img_id: idx.Id<types.ObjSlot>,
+    res_opt: Option<idx.Id<types.ObjSlot>>,
+    page_res_opt: Option<idx.Id<types.ObjSlot>>,
+) -> Result<Option<ImageEntry>, error.PdfError> {
+    let mut encoded_len: usize = 0;
+    let mut is_stream = false;
+    match d.store.get(img_id) {
+        types.CosObj.Stream(st) => {
+            is_stream = true;
+            encoded_len = if st.src_len > 0 then st.src_len else st.data.len();
+        }
+        _ => {}
+    }
+    if !is_stream {
+        return Result.Ok(Option.None);
+    }
+
+    let w_i64 = d.dict_get_int_resolved(img_id, "Width")?.unwrap_or(0);
+    let h_i64 = d.dict_get_int_resolved(img_id, "Height")?.unwrap_or(0);
+    if w_i64 <= 0 || h_i64 <= 0 || w_i64 > 16384 || h_i64 > 16384 || w_i64 * h_i64 > 33_554_432 {
+        return Result.Ok(Option.None);
+    }
+    let width = w_i64 as% u32;
+    let height = h_i64 as% u32;
+
+    let is_mask = d.dict_get_bool_resolved(img_id, "ImageMask")?.unwrap_or(false);
+    let mut bpc: u32 = if is_mask then 1 else 8;
+    match d.dict_get_int_resolved(img_id, "BitsPerComponent")? {
+        Option.Some(v) => {
+            if v == 1 || v == 2 || v == 4 || v == 8 || v == 16 {
+                bpc = v as% u32;
+            }
+        }
+        Option.None => {}
+    }
+
+    let filter = inspect_filter_name(d, img_id)?;
+    let mut color_space = string.String.from_str("DeviceGray");
+    if !is_mask {
+        match d.store.dict_get(img_id, "ColorSpace") {
+            Option.Some(cs_raw) => {
+                color_space = inspect_colorspace_name_rec(d, cs_raw, res_opt, page_res_opt, 0)?;
+            }
+            Option.None => {
+                if filter.as_str().eq("JPXDecode") {
+                    color_space = string.String.from_str(match d.jpx_stream_info(img_id) {
+                        Result.Ok(info) => match jpx.color_channels(info) {
+                            1 => "DeviceGray",
+                            4 => "DeviceCMYK",
+                            _ => "DeviceRGB",
+                        },
+                        Result.Err(_) => "DeviceRGB",
+                    });
+                }
+            }
+        }
+    }
+
+    let info = ExtractedImageInfo.{
+        page_index: page_index,
+        obj_num: obj_num,
+        name: string.String.from_str(xname),
+        width: width,
+        height: height,
+        bpc: bpc,
+        color_space: color_space,
+        filter: filter,
+        encoded_len: encoded_len,
+    };
+
+    return Result.Ok(Option.Some(ImageEntry.{
+        info: info,
+        img_id: img_id,
+        res_opt: res_opt,
+        page_res_opt: page_res_opt,
+    }));
+}
+
+rec fn collect_xobject_images_rec(
+    d: &mut doc.PdfDocument,
+    page_index: usize,
+    res_opt: Option<idx.Id<types.ObjSlot>>,
+    page_res_opt: Option<idx.Id<types.ObjSlot>>,
+    seen_page_objs: &mut map.HashMap<u32, bool>,
+    visited_forms: &mut map.HashMap<u32, bool>,
+    out: &mut vec.Vec<ImageEntry>,
+    depth: u32,
+) -> Result<(), error.PdfError> {
+    if depth > 16 {
+        return Result.Ok(());
+    }
+    let Option.Some(res_raw) = res_opt else {
+        return Result.Ok(());
+    };
+    let res_id = d.resolve_obj_id(res_raw)?;
+    let Option.Some(xobj_raw) = d.store.dict_get(res_id, "XObject") else {
+        return Result.Ok(());
+    };
+    let xobj_dict_id = d.resolve_obj_id(xobj_raw)?;
+
+    let mut entries = vec.Vec::<(string.String, idx.Id<types.ObjSlot>)>.new();
+    match d.store.get(xobj_dict_id) {
+        types.CosObj.Dict(es) => {
+            for e in es {
+                entries.push((string.String.from_str(e.key.as_str()), e.val));
+            }
+        }
+        _ => { return Result.Ok(()); }
+    }
+
+    for ent in &entries {
+        let raw_val = ent.1;
+        let obj_num = match d.store.get(raw_val) {
+            types.CosObj.Ref(r) => r.num,
+            _ => 0,
+        };
+        let xobj_id = d.resolve_obj_id(raw_val)?;
+        match d.dict_get_name_resolved(xobj_id, "Subtype")? {
+            Option.Some(st_name) => {
+                match st_name.as_str() {
+                    "Image" => {
+                        if obj_num != 0 {
+                            if seen_page_objs.contains_key(&obj_num) {
+                                continue;
+                            }
+                            let _ = seen_page_objs.insert(obj_num, true);
+                        }
+                        match inspect_image_entry(d, page_index, ent.0.as_str(), obj_num, xobj_id, res_opt, page_res_opt)? {
+                            Option.Some(entry) => { out.push(entry); }
+                            Option.None => {}
+                        }
+                    }
+                    "Form" => {
+                        let can_visit = if obj_num == 0 then true else !visited_forms.contains_key(&obj_num);
+                        if can_visit {
+                            if obj_num != 0 {
+                                let _ = visited_forms.insert(obj_num, true);
+                            }
+                            let form_res = d.store.dict_get(xobj_id, "Resources");
+                            if form_res.is_some() {
+                                collect_xobject_images_rec(
+                                    d,
+                                    page_index,
+                                    form_res,
+                                    page_res_opt,
+                                    seen_page_objs,
+                                    visited_forms,
+                                    out,
+                                    depth + 1,
+                                )?;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Option.None => {}
+        }
+    }
+    return Result.Ok(());
+}
+
+fn collect_all_images(d: &mut doc.PdfDocument) -> Result<vec.Vec<ImageEntry>, error.PdfError> {
+    let pages = ops.collect_doc_pages(d)?;
+    let mut out = vec.Vec::<ImageEntry>.new();
+    for pi in 0..pages.len() {
+        let page_id = d.get_object(pages[pi].page_num)?;
+        let res_opt = match d.store.dict_get(page_id, "Resources") {
+            Option.Some(r) => Option.Some(r),
+            Option.None => pages[pi].inherited_resources,
+        };
+        if res_opt.is_some() {
+            let mut seen_page_objs = map.HashMap::<u32, bool>.new();
+            let mut visited_forms = map.HashMap::<u32, bool>.new();
+            collect_xobject_images_rec(
+                d,
+                pi,
+                res_opt,
+                res_opt,
+                &mut seen_page_objs,
+                &mut visited_forms,
+                &mut out,
+                0,
+            )?;
+        }
+    }
+    return Result.Ok(out);
+}
+
+pub fn list_images_from_doc(
+    d: &mut doc.PdfDocument,
+) -> Result<vec.Vec<ExtractedImageInfo>, error.PdfError> {
+    let entries = collect_all_images(d)?;
+    let mut out = vec.Vec::<ExtractedImageInfo>.with_capacity(entries.len());
+    for entry in &entries {
+        let info = &entry.info;
+        out.push(ExtractedImageInfo.{
+            page_index: info.page_index,
+            obj_num: info.obj_num,
+            name: string.String.from_str(info.name.as_str()),
+            width: info.width,
+            height: info.height,
+            bpc: info.bpc,
+            color_space: string.String.from_str(info.color_space.as_str()),
+            filter: string.String.from_str(info.filter.as_str()),
+            encoded_len: info.encoded_len,
+        });
+    }
+    return Result.Ok(out);
+}
+
+pub fn list_images_maybe_pw(
+    bytes: &[u8],
+    pw_opt: Option<&[u8]>,
+) -> Result<vec.Vec<ExtractedImageInfo>, error.PdfError> {
+    let mut d = doc.open_maybe_with_password(vec.Vec.from_slice(bytes), pw_opt)?;
+    return list_images_from_doc(&mut d);
+}
+
+pub fn list_images(bytes: &[u8]) -> Result<vec.Vec<ExtractedImageInfo>, error.PdfError> {
+    return list_images_maybe_pw(bytes, Option.None);
+}
+
+// ---- Image decoding -> RGBA8 -> PNG ----
+
+fn make_cs(kind: ImgCsKind) -> ImgCsSpec {
+    return ImgCsSpec.{
+        kind: kind,
+        base_kind: kind,
+        hival: 0,
+        palette: vec.Vec::<u8>.new(),
+        lab_range: eval.DEFAULT_LAB_RANGE,
+        cal_white: eval.DEFAULT_CAL_WHITE,
+        cal_gamma: eval.DEFAULT_CAL_GAMMA,
+        cal_matrix: eval.DEFAULT_CAL_MATRIX,
+    };
+}
+
+fn cs_ncomp(kind: ImgCsKind) -> usize {
+    return match kind {
+        ImgCsKind.DeviceGray => 1,
+        ImgCsKind.DeviceRGB => 3,
+        ImgCsKind.DeviceCMYK => 4,
+        ImgCsKind.Indexed => 1,
+        ImgCsKind.Lab => 3,
+        ImgCsKind.CalGray => 1,
+        ImgCsKind.CalRGB => 3,
+    };
+}
+
+rec fn eval_cs_color(cs: &ImgCsSpec, vals: &[f32]) -> (f32, f32, f32) {
+    match cs.kind {
+        ImgCsKind.DeviceGray => {
+            let g = if vals.len() > 0 then vals[0].clamp(0.0, 1.0) else 0.0;
+            return (g, g, g);
+        }
+        ImgCsKind.DeviceRGB => {
+            let r = if vals.len() >= 1 then vals[0].clamp(0.0, 1.0) else 0.0;
+            let g = if vals.len() >= 2 then vals[1].clamp(0.0, 1.0) else 0.0;
+            let b = if vals.len() >= 3 then vals[2].clamp(0.0, 1.0) else 0.0;
+            return (r, g, b);
+        }
+        ImgCsKind.DeviceCMYK => {
+            let c = if vals.len() >= 1 then vals[0] else 0.0;
+            let m = if vals.len() >= 2 then vals[1] else 0.0;
+            let y = if vals.len() >= 3 then vals[2] else 0.0;
+            let k = if vals.len() >= 4 then vals[3] else 0.0;
+            return eval.cmyk_to_rgb_f32(c, m, y, k);
+        }
+        ImgCsKind.Lab => {
+            return eval.eval_lab_to_srgb(vals, cs.lab_range);
+        }
+        ImgCsKind.CalGray => {
+            return eval.eval_calgray_to_srgb(vals, cs.cal_gamma[0]);
+        }
+        ImgCsKind.CalRGB => {
+            return eval.eval_calrgb_to_srgb(vals, cs.cal_white, cs.cal_gamma, cs.cal_matrix);
+        }
+        ImgCsKind.Indexed => {
+            let raw_idx = if vals.len() > 0 then (vals[0] + 0.5) as| i32 else 0;
+            let max_i = cs.hival as% i32;
+            let clamped = if raw_idx < 0 then 0 else if raw_idx > max_i then (max_i as% usize) else (raw_idx as% usize);
+            let nc = cs_ncomp(cs.base_kind);
+            let off = clamped * nc;
+            if off + nc > cs.palette.len() {
+                return (0.0, 0.0, 0.0);
+            }
+            let mut base_vals = vec.Vec::<f32>.with_capacity(nc);
+            for k in 0..nc {
+                base_vals.push((cs.palette[off + k] as~ f32) / 255.0);
+            }
+            let mut tmp = make_cs(cs.base_kind);
+            tmp.lab_range = cs.lab_range;
+            tmp.cal_white = cs.cal_white;
+            tmp.cal_gamma = cs.cal_gamma;
+            tmp.cal_matrix = cs.cal_matrix;
+            let is_lab = match cs.base_kind {
+                ImgCsKind.Lab => true,
+                _ => false,
+            };
+            if nc == 3 && is_lab {
+                base_vals[0] = base_vals[0] * 100.0;
+                base_vals[1] = cs.lab_range[0] + base_vals[1] * (cs.lab_range[1] - cs.lab_range[0]);
+                base_vals[2] = cs.lab_range[2] + base_vals[2] * (cs.lab_range[3] - cs.lab_range[2]);
+            }
+            return eval_cs_color(&tmp, base_vals.as_slice());
+        }
+    }
+}
+
+fn parse_calgray_dict(d: &mut doc.PdfDocument, dict_id: idx.Id<types.ObjSlot>) -> Result<ImgCsSpec, error.PdfError> {
+    let mut cs = make_cs(ImgCsKind.CalGray);
+    let wp = d.read_number_vec(dict_id, "WhitePoint")?;
+    if wp.len() >= 3 {
+        cs.cal_white = [wp[0], wp[1], wp[2]];
+    }
+    match d.store.dict_get(dict_id, "Gamma") {
+        Option.Some(g_raw) => {
+            let g_id = d.resolve_obj_id(g_raw)?;
+            match d.store.obj_as_f32(g_id) {
+                Option.Some(gv) => {
+                    if gv > 0.0 {
+                        cs.cal_gamma = [gv, gv, gv];
+                    }
+                }
+                Option.None => {}
+            }
+        }
+        Option.None => {}
+    }
+    return Result.Ok(cs);
+}
+
+fn parse_calrgb_dict(d: &mut doc.PdfDocument, dict_id: idx.Id<types.ObjSlot>) -> Result<ImgCsSpec, error.PdfError> {
+    let mut cs = make_cs(ImgCsKind.CalRGB);
+    let wp = d.read_number_vec(dict_id, "WhitePoint")?;
+    if wp.len() >= 3 {
+        cs.cal_white = [wp[0], wp[1], wp[2]];
+    }
+    let gv = d.read_number_vec(dict_id, "Gamma")?;
+    if gv.len() >= 3 {
+        cs.cal_gamma = [
+            if gv[0] > 0.0 then gv[0] else 1.0,
+            if gv[1] > 0.0 then gv[1] else 1.0,
+            if gv[2] > 0.0 then gv[2] else 1.0,
+        ];
+    }
+    let mv = d.read_number_vec(dict_id, "Matrix")?;
+    if mv.len() >= 9 {
+        cs.cal_matrix = [mv[0], mv[1], mv[2], mv[3], mv[4], mv[5], mv[6], mv[7], mv[8]];
+    }
+    return Result.Ok(cs);
+}
+
+rec fn parse_colorspace_rec(
+    d: &mut doc.PdfDocument,
+    cs_id_in: idx.Id<types.ObjSlot>,
+    res_opt: Option<idx.Id<types.ObjSlot>>,
+    page_res_opt: Option<idx.Id<types.ObjSlot>>,
+    depth: u32,
+) -> Result<ImgCsSpec, error.PdfError> {
+    if depth > 6 {
+        return Result.Ok(make_cs(ImgCsKind.DeviceRGB));
+    }
+    let cs_id = d.resolve_obj_id(cs_id_in)?;
+    if d.store.is_dict(cs_id) {
+        if d.store.dict_get(cs_id, "Matrix").is_some() {
+            return parse_calrgb_dict(d, cs_id);
+        }
+        let rng = d.read_number_vec(cs_id, "Range")?;
+        if rng.len() >= 4 {
+            let mut lcs = make_cs(ImgCsKind.Lab);
+            lcs.lab_range = [rng[0], rng[1], rng[2], rng[3]];
+            return Result.Ok(lcs);
+        }
+        return parse_calgray_dict(d, cs_id);
+    }
+    let mut name_str = string.String.new();
+    let mut is_name = false;
+    let mut arr_ids = vec.Vec::<idx.Id<types.ObjSlot>>.new();
+    match d.store.get(cs_id) {
+        types.CosObj.Name(s) => {
+            is_name = true;
+            name_str = string.String.from_str(s.as_str());
+        }
+        types.CosObj.Array(arr) => {
+            arr_ids.extend_from_slice(arr.as_slice());
+        }
+        _ => {}
+    }
+
+    if is_name {
+        match name_str.as_str() {
+            "DeviceGray" | "G" => { return Result.Ok(make_cs(ImgCsKind.DeviceGray)); }
+            "DeviceRGB" | "RGB" => { return Result.Ok(make_cs(ImgCsKind.DeviceRGB)); }
+            "DeviceCMYK" | "CMYK" => { return Result.Ok(make_cs(ImgCsKind.DeviceCMYK)); }
+            _ => {}
+        }
+        match lookup_cs_resource(d, res_opt, page_res_opt, name_str.as_str())? {
+            Option.Some(found) => {
+                return parse_colorspace_rec(d, found, res_opt, page_res_opt, depth + 1);
+            }
+            Option.None => {
+                return match name_str.as_str() {
+                    "CalGray" => Result.Ok(make_cs(ImgCsKind.CalGray)),
+                    "CalRGB" => Result.Ok(make_cs(ImgCsKind.CalRGB)),
+                    "Lab" => Result.Ok(make_cs(ImgCsKind.Lab)),
+                    _ => Result.Ok(make_cs(ImgCsKind.DeviceRGB)),
+                };
+            }
+        }
+    }
+
+    if arr_ids.is_empty() {
+        return Result.Ok(make_cs(ImgCsKind.DeviceRGB));
+    }
+
+    let head_id = d.resolve_obj_id(arr_ids[0])?;
+    let mut head_name = string.String.new();
+    match d.store.get(head_id) {
+        types.CosObj.Name(s) => { head_name = string.String.from_str(s.as_str()); }
+        _ => {}
+    }
+    match head_name.as_str() {
+        "DeviceGray" => { return Result.Ok(make_cs(ImgCsKind.DeviceGray)); }
+        "DeviceRGB" => { return Result.Ok(make_cs(ImgCsKind.DeviceRGB)); }
+        "DeviceCMYK" => { return Result.Ok(make_cs(ImgCsKind.DeviceCMYK)); }
+        "CalGray" => {
+            if arr_ids.len() >= 2 {
+                let dict_id = d.resolve_obj_id(arr_ids[1])?;
+                return parse_calgray_dict(d, dict_id);
+            }
+            return Result.Ok(make_cs(ImgCsKind.CalGray));
+        }
+        "CalRGB" => {
+            if arr_ids.len() >= 2 {
+                let dict_id = d.resolve_obj_id(arr_ids[1])?;
+                return parse_calrgb_dict(d, dict_id);
+            }
+            return Result.Ok(make_cs(ImgCsKind.CalRGB));
+        }
+        "Lab" => {
+            let mut lcs = make_cs(ImgCsKind.Lab);
+            if arr_ids.len() >= 2 {
+                let dict_id = d.resolve_obj_id(arr_ids[1])?;
+                let rng = d.read_number_vec(dict_id, "Range")?;
+                if rng.len() >= 4 {
+                    lcs.lab_range = [rng[0], rng[1], rng[2], rng[3]];
+                }
+            }
+            return Result.Ok(lcs);
+        }
+        "ICCBased" if arr_ids.len() >= 2 => {
+            let prof_id = d.resolve_obj_id(arr_ids[1])?;
+            let n_comp = d.dict_get_int_resolved(prof_id, "N")?.unwrap_or(-1);
+            if n_comp == 1 { return Result.Ok(make_cs(ImgCsKind.DeviceGray)); }
+            if n_comp == 3 { return Result.Ok(make_cs(ImgCsKind.DeviceRGB)); }
+            if n_comp == 4 { return Result.Ok(make_cs(ImgCsKind.DeviceCMYK)); }
+            let Option.Some(alt_id) = d.store.dict_get(prof_id, "Alternate") else {
+                return Result.Ok(make_cs(ImgCsKind.DeviceRGB));
+            };
+            return parse_colorspace_rec(d, alt_id, res_opt, page_res_opt, depth + 1);
+        }
+        "Indexed" if arr_ids.len() >= 4 => {
+            let base_cs = parse_colorspace_rec(d, arr_ids[1], res_opt, page_res_opt, depth + 1)?;
+            let hival_id = d.resolve_obj_id(arr_ids[2])?;
+            let hival = match d.store.get(hival_id) {
+                types.CosObj.Int(v) => if *v >= 0 && *v <= 255 then (*v as% u32) else 255,
+                _ => 255,
+            };
+            let pal_id = d.resolve_obj_id(arr_ids[3])?;
+            let mut pal = vec.Vec::<u8>.new();
+            if d.store.is_stream(pal_id) {
+                pal = d.decode_stream(pal_id)?;
+            } else {
+                match d.store.get(pal_id) {
+                    types.CosObj.Str(s) => { pal.extend_from_slice(s.as_slice()); }
+                    _ => {}
+                }
+            }
+            return Result.Ok(ImgCsSpec.{
+                kind: ImgCsKind.Indexed,
+                base_kind: base_cs.kind,
+                hival: hival,
+                palette: pal,
+                lab_range: base_cs.lab_range,
+                cal_white: base_cs.cal_white,
+                cal_gamma: base_cs.cal_gamma,
+                cal_matrix: base_cs.cal_matrix,
+            });
+        }
+        "Separation" | "DeviceN" if arr_ids.len() >= 3 => {
+            return parse_colorspace_rec(d, arr_ids[2], res_opt, page_res_opt, depth + 1);
+        }
+        _ => {}
+    }
+    return Result.Ok(make_cs(ImgCsKind.DeviceRGB));
+}
+
+fn read_sample_u32(src: &[u8], wu: usize, ncomp: usize, bpc: u32, px: usize, comp: usize) -> u32 {
+    if bpc == 8 {
+        let idx = px * ncomp + comp;
+        return if idx < src.len() then (src[idx] as u32) else 0;
+    }
+    if bpc == 16 {
+        let idx = (px * ncomp + comp) * 2;
+        if idx + 1 < src.len() {
+            return ((src[idx] as u32) << 8) | (src[idx + 1] as u32);
+        }
+        return 0;
+    }
+    let y = px / wu;
+    let x = px % wu;
+    let row_bytes = (wu * ncomp * (bpc as usize) + 7) / 8;
+    let bit_pos = (x * ncomp + comp) * (bpc as usize);
+    let byte_idx = y * row_bytes + (bit_pos >> 3);
+    if byte_idx >= src.len() {
+        return 0;
+    }
+    let mask = (1 << bpc) - 1;
+    let shift = 8 - bpc - ((bit_pos & 7) as% u32);
+    return ((src[byte_idx] as u32) >> shift) & mask;
+}
+
+fn max_sample_f32(bpc: u32) -> f32 {
+    if bpc == 1 { return 1.0; }
+    if bpc == 2 { return 3.0; }
+    if bpc == 4 { return 15.0; }
+    if bpc == 16 { return 65535.0; }
+    return 255.0;
+}
+
+fn decode_smask_alpha(
+    d: &mut doc.PdfDocument,
+    img_id: idx.Id<types.ObjSlot>,
+    wu: usize,
+    hu: usize,
+    ncomp: usize,
+) -> Result<(vec.Vec<u8>, vec.Vec<f32>), error.PdfError> {
+    let mut smask_alpha = vec.Vec::<u8>.new();
+    let mut matte = vec.Vec::<f32>.new();
+    let Option.Some(sm_raw) = d.store.dict_get(img_id, "SMask") else {
+        return Result.Ok((smask_alpha, matte));
+    };
+    let sm_id = d.resolve_obj_id(sm_raw)?;
+    match d.store.get(sm_id) {
+        types.CosObj.Stream(_) => {}
+        _ => { return Result.Ok((smask_alpha, matte)); }
+    }
+
+    let sw_i = d.dict_get_int_resolved(sm_id, "Width")?.unwrap_or(0);
+    let sh_i = d.dict_get_int_resolved(sm_id, "Height")?.unwrap_or(0);
+    if sw_i <= 0 || sh_i <= 0 || sw_i > 16384 || sh_i > 16384 || sw_i * sh_i > 33_554_432 {
+        return Result.Ok((smask_alpha, matte));
+    }
+    let swu = sw_i as% usize;
+    let shu = sh_i as% usize;
+    let sbpc_raw = d.dict_get_int_resolved(sm_id, "BitsPerComponent")?.unwrap_or(8);
+    let sbpc: u32 = if d.is_jpx_stream(sm_id)
+        then 8
+        else if sbpc_raw == 1 || sbpc_raw == 2 || sbpc_raw == 4 || sbpc_raw == 8 || sbpc_raw == 16
+        then (sbpc_raw as% u32)
+        else 8;
+
+    let mut sm_raw_bytes = d.decode_stream(sm_id)?;
+    if d.is_jpx_stream(sm_id) {
+        let info = d.jpx_stream_info(sm_id)?;
+        jpx.keep_components(&mut sm_raw_bytes, info.components as usize, 1);
+    }
+    let sm_decode = d.read_number_vec(sm_id, "Decode")?;
+    let has_dec = sm_decode.len() >= 2;
+    let d0 = if has_dec then sm_decode[0] else 0.0;
+    let d1 = if has_dec then sm_decode[1] else 1.0;
+    let sm_max = max_sample_f32(sbpc);
+
+    let sm_count = swu * shu;
+    let mut sm_vals = vec.Vec::<u8>.with_capacity(sm_count);
+    for si in 0..sm_count {
+        let raw_s = read_sample_u32(sm_raw_bytes.as_slice(), swu, 1, sbpc, si, 0);
+        let t = (raw_s as~ f32) / sm_max;
+        let v = if has_dec then (d0 + t * (d1 - d0)).clamp(0.0, 1.0) else t;
+        sm_vals.push(dl.float01_to_u8(v));
+    }
+
+    if swu == wu && shu == hu {
+        smask_alpha = sm_vals;
+    } else {
+        smask_alpha.reserve(wu * hu);
+        for py in 0..hu {
+            let sy = (py * shu) / hu;
+            for px in 0..wu {
+                let sx = (px * swu) / wu;
+                smask_alpha.push(sm_vals[sy * swu + sx]);
+            }
+        }
+    }
+
+    let matte_nums = d.read_number_vec(sm_id, "Matte")?;
+    if matte_nums.len() >= ncomp {
+        for mi in 0..ncomp {
+            matte.push(matte_nums[mi]);
+        }
+    }
+
+    return Result.Ok((smask_alpha, matte));
+}
+
+fn decode_entry_to_rgba(
+    d: &mut doc.PdfDocument,
+    entry: &ImageEntry,
+) -> Result<(u32, u32, vec.Vec<u8>), error.PdfError> {
+    let img_id = entry.img_id;
+    let w = entry.info.width;
+    let h = entry.info.height;
+    let wu = w as usize;
+    let hu = h as usize;
+    // JPEG 2000 samples come out as 8 bits, whatever `/BitsPerComponent` says.
+    let is_jpx = d.is_jpx_stream(img_id);
+    let bpc: u32 = if is_jpx then 8 else entry.info.bpc;
+
+    let is_mask = d.dict_get_bool_resolved(img_id, "ImageMask")?.unwrap_or(false);
+    let mut cs = make_cs(ImgCsKind.DeviceGray);
+    if !is_mask {
+        match d.store.dict_get(img_id, "ColorSpace") {
+            Option.Some(cs_raw) => {
+                cs = parse_colorspace_rec(d, cs_raw, entry.res_opt, entry.page_res_opt, 0)?;
+            }
+            Option.None => {
+                if entry.info.color_space.as_str().eq("DeviceRGB") {
+                    cs = make_cs(ImgCsKind.DeviceRGB);
+                } else if entry.info.color_space.as_str().eq("DeviceCMYK") {
+                    cs = make_cs(ImgCsKind.DeviceCMYK);
+                }
+            }
+        }
+    }
+
+    let jpx_info = if is_jpx then Option.Some(d.jpx_stream_info(img_id)?) else Option.None;
+    match jpx_info {
+        Option.Some(info) => {
+            // A colour space for more components than the file has cannot be the right one.
+            if !is_mask && cs_ncomp(cs.kind) > (info.components as usize) {
+                cs = make_cs(match jpx.color_channels(info) {
+                    3 => ImgCsKind.DeviceRGB,
+                    4 => ImgCsKind.DeviceCMYK,
+                    _ => ImgCsKind.DeviceGray,
+                });
+            }
+        }
+        Option.None => {}
+    }
+
+    let ncomp = if is_mask then 1 else cs_ncomp(cs.kind);
+    let decode_nums = d.read_number_vec(img_id, "Decode")?;
+    let mut decode_pairs = vec.Vec::<(f32, f32)>.new();
+    if decode_nums.len() >= 2 * ncomp {
+        for ci in 0..ncomp {
+            decode_pairs.push((decode_nums[ci * 2], decode_nums[ci * 2 + 1]));
+        }
+    }
+    let invert_mask = if !decode_pairs.is_empty() then decode_pairs[0].0 > decode_pairs[0].1 else false;
+
+    let mut raw_decoded = d.decode_stream(img_id)?;
+    let (mut smask_alpha, mut matte) = decode_smask_alpha(d, img_id, wu, hu, ncomp)?;
+
+    let px_count_u64 = (wu as u64) * (hu as u64);
+    if px_count_u64 > 33_554_432 {
+        return Result.Err(error.PdfError.InvalidStream);
+    }
+    let px_count = px_count_u64 as% usize;
+    let is_indexed = match cs.kind {
+        ImgCsKind.Indexed => true,
+        _ => false,
+    };
+    match jpx_info {
+        Option.Some(info) => {
+            let have = info.components as usize;
+            let alpha_kind = if is_mask || is_indexed then 0 else eval.jpx_alpha_kind(d, img_id, have, ncomp)?;
+            if alpha_kind != 0 {
+                smask_alpha = eval.component_plane(raw_decoded.as_slice(), have, ncomp);
+                matte = eval.jpx_matte(d, img_id, alpha_kind, ncomp)?;
+            }
+            jpx.keep_components(&mut raw_decoded, have, ncomp);
+            if is_indexed {
+                eval.unscale_jpx_indices(raw_decoded.as_mut_slice(), decode_pairs.as_mut_slice(), info.bits_per_component);
+            }
+        }
+        Option.None => {}
+    }
+    let mut indexed_lut: [(u8, u8, u8); 256] = [(0, 0, 0); 256];
+    let use_indexed_lut = !is_mask && is_indexed && bpc <= 8;
+    if use_indexed_lut {
+        let max_lut: usize = if bpc == 1 then 1 else if bpc == 2 then 3 else if bpc == 4 then 15 else 255;
+        let lut_max_val = max_sample_f32(bpc);
+        for li in 0..(max_lut + 1) {
+            let fidx = if !decode_pairs.is_empty()
+                then decode_pairs[0].0 + ((li as~ f32) / lut_max_val) * (decode_pairs[0].1 - decode_pairs[0].0)
+                else (li as~ f32);
+            let dummy: [f32; 1] = [fidx];
+            let (rf, gf, bf) = eval_cs_color(&cs, &dummy);
+            indexed_lut[li] = (dl.float01_to_u8(rf), dl.float01_to_u8(gf), dl.float01_to_u8(bf));
+        }
+    }
+
+    let raw_sl = raw_decoded.as_slice();
+    let sm_sl = smask_alpha.as_slice();
+    let has_sm = sm_sl.len() >= px_count;
+
+    if !is_mask && bpc == 8 && matte.is_empty() {
+        let is_rgb = match cs.kind {
+            ImgCsKind.DeviceRGB => true,
+            _ => false,
+        };
+        let is_gray = match cs.kind {
+            ImgCsKind.DeviceGray => true,
+            _ => false,
+        };
+        if use_indexed_lut && raw_sl.len() >= px_count {
+            let mut rgba = vec.Vec.filled(px_count * 4, 255u8);
+            let dst = rgba.as_mut_slice();
+            for p in 0..px_count {
+                let (r, g, b) = indexed_lut[raw_sl[p] as usize];
+                let o = p * 4;
+                dst[o] = r;
+                dst[o + 1] = g;
+                dst[o + 2] = b;
+                if has_sm {
+                    dst[o + 3] = sm_sl[p];
+                }
+            }
+            return Result.Ok((w, h, rgba));
+        }
+        if is_rgb && decode_pairs.is_empty() && raw_sl.len() >= px_count * 3 {
+            let mut rgba = vec.Vec.filled(px_count * 4, 255u8);
+            let dst = rgba.as_mut_slice();
+            for p in 0..px_count {
+                let s = p * 3;
+                let o = p * 4;
+                dst[o] = raw_sl[s];
+                dst[o + 1] = raw_sl[s + 1];
+                dst[o + 2] = raw_sl[s + 2];
+                if has_sm {
+                    dst[o + 3] = sm_sl[p];
+                }
+            }
+            return Result.Ok((w, h, rgba));
+        }
+        if is_gray && decode_pairs.is_empty() && raw_sl.len() >= px_count {
+            let mut rgba = vec.Vec.filled(px_count * 4, 255u8);
+            let dst = rgba.as_mut_slice();
+            for p in 0..px_count {
+                let v = raw_sl[p];
+                let o = p * 4;
+                dst[o] = v;
+                dst[o + 1] = v;
+                dst[o + 2] = v;
+                if has_sm {
+                    dst[o + 3] = sm_sl[p];
+                }
+            }
+            return Result.Ok((w, h, rgba));
+        }
+    }
+
+    let mut rgba = vec.Vec::<u8>.with_capacity(px_count * 4);
+    let max_val = max_sample_f32(bpc);
+    let mut comp_buf = vec.Vec::<f32>.with_capacity(ncomp);
+
+    for p in 0..px_count {
+        let mut r: u8 = 0;
+        let mut g: u8 = 0;
+        let mut b: u8 = 0;
+        let mut a: u8 = 255;
+
+        if is_mask {
+            let s = read_sample_u32(raw_sl, wu, 1, bpc, p, 0);
+            let paint_bit = if invert_mask then (s != 0) else (s == 0);
+            if !paint_bit {
+                a = 0;
+            }
+        } else {
+            if p < sm_sl.len() {
+                a = sm_sl[p];
+            }
+            if use_indexed_lut {
+                let raw_idx = (read_sample_u32(raw_sl, wu, 1, bpc, p, 0) as usize) & 255;
+                let (lr, lg, lb) = indexed_lut[raw_idx];
+                r = lr;
+                g = lg;
+                b = lb;
+            } else {
+                match cs.kind {
+                    ImgCsKind.Indexed => {
+                        let raw_idx = read_sample_u32(raw_sl, wu, 1, bpc, p, 0);
+                        let fidx = if !decode_pairs.is_empty()
+                            then decode_pairs[0].0 + ((raw_idx as~ f32) / max_val) * (decode_pairs[0].1 - decode_pairs[0].0)
+                            else (raw_idx as~ f32);
+                        let dummy: [f32; 1] = [fidx];
+                        let (rf, gf, bf) = eval_cs_color(&cs, &dummy);
+                        r = dl.float01_to_u8(rf);
+                        g = dl.float01_to_u8(gf);
+                        b = dl.float01_to_u8(bf);
+                    }
+                    _ => {
+                        comp_buf.clear();
+                        for ci in 0..ncomp {
+                            let raw_s = read_sample_u32(raw_sl, wu, ncomp, bpc, p, ci);
+                            let t = (raw_s as~ f32) / max_val;
+                            let v = if !decode_pairs.is_empty()
+                                then decode_pairs[ci].0 + t * (decode_pairs[ci].1 - decode_pairs[ci].0)
+                                else match cs.kind {
+                                    ImgCsKind.Lab => if ci == 0
+                                        then t * 100.0
+                                        else if ci == 1
+                                        then cs.lab_range[0] + t * (cs.lab_range[1] - cs.lab_range[0])
+                                        else cs.lab_range[2] + t * (cs.lab_range[3] - cs.lab_range[2]),
+                                    _ => t,
+                                };
+                            comp_buf.push(v);
+                        }
+                        if matte.len() >= ncomp && a > 0 {
+                            let a_f = (a as~ f32) / 255.0;
+                            for ci in 0..ncomp {
+                                let unblended = matte[ci] + (comp_buf[ci] - matte[ci]) / a_f;
+                                comp_buf[ci] = match cs.kind {
+                                    ImgCsKind.Lab => if ci == 0
+                                        then unblended.clamp(0.0, 100.0)
+                                        else if ci == 1
+                                        then unblended.clamp(
+                                            cs.lab_range[0].min(cs.lab_range[1]),
+                                            cs.lab_range[0].max(cs.lab_range[1]),
+                                        )
+                                        else unblended.clamp(
+                                            cs.lab_range[2].min(cs.lab_range[3]),
+                                            cs.lab_range[2].max(cs.lab_range[3]),
+                                        ),
+                                    _ => unblended.clamp(0.0, 1.0),
+                                };
+                            }
+                        }
+                        let (rf, gf, bf) = eval_cs_color(&cs, comp_buf.as_slice());
+                        r = dl.float01_to_u8(rf);
+                        g = dl.float01_to_u8(gf);
+                        b = dl.float01_to_u8(bf);
+                    }
+                }
+            }
+        }
+        rgba.extend_from_slice(&[r, g, b, a]);
+    }
+
+    return Result.Ok((w, h, rgba));
+}
+
+// Packs RGBA to RGB in place when every pixel is opaque. Returns false, and changes nothing, when one is not.
+fn pack_opaque_rgb(rgba: &mut vec.Vec<u8>) -> bool {
+    let n = rgba.len() / 4;
+    let px = rgba.as_mut_slice();
+    let mut seen = u8x16.splat(255);
+    let mut i = 0usize;
+    while i + 4 <= n {
+        seen = seen & u8x16.load(px, i * 4);
+        i = i + 4;
+    }
+    let mut a = seen.extract::<3>() & seen.extract::<7>() & seen.extract::<11>() & seen.extract::<15>();
+    while i < n {
+        a = a & px[i * 4 + 3];
+        i = i + 1;
+    }
+    if a != 255 { return false; }
+
+    // Each store ends at or before the end of the load it comes from, so no pixel is overwritten before it is read.
+    i = 0;
+    while i + 4 <= n {
+        let v = u8x16.load(px, i * 4);
+        v.permute::<[0, 1, 2, 4, 5, 6, 8, 9, 10, 12, 13, 14, 15, 15, 15, 15]>().store(px, i * 3);
+        i = i + 4;
+    }
+    while i < n {
+        px[i * 3] = px[i * 4];
+        px[i * 3 + 1] = px[i * 4 + 1];
+        px[i * 3 + 2] = px[i * 4 + 2];
+        i = i + 1;
+    }
+    rgba.truncate(n * 3);
+    return true;
+}
+
+pub fn extract_image_png_from_doc(
+    d: &mut doc.PdfDocument,
+    image_index: usize,
+) -> Result<vec.Vec<u8>, error.PdfError> {
+    let entries = collect_all_images(d)?;
+    if image_index >= entries.len() {
+        return Result.Err(error.PdfError.ObjectNotFound);
+    }
+    let (w, h, mut px) = decode_entry_to_rgba(d, &entries[image_index])?;
+    if pack_opaque_rgb(&mut px) { return Result.Ok(png.encode_rgb_png(w, h, px.as_slice())); }
+    return Result.Ok(png.encode_rgba_png(w, h, px.as_slice()));
+}
+
+pub fn extract_image_png_maybe_pw(
+    bytes: &[u8],
+    pw_opt: Option<&[u8]>,
+    image_index: usize,
+) -> Result<vec.Vec<u8>, error.PdfError> {
+    let mut d = doc.open_maybe_with_password(vec.Vec.from_slice(bytes), pw_opt)?;
+    return extract_image_png_from_doc(&mut d, image_index);
+}
+
+pub fn extract_image_png(bytes: &[u8], image_index: usize) -> Result<vec.Vec<u8>, error.PdfError> {
+    return extract_image_png_maybe_pw(bytes, Option.None, image_index);
+}
+
+// ============================================================================
+// Unit tests
+// ============================================================================
+
+test fn pack_opaque_rgb_keeps_colours_and_refuses_any_alpha() {
+    for n in 1..23usize {
+        let mut rgba = vec.Vec::<u8>.with_capacity(n * 4);
+        let mut rgb = vec.Vec::<u8>.with_capacity(n * 3);
+        for i in 0..(n * 3) {
+            let v = ((i * 37 + 5) & 255) as% u8;
+            rgb.push(v);
+            rgba.push(v);
+            if i % 3 == 2 { rgba.push(255); }
+        }
+        for k in 0..n {
+            let mut one = vec.Vec.from_slice(rgba.as_slice());
+            one.as_mut_slice()[k * 4 + 3] = 254;
+            let before = vec.Vec.from_slice(one.as_slice());
+            debug.assert(!pack_opaque_rgb(&mut one), "one pixel is not opaque");
+            debug.assert(one.as_slice().eq(before.as_slice()), "a refused image is unchanged");
+        }
+        debug.assert(pack_opaque_rgb(&mut rgba), "all pixels are opaque");
+        debug.assert(rgba.as_slice().eq(rgb.as_slice()), "packed colours");
+    }
+}
+
+test fn extract_images_lists_and_decodes_rgb_rgba_gray_jpeg_and_encrypted() {
+    // 1. RGB PNG page, RGBA PNG (with SMask) page, and JPEG page via DocumentBuilder
+    let rgb_px: [u8; 12] = [
+        255, 0, 0,
+        0, 255, 0,
+        0, 0, 255,
+        250, 200, 100,
+    ];
+    let rgb_png = png.encode_rgb_png(2, 2, &rgb_px);
+
+    let rgba_px: [u8; 16] = [
+        10, 20, 30, 255,
+        40, 50, 60, 128,
+        70, 80, 90, 64,
+        100, 110, 120, 0,
+    ];
+    let rgba_png = png.encode_rgba_png(2, 2, &rgba_px);
+
+    let mut jpg_src = vec.Vec::<u8>.with_capacity(8 * 8 * 3);
+    for i in 0usize..(8 * 8) {
+        jpg_src.extend_from_slice(&[200u8, 100, 50]);
+    }
+    let jpg_bytes = jpeg.encode_rgb(jpg_src.as_slice(), 8, 8, 95).unwrap();
+
+    let mut db = builder.DocumentBuilder.new();
+    let _ = db.add_png_page(100.0, 100.0, rgb_png.as_slice()).unwrap();
+    let _ = db.add_png_page(100.0, 100.0, rgba_png.as_slice()).unwrap();
+    let _ = db.add_jpeg_from_bytes(100.0, 100.0, jpg_bytes.as_slice()).unwrap();
+    let pdf_bytes = db.build();
+
+    let infos = list_images(pdf_bytes.as_slice()).unwrap();
+    debug.assert(infos.len() == 3, "3 images listed");
+    debug.assert(infos[0].page_index == 0 && infos[0].width == 2 && infos[0].height == 2, "img 0 dims");
+    debug.assert(infos[0].color_space.as_str().eq("DeviceRGB") && infos[0].filter.as_str().eq("FlateDecode"), "img 0 cs/filter");
+    debug.assert(infos[1].page_index == 1 && infos[1].width == 2 && infos[1].height == 2, "img 1 dims");
+    debug.assert(infos[2].page_index == 2 && infos[2].width == 8 && infos[2].height == 8, "img 2 jpeg dims");
+    debug.assert(infos[2].filter.as_str().eq("DCTDecode"), "img 2 DCTDecode filter");
+
+    // Extract RGB image -> PNG roundtrip
+    let ext0 = extract_image_png(pdf_bytes.as_slice(), 0).unwrap();
+    let dec0 = png.decode_png(ext0.as_slice()).unwrap();
+    debug.assert(dec0.width == 2 && dec0.height == 2, "extracted RGB dims");
+    debug.assert(dec0.pixels[0] == 255 && dec0.pixels[1] == 0 && dec0.pixels[2] == 0, "extracted RGB pixel 0");
+    debug.assert(dec0.pixels[9] == 250 && dec0.pixels[10] == 200 && dec0.pixels[11] == 100, "extracted RGB pixel 3");
+    debug.assert(dec0.color_type.eq(&png.PngColorType.Rgb), "opaque image is written as RGB");
+
+    // Extract RGBA (with SMask) image -> preserves alpha
+    let ext1 = extract_image_png(pdf_bytes.as_slice(), 1).unwrap();
+    let dec1 = png.decode_png(ext1.as_slice()).unwrap();
+    debug.assert(dec1.width == 2 && dec1.height == 2 && dec1.alpha.len() == 4, "extracted RGBA alpha len");
+    debug.assert(dec1.color_type.eq(&png.PngColorType.Rgba), "image with alpha stays RGBA");
+    debug.assert(dec1.alpha[0] == 255 && dec1.alpha[1] == 128 && dec1.alpha[2] == 64 && dec1.alpha[3] == 0, "extracted RGBA SMask alpha");
+
+    // Extract JPEG image -> valid 8x8 PNG
+    let ext2 = extract_image_png(pdf_bytes.as_slice(), 2).unwrap();
+    let dec2 = png.decode_png(ext2.as_slice()).unwrap();
+    debug.assert(dec2.width == 8 && dec2.height == 8, "extracted JPEG dims");
+
+    // Out-of-range index returns ObjectNotFound
+    match extract_image_png(pdf_bytes.as_slice(), 3) {
+        Result.Err(error.PdfError.ObjectNotFound) => {}
+        _ => { debug.assert(false, "oob image index returns ObjectNotFound"); }
+    }
+
+    // Encrypted PDF roundtrip
+    let enc_pdf = encrypt.encrypt_pdf(pdf_bytes.as_slice(), mem.str_bytes("userpw"), mem.str_bytes("ownerpw"), -4, true).unwrap();
+    let enc_infos = list_images_maybe_pw(enc_pdf.as_slice(), Option.Some(mem.str_bytes("userpw"))).unwrap();
+    debug.assert(enc_infos.len() == 3, "encrypted PDF lists 3 images");
+    let enc_ext0 = extract_image_png_maybe_pw(enc_pdf.as_slice(), Option.Some(mem.str_bytes("userpw")), 0).unwrap();
+    let enc_dec0 = png.decode_png(enc_ext0.as_slice()).unwrap();
+    debug.assert(enc_dec0.pixels[0] == 255 && enc_dec0.pixels[1] == 0 && enc_dec0.pixels[2] == 0, "encrypted image extracted");
+
+    // 2. Custom COS PDF with DeviceGray + Form XObject + duplicate image ref + 16-bit Gray
+    let mut store = types.CosStore.new();
+    let mut objs = vec.Vec::<writer.IndirectObj>.new();
+    let r_cat = types.ObjRef.{ num: 1, gen: 0 };
+    let r_pages = types.ObjRef.{ num: 2, gen: 0 };
+    let r_page = types.ObjRef.{ num: 3, gen: 0 };
+    let r_img_gray = types.ObjRef.{ num: 4, gen: 0 };
+    let r_img_16 = types.ObjRef.{ num: 5, gen: 0 };
+    let r_form = types.ObjRef.{ num: 6, gen: 0 };
+
+    let mut cat = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut cat, "Type", store.add_name("Catalog"));
+    types.entries_set(&mut cat, "Pages", store.add_ref(r_pages));
+    objs.push(writer.IndirectObj.{ obj_ref: r_cat, id: store.add_dict(cat) });
+
+    let mut kids = vec.Vec::<idx.Id<types.ObjSlot>>.new();
+    kids.push(store.add_ref(r_page));
+    let mut pages = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut pages, "Type", store.add_name("Pages"));
+    types.entries_set(&mut pages, "Kids", store.add_array(kids));
+    types.entries_set(&mut pages, "Count", store.add_int(1));
+    objs.push(writer.IndirectObj.{ obj_ref: r_pages, id: store.add_dict(pages) });
+
+    // Gray 2x1 image (FlateDecode)
+    let gray_raw: [u8; 2] = [0, 200];
+    let mut d_g = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut d_g, "Type", store.add_name("XObject"));
+    types.entries_set(&mut d_g, "Subtype", store.add_name("Image"));
+    types.entries_set(&mut d_g, "Width", store.add_int(2));
+    types.entries_set(&mut d_g, "Height", store.add_int(1));
+    types.entries_set(&mut d_g, "ColorSpace", store.add_name("DeviceGray"));
+    types.entries_set(&mut d_g, "BitsPerComponent", store.add_int(8));
+    types.entries_set(&mut d_g, "Filter", store.add_name("FlateDecode"));
+    objs.push(writer.IndirectObj.{ obj_ref: r_img_gray, id: store.add_stream(d_g, deflate.zlib_compress(&gray_raw)) });
+
+    // 16-bit 2x1 Gray image inside Form XObject
+    let gray16_raw: [u8; 4] = [0x80, 0x00, 0xFF, 0xFF];
+    let mut d_g16 = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut d_g16, "Type", store.add_name("XObject"));
+    types.entries_set(&mut d_g16, "Subtype", store.add_name("Image"));
+    types.entries_set(&mut d_g16, "Width", store.add_int(2));
+    types.entries_set(&mut d_g16, "Height", store.add_int(1));
+    types.entries_set(&mut d_g16, "ColorSpace", store.add_name("DeviceGray"));
+    types.entries_set(&mut d_g16, "BitsPerComponent", store.add_int(16));
+    objs.push(writer.IndirectObj.{ obj_ref: r_img_16, id: store.add_stream(d_g16, vec.Vec.from_slice(&gray16_raw)) });
+
+    let mut form_xobj = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut form_xobj, "Im16", store.add_ref(r_img_16));
+    types.entries_set(&mut form_xobj, "ImDup", store.add_ref(r_img_gray));
+    let mut form_res = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut form_res, "XObject", store.add_dict(form_xobj));
+    let form_bbox = vec.Vec.from_slice(&[store.add_int(0), store.add_int(0), store.add_int(100), store.add_int(100)]);
+    let mut d_form = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut d_form, "Type", store.add_name("XObject"));
+    types.entries_set(&mut d_form, "Subtype", store.add_name("Form"));
+    types.entries_set(&mut d_form, "BBox", store.add_array(form_bbox));
+    types.entries_set(&mut d_form, "Resources", store.add_dict(form_res));
+    objs.push(writer.IndirectObj.{ obj_ref: r_form, id: store.add_stream(d_form, vec.Vec::<u8>.new()) });
+
+    let mut pg_xobj = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut pg_xobj, "ImGray", store.add_ref(r_img_gray));
+    types.entries_set(&mut pg_xobj, "Fm0", store.add_ref(r_form));
+    let mut pg_res = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut pg_res, "XObject", store.add_dict(pg_xobj));
+    let mbox = vec.Vec.from_slice(&[store.add_int(0), store.add_int(0), store.add_int(100), store.add_int(100)]);
+    let mut d_page = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut d_page, "Type", store.add_name("Page"));
+    types.entries_set(&mut d_page, "Parent", store.add_ref(r_pages));
+    types.entries_set(&mut d_page, "MediaBox", store.add_array(mbox));
+    types.entries_set(&mut d_page, "Resources", store.add_dict(pg_res));
+    objs.push(writer.IndirectObj.{ obj_ref: r_page, id: store.add_dict(d_page) });
+
+    let custom_pdf = writer.write_pdf(&store, objs.as_slice(), r_cat, Option.None);
+    let custom_infos = list_images(custom_pdf.as_slice()).unwrap();
+    debug.assert(custom_infos.len() == 2, "deduped 2 unique images across page + Form XObject");
+    debug.assert(custom_infos[0].name.as_str().eq("ImGray") && custom_infos[0].color_space.as_str().eq("DeviceGray"), "custom img 0 DeviceGray");
+    debug.assert(custom_infos[1].name.as_str().eq("Im16") && custom_infos[1].bpc == 16 && custom_infos[1].filter.as_str().eq("None"), "custom img 1 16-bit inside Form");
+
+    let ext_g = extract_image_png(custom_pdf.as_slice(), 0).unwrap();
+    let dec_g = png.decode_png(ext_g.as_slice()).unwrap();
+    debug.assert(dec_g.pixels[0] == 0 && dec_g.pixels[3] == 200, "DeviceGray decoded");
+
+    let ext_16 = extract_image_png(custom_pdf.as_slice(), 1).unwrap();
+    let dec_16 = png.decode_png(ext_16.as_slice()).unwrap();
+    debug.assert(dec_16.pixels[0] >= 127 && dec_16.pixels[0] <= 129 && dec_16.pixels[3] == 255, "16-bit gray decoded");
+}

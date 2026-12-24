@@ -1,0 +1,128 @@
+// ICO and CUR: the largest image, a PNG or a BMP without file header.
+
+import image;
+import read.bmp;
+import read.png;
+import std.slice;
+import std.vec;
+
+const HEADER: usize = 6;
+const ENTRY: usize = 16;
+
+struct Entry {
+    offset: usize,
+    size: usize,
+    width: usize,
+    height: usize,
+    // Bytes per pixel in Skia, which takes the image with the most bytes.
+    weight: usize,
+}
+
+impl Copy for Entry {}
+
+pub fn is_ico(file: &[u8]) -> bool {
+    return image.has(file, 0, &[0u8, 0, 1, 0]) || image.has(file, 0, &[0u8, 0, 2, 0]);
+}
+
+fn read_entry(file: &[u8], offset: usize, size: usize) -> Option<Entry> {
+    let b = &file[offset..offset + size];
+    let mut e = Entry.{ offset: offset, size: size, width: 0, height: 0, weight: 4 };
+    if png.is_png(b) {
+        let h = png.read_head(b)?;
+        e.width = h.width;
+        e.height = h.height;
+        if h.is_plain_gray() {
+            e.weight = 1;
+        }
+    } else {
+        let h = bmp.read_from(b, 0, true)?;
+        e.width = h.width;
+        e.height = h.height;
+    }
+    return Option.Some(e);
+}
+
+// By offset; equal ones in the order of the directory.
+fn comes_first(a: &(usize, usize, usize), b: &(usize, usize, usize)) -> bool {
+    return a.0 < b.0 || (a.0 == b.0 && a.2 < b.2);
+}
+
+// The usable images in the order of the file.
+fn read_entries(file: &[u8]) -> Option<vec.Vec<Entry>> {
+    let n = image.le16(file, 4);
+    if !is_ico(file) || n == 0 || file.len() < HEADER + n * ENTRY {
+        return Option.None;
+    }
+    let mut order = vec.Vec::<(usize, usize, usize)>.new();
+    for i in 0..n {
+        let at = HEADER + i * ENTRY;
+        order.push((image.le32(file, at + 12), image.le32(file, at + 8), i));
+    }
+    slice.sort_by(order.as_mut_slice(), comes_first);
+    let mut list = vec.Vec::<Entry>.new();
+    let mut end = HEADER + n * ENTRY;
+    for o in &order {
+        let (offset, size, _) = *o;
+        if offset < end {
+            continue;
+        }
+        if offset > file.len() || file.len() - offset < size {
+            break;
+        }
+        end = offset + size;
+        match read_entry(file, offset, size) {
+            Option.Some(e) => {
+                list.push(e);
+            }
+            Option.None => {}
+        }
+    }
+    return if list.is_empty() then Option.None else Option.Some(list);
+}
+
+fn largest(list: &vec.Vec<Entry>) -> Entry {
+    let mut best = list[0];
+    for e in list {
+        if e.width * e.height * e.weight > best.width * best.height * best.weight {
+            best = *e;
+        }
+    }
+    return best;
+}
+
+pub fn read_info(file: &[u8]) -> Option<image.Info> {
+    let list = read_entries(file)?;
+    let best = largest(&list);
+    let mut i = image.info(image.Format.Ico, best.width, best.height);
+    i.alpha = true;
+    return Option.Some(i);
+}
+
+fn decode_entry(b: &[u8]) -> Result<image.Pixels, image.Fail> {
+    if png.is_png(b) {
+        return png.decode(b);
+    }
+    let h = bmp.read_from(b, 0, true).ok_or(image.Fail.Format)?;
+    return bmp.decode(&h, b);
+}
+
+pub fn decode(file: &[u8]) -> Result<image.Pixels, image.Fail> {
+    let list = read_entries(file).ok_or(image.Fail.Format)?;
+    let best = largest(&list);
+    let mut fail = image.Fail.Format;
+    for e in &list {
+        if e.width != best.width || e.height != best.height || e.weight != best.weight {
+            continue;
+        }
+        let result = decode_entry(&file[e.offset..e.offset + e.size]);
+        match result {
+            Result.Ok(img) => {
+                return Result.Ok(img);
+            }
+            Result.Err(e) => {
+                fail = e;
+            }
+        }
+    }
+    return Result.Err(fail);
+}

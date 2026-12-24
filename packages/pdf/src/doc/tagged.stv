@@ -1,0 +1,2805 @@
+// PDF 1.7 §14.7 Logical Structure & Tagged PDF (/MarkInfo, /StructTreeRoot, /StructElem).
+
+import chars;
+import cos.doc;
+import cos.encrypt;
+import cos.lexer;
+import cos.types;
+import cos.writer;
+import crypto.pdf_sec;
+import crypto.rc4;
+import doc.ops;
+import error;
+import render.display_list as dl;
+import std.debug;
+import std.idx;
+import std.map;
+import std.mem;
+import std.string;
+import std.vec;
+
+pub struct StructElem {
+    pub role: string.String,
+    pub raw_role: string.String,
+    pub title: string.String,
+    pub alt: string.String,
+    pub actual_text: string.String,
+    pub lang: string.String,
+    pub page_index: Option<usize>,
+    pub mcids: vec.Vec<u32>,
+    pub parent: Option<usize>,
+    pub children: vec.Vec<usize>,
+}
+
+pub struct StructTree {
+    pub is_marked: bool,
+    pub has_struct_tree: bool,
+    pub lang: string.String,
+    pub elems: vec.Vec<StructElem>,
+    pub roots: vec.Vec<usize>,
+}
+
+fn clone_elem(e: &StructElem) -> StructElem {
+    let mut mcids = vec.Vec::<u32>.with_capacity(e.mcids.len());
+    for mcid in &e.mcids {
+        mcids.push(*mcid);
+    }
+    let mut children = vec.Vec::<usize>.with_capacity(e.children.len());
+    for child in &e.children {
+        children.push(*child);
+    }
+    return StructElem.{
+        role: string.String.from_str(e.role.as_str()),
+        raw_role: string.String.from_str(e.raw_role.as_str()),
+        title: string.String.from_str(e.title.as_str()),
+        alt: string.String.from_str(e.alt.as_str()),
+        actual_text: string.String.from_str(e.actual_text.as_str()),
+        lang: string.String.from_str(e.lang.as_str()),
+        page_index: e.page_index,
+        mcids: mcids,
+        parent: e.parent,
+        children: children,
+    };
+}
+
+impl StructTree {
+    pub fn new() -> StructTree {
+        return StructTree.{
+            is_marked: true,
+            has_struct_tree: false,
+            lang: string.String.new(),
+            elems: vec.Vec::<StructElem>.new(),
+            roots: vec.Vec::<usize>.new(),
+        };
+    }
+
+    pub fn clone_tree(&self) -> StructTree {
+        let mut elems = vec.Vec::<StructElem>.with_capacity(self.elems.len());
+        for el in &self.elems {
+            elems.push(clone_elem(el));
+        }
+        let mut roots = vec.Vec::<usize>.with_capacity(self.roots.len());
+        for r in &self.roots {
+            roots.push(*r);
+        }
+        return StructTree.{
+            is_marked: self.is_marked,
+            has_struct_tree: self.has_struct_tree,
+            lang: string.String.from_str(self.lang.as_str()),
+            elems: elems,
+            roots: roots,
+        };
+    }
+
+    pub fn add_root(&mut self, role: &str) -> usize {
+        let idx = self.elems.len();
+        self.elems.push(StructElem.{
+            role: string.String.from_str(role),
+            raw_role: string.String.from_str(role),
+            title: string.String.new(),
+            alt: string.String.new(),
+            actual_text: string.String.new(),
+            lang: string.String.new(),
+            page_index: Option.None,
+            mcids: vec.Vec::<u32>.new(),
+            parent: Option.None,
+            children: vec.Vec::<usize>.new(),
+        });
+        self.roots.push(idx);
+        self.has_struct_tree = true;
+        return idx;
+    }
+
+    pub fn add_child(&mut self, parent_idx: usize, role: &str) -> usize {
+        let idx = self.elems.len();
+        self.elems.push(StructElem.{
+            role: string.String.from_str(role),
+            raw_role: string.String.from_str(role),
+            title: string.String.new(),
+            alt: string.String.new(),
+            actual_text: string.String.new(),
+            lang: string.String.new(),
+            page_index: Option.None,
+            mcids: vec.Vec::<u32>.new(),
+            parent: Option.Some(parent_idx),
+            children: vec.Vec::<usize>.new(),
+        });
+        if parent_idx < self.elems.len() {
+            self.elems[parent_idx].children.push(idx);
+        }
+        return idx;
+    }
+
+    pub fn set_title(&mut self, elem_idx: usize, title: &str) {
+        if elem_idx < self.elems.len() {
+            self.elems[elem_idx].title = string.String.from_str(title);
+        }
+    }
+
+    pub fn set_alt(&mut self, elem_idx: usize, alt: &str) {
+        if elem_idx < self.elems.len() {
+            self.elems[elem_idx].alt = string.String.from_str(alt);
+        }
+    }
+
+    pub fn set_actual_text(&mut self, elem_idx: usize, text: &str) {
+        if elem_idx < self.elems.len() {
+            self.elems[elem_idx].actual_text = string.String.from_str(text);
+        }
+    }
+
+    pub fn set_lang(&mut self, elem_idx: usize, lang: &str) {
+        if elem_idx < self.elems.len() {
+            self.elems[elem_idx].lang = string.String.from_str(lang);
+        }
+    }
+
+    pub fn set_page(&mut self, elem_idx: usize, page_index: usize) {
+        if elem_idx < self.elems.len() {
+            self.elems[elem_idx].page_index = Option.Some(page_index);
+        }
+    }
+
+    pub fn add_mcid(&mut self, elem_idx: usize, mcid: u32) {
+        if elem_idx < self.elems.len() {
+            self.elems[elem_idx].mcids.push(mcid);
+        }
+    }
+}
+
+fn lookup_page_index(page_map: &map.HashMap<u32, usize>, obj_num: u32) -> Option<usize> {
+    return match page_map.get(&obj_num) {
+        Option.Some(v) => Option.Some(*v),
+        Option.None => Option.None,
+    };
+}
+
+fn decode_text_id(d: &mut doc.PdfDocument, raw_id: idx.Id<types.ObjSlot>) -> Result<string.String, error.PdfError> {
+    let val_id = d.resolve_obj_id(raw_id)?;
+    return match d.store.get(val_id) {
+        types.CosObj.Str(bytes) => Result.Ok(ops.decode_pdf_text_string(bytes.as_slice())),
+        _ => Result.Ok(string.String.new()),
+    };
+}
+
+fn read_text_entry(d: &mut doc.PdfDocument, dict_id: idx.Id<types.ObjSlot>, key: &str) -> Result<string.String, error.PdfError> {
+    let mut raw_id = idx.Id::<types.ObjSlot>.none();
+    match d.store.dict_get(dict_id, key) {
+        Option.Some(id) => { raw_id = id; }
+        Option.None => { return Result.Ok(string.String.new()); }
+    }
+    return decode_text_id(d, raw_id);
+}
+
+fn read_role_map(
+    d: &mut doc.PdfDocument,
+    str_root_id: idx.Id<types.ObjSlot>,
+) -> Result<map.HashMap<string.String, string.String>, error.PdfError> {
+    let mut role_map = map.HashMap::<string.String, string.String>.new();
+    let mut rm_raw = idx.Id::<types.ObjSlot>.none();
+    match d.store.dict_get(str_root_id, "RoleMap") {
+        Option.Some(id) => { rm_raw = id; }
+        Option.None => { return Result.Ok(role_map); }
+    }
+    let rm_id = d.resolve_obj_id(rm_raw)?;
+    let mut pairs = vec.Vec::<(string.String, idx.Id<types.ObjSlot>)>.new();
+    match d.store.get(rm_id) {
+        types.CosObj.Dict(entries) => {
+            for e in entries {
+                pairs.push((string.String.from_str(e.key.as_str()), e.val));
+            }
+        }
+        _ => {}
+    }
+    for pair in &pairs {
+        let val_id = d.resolve_obj_id(pair.1)?;
+        match d.store.get(val_id) {
+            types.CosObj.Name(target) => {
+                let _ = role_map.insert(string.String.from_str(pair.0.as_str()), string.String.from_str(target.as_str()));
+            }
+            _ => {}
+        }
+    }
+    return Result.Ok(role_map);
+}
+
+fn parse_k_entry(
+    d: &mut doc.PdfDocument,
+    item_id: idx.Id<types.ObjSlot>,
+    parent_idx: Option<usize>,
+    page_map: &map.HashMap<u32, usize>,
+    role_map: &map.HashMap<string.String, string.String>,
+    visited: &mut vec.Vec<u32>,
+    tree: &mut StructTree,
+    depth: u32,
+) -> Result<(), error.PdfError> {
+    let mut budget: u32 = 200_000;
+    return parse_k_entry_inner(d, item_id, parent_idx, page_map, role_map, visited, tree, &mut budget, depth);
+}
+
+rec fn parse_k_entry_inner(
+    d: &mut doc.PdfDocument,
+    item_id: idx.Id<types.ObjSlot>,
+    parent_idx: Option<usize>,
+    page_map: &map.HashMap<u32, usize>,
+    role_map: &map.HashMap<string.String, string.String>,
+    visited: &mut vec.Vec<u32>,
+    tree: &mut StructTree,
+    budget: &mut u32,
+    depth: u32,
+) -> Result<(), error.PdfError> {
+    if depth > 64 || *budget == 0 {
+        return Result.Err(error.PdfError.RecursionLimit);
+    }
+    *budget = *budget - 1;
+
+    let mut obj_num: Option<u32> = Option.None;
+    let mut resolved_id = item_id;
+    match d.store.get(item_id) {
+        types.CosObj.Ref(r) => {
+            let rnum = r.num;
+            if visited.as_slice().find(rnum).is_some() {
+                return Result.Err(error.PdfError.RecursionLimit);
+            }
+            visited.push(rnum);
+            obj_num = Option.Some(rnum);
+            resolved_id = d.get_object(rnum)?;
+        }
+        _ => {}
+    }
+
+    let mut is_int = false;
+    let mut int_val: i64 = 0;
+    let mut arr_items = vec.Vec::<idx.Id<types.ObjSlot>>.new();
+    let mut is_arr = false;
+    let mut is_dict = false;
+    let mut type_raw: Option<idx.Id<types.ObjSlot>> = Option.None;
+    let mut mcid_raw: Option<idx.Id<types.ObjSlot>> = Option.None;
+    let mut pg_raw: Option<idx.Id<types.ObjSlot>> = Option.None;
+    let mut s_raw_opt: Option<idx.Id<types.ObjSlot>> = Option.None;
+    let mut t_raw_opt: Option<idx.Id<types.ObjSlot>> = Option.None;
+    let mut alt_raw_opt: Option<idx.Id<types.ObjSlot>> = Option.None;
+    let mut actual_raw_opt: Option<idx.Id<types.ObjSlot>> = Option.None;
+    let mut lang_raw_opt: Option<idx.Id<types.ObjSlot>> = Option.None;
+    let mut k_raw_opt: Option<idx.Id<types.ObjSlot>> = Option.None;
+
+    match d.store.get(resolved_id) {
+        types.CosObj.Int(n) => {
+            is_int = true;
+            int_val = *n;
+        }
+        types.CosObj.Array(arr) => {
+            is_arr = true;
+            for item in arr {
+                arr_items.push(*item);
+            }
+        }
+        types.CosObj.Dict(es) => {
+            is_dict = true;
+            for e in es {
+                let kb = mem.str_bytes(e.key.as_str());
+                let kl = kb.len();
+                if kl == 1 {
+                    let b0 = kb[0];
+                    if b0 == 0x53 {
+                        s_raw_opt = Option.Some(e.val);
+                    } else if b0 == 0x4B {
+                        k_raw_opt = Option.Some(e.val);
+                    } else if b0 == 0x54 {
+                        t_raw_opt = Option.Some(e.val);
+                    }
+                } else if kl == 2 && kb[0] == 0x50 && kb[1] == 0x67 {
+                    pg_raw = Option.Some(e.val);
+                } else if kl == 3 && kb.eq(mem.str_bytes("Alt")) {
+                    alt_raw_opt = Option.Some(e.val);
+                } else if kl == 4 {
+                    if kb.eq(mem.str_bytes("Type")) {
+                        type_raw = Option.Some(e.val);
+                    } else if kb.eq(mem.str_bytes("MCID")) {
+                        mcid_raw = Option.Some(e.val);
+                    } else if kb.eq(mem.str_bytes("Lang")) {
+                        lang_raw_opt = Option.Some(e.val);
+                    }
+                } else if kl == 10 && kb.eq(mem.str_bytes("ActualText")) {
+                    actual_raw_opt = Option.Some(e.val);
+                }
+            }
+        }
+        _ => {}
+    }
+
+    if is_int {
+        match parent_idx {
+            Option.Some(pidx) => {
+                if int_val >= 0 && int_val <= 0xFFFF_FFFF {
+                    tree.elems[pidx].mcids.push(int_val as% u32);
+                }
+            }
+            Option.None => {}
+        }
+        match obj_num {
+            Option.Some(_) => { let _ = visited.pop(); }
+            Option.None => {}
+        }
+        return Result.Ok(());
+    }
+
+    if is_arr {
+        for item in &arr_items {
+            parse_k_entry_inner(d, *item, parent_idx, page_map, role_map, visited, tree, budget, depth + 1)?;
+        }
+        match obj_num {
+            Option.Some(_) => { let _ = visited.pop(); }
+            Option.None => {}
+        }
+        return Result.Ok(());
+    }
+
+    if is_dict {
+        // Check for Marked Content Reference dictionary (/Type /MCR).
+        let mut is_mcr = false;
+        match type_raw {
+            Option.Some(tr_id) => {
+                let tv_id = d.resolve_obj_id(tr_id)?;
+                match d.store.get(tv_id) {
+                    types.CosObj.Name(tname) => {
+                        if tname.as_str().eq("MCR") {
+                            is_mcr = true;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Option.None => {}
+        }
+        if is_mcr {
+            match parent_idx {
+                Option.Some(pidx) => {
+                    match mcid_raw {
+                        Option.Some(m_id) => {
+                            let mv_id = d.resolve_obj_id(m_id)?;
+                            match d.store.get(mv_id) {
+                                types.CosObj.Int(m) => {
+                                    if *m >= 0 && *m <= 0xFFFF_FFFF {
+                                        tree.elems[pidx].mcids.push((*m) as% u32);
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                        Option.None => {}
+                    }
+                    if tree.elems[pidx].page_index.is_none() {
+                        match pg_raw {
+                            Option.Some(pr_id) => {
+                                match d.store.get(pr_id) {
+                                    types.CosObj.Ref(pg_ref) => {
+                                        tree.elems[pidx].page_index = lookup_page_index(page_map, pg_ref.num);
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            Option.None => {}
+                        }
+                    }
+                }
+                Option.None => {}
+            }
+            match obj_num {
+                Option.Some(_) => { let _ = visited.pop(); }
+                Option.None => {}
+            }
+            return Result.Ok(());
+        }
+
+        // Otherwise treat as StructElem if it has /S (or /Type /StructElem).
+        let mut raw_role = string.String.new();
+        match s_raw_opt {
+            Option.Some(s_raw) => {
+                let s_id = d.resolve_obj_id(s_raw)?;
+                match d.store.get(s_id) {
+                    types.CosObj.Name(sname) => {
+                        raw_role = string.String.from_str(sname.as_str());
+                    }
+                    _ => {}
+                }
+            }
+            Option.None => {}
+        }
+
+        if !raw_role.is_empty() {
+            let role = if role_map.is_empty()
+                then string.String.from_str(raw_role.as_str())
+                else match role_map.get(&raw_role) {
+                    Option.Some(mapped) => string.String.from_str(mapped.as_str()),
+                    Option.None => string.String.from_str(raw_role.as_str()),
+                };
+            let title = match t_raw_opt {
+                Option.Some(tid) => decode_text_id(d, tid)?,
+                Option.None => string.String.new(),
+            };
+            let alt = match alt_raw_opt {
+                Option.Some(aid) => decode_text_id(d, aid)?,
+                Option.None => string.String.new(),
+            };
+            let actual_text = match actual_raw_opt {
+                Option.Some(acid) => decode_text_id(d, acid)?,
+                Option.None => string.String.new(),
+            };
+            let lang = match lang_raw_opt {
+                Option.Some(lid) => decode_text_id(d, lid)?,
+                Option.None => string.String.new(),
+            };
+            let page_index = match pg_raw {
+                Option.Some(pr_id) => match d.store.get(pr_id) {
+                    types.CosObj.Ref(pg_ref) => lookup_page_index(page_map, pg_ref.num),
+                    _ => Option.None,
+                },
+                Option.None => Option.None,
+            };
+
+            let elem_idx = tree.elems.len();
+            tree.elems.push(StructElem.{
+                role: role,
+                raw_role: raw_role,
+                title: title,
+                alt: alt,
+                actual_text: actual_text,
+                lang: lang,
+                page_index: page_index,
+                mcids: vec.Vec::<u32>.new(),
+                parent: parent_idx,
+                children: vec.Vec::<usize>.new(),
+            });
+            match parent_idx {
+                Option.Some(pidx) => { tree.elems[pidx].children.push(elem_idx); }
+                Option.None => { tree.roots.push(elem_idx); }
+            }
+
+            match k_raw_opt {
+                Option.Some(k_id) => {
+                    parse_k_entry_inner(d, k_id, Option.Some(elem_idx), page_map, role_map, visited, tree, budget, depth + 1)?;
+                }
+                Option.None => {}
+            }
+        }
+    }
+
+    match obj_num {
+        Option.Some(_) => { let _ = visited.pop(); }
+        Option.None => {}
+    }
+    return Result.Ok(());
+}
+
+pub fn read_struct_tree_from_doc(
+    d: &mut doc.PdfDocument,
+) -> Result<StructTree, error.PdfError> {
+    let mut tree = StructTree.{
+        is_marked: false,
+        has_struct_tree: false,
+        lang: string.String.new(),
+        elems: vec.Vec::<StructElem>.new(),
+        roots: vec.Vec::<usize>.new(),
+    };
+
+    let Option.Some(root_ref) = d.trailer_ref("Root") else {
+        return Result.Ok(tree);
+    };
+    let cat_id = d.get_object(root_ref.num)?;
+
+    match d.store.dict_get(cat_id, "MarkInfo") {
+        Option.Some(mi_raw) => {
+            let mi_id = d.resolve_obj_id(mi_raw)?;
+            match d.store.dict_get_bool(mi_id, "Marked") {
+                Option.Some(b) => { tree.is_marked = b; }
+                Option.None => {}
+            }
+        }
+        Option.None => {}
+    }
+
+    tree.lang = read_text_entry(d, cat_id, "Lang")?;
+
+    let Option.Some(str_root_raw) = d.store.dict_get(cat_id, "StructTreeRoot") else {
+        return Result.Ok(tree);
+    };
+    tree.has_struct_tree = true;
+    let str_root_id = d.resolve_obj_id(str_root_raw)?;
+
+    let page_refs = d.page_refs()?;
+    let mut page_map = map.HashMap::<u32, usize>.with_capacity(page_refs.len());
+    for i in 0..page_refs.len() {
+        let _ = page_map.insert(page_refs[i].num, i);
+    }
+
+    let role_map = read_role_map(d, str_root_id)?;
+
+    match d.store.dict_get(str_root_id, "K") {
+        Option.Some(k_id) => {
+            let mut visited = vec.Vec::<u32>.new();
+            parse_k_entry(
+                d,
+                k_id,
+                Option.None,
+                &page_map,
+                &role_map,
+                &mut visited,
+                &mut tree,
+                0,
+            )?;
+        }
+        Option.None => {}
+    }
+
+    return Result.Ok(tree);
+}
+
+fn clst_push_u32_le(out: &mut vec.Vec<u8>, v: u32) {
+    let b: [u8; 4] = [
+        (v & 0xFF) as% u8,
+        ((v >> 8) & 0xFF) as% u8,
+        ((v >> 16) & 0xFF) as% u8,
+        ((v >> 24) & 0xFF) as% u8,
+    ];
+    out.extend_from_slice(&b[0..4]);
+}
+
+fn clst_push_u32x3_le(out: &mut vec.Vec<u8>, a: u32, b: u32, c: u32) {
+    let buf: [u8; 12] = [
+        (a & 0xFF) as% u8,
+        ((a >> 8) & 0xFF) as% u8,
+        ((a >> 16) & 0xFF) as% u8,
+        ((a >> 24) & 0xFF) as% u8,
+        (b & 0xFF) as% u8,
+        ((b >> 8) & 0xFF) as% u8,
+        ((b >> 16) & 0xFF) as% u8,
+        ((b >> 24) & 0xFF) as% u8,
+        (c & 0xFF) as% u8,
+        ((c >> 8) & 0xFF) as% u8,
+        ((c >> 16) & 0xFF) as% u8,
+        ((c >> 24) & 0xFF) as% u8,
+    ];
+    out.extend_from_slice(&buf[0..12]);
+}
+
+fn fnv1a_32(b: &[u8]) -> u32 {
+    let mut h: u32 = 2166136261;
+    for ch in b {
+        h = (h ^ (*ch as u32)) *% 16777619;
+    }
+    return h;
+}
+
+struct RoleMapSlot {
+    occupied: bool,
+    hash: u32,
+    key_off: u32,
+    key_len: u32,
+    val_off: u32,
+    val_len: u32,
+}
+
+impl Copy for RoleMapSlot {}
+
+struct RoleMapTable {
+    keys: vec.Vec<u8>,
+    vals: vec.Vec<u8>,
+    slots: vec.Vec<RoleMapSlot>,
+    mask: usize,
+    empty: bool,
+}
+
+impl RoleMapTable {
+    fn lookup_span(&self, key: &[u8]) -> Option<(usize, usize)> {
+        if self.empty {
+            return Option.None;
+        }
+        let h = fnv1a_32(key);
+        let mut idx = (h as usize) & self.mask;
+        let keys_sl = self.keys.as_slice();
+        loop {
+            let slot = self.slots[idx];
+            if !slot.occupied {
+                return Option.None;
+            }
+            if slot.hash == h && (slot.key_len as usize) == key.len() {
+                let koff = slot.key_off as usize;
+                if key.eq(&keys_sl[koff..(koff + key.len())]) {
+                    let voff = slot.val_off as usize;
+                    return Option.Some((voff, voff + (slot.val_len as usize)));
+                }
+            }
+            idx = (idx + 1) & self.mask;
+        }
+    }
+}
+
+fn read_role_map_table(
+    d: &mut doc.PdfDocument,
+    str_root_id: idx.Id<types.ObjSlot>,
+) -> Result<RoleMapTable, error.PdfError> {
+    let mut empty_tbl = RoleMapTable.{
+        keys: vec.Vec::<u8>.new(),
+        vals: vec.Vec::<u8>.new(),
+        slots: vec.Vec::<RoleMapSlot>.new(),
+        mask: 0,
+        empty: true,
+    };
+    let Option.Some(rm_raw) = d.store.dict_get(str_root_id, "RoleMap") else {
+        return Result.Ok(empty_tbl);
+    };
+    let rm_id = d.resolve_obj_id(rm_raw)?;
+    let mut pairs = vec.Vec::<(string.String, idx.Id<types.ObjSlot>)>.new();
+    match d.store.get(rm_id) {
+        types.CosObj.Dict(entries) => {
+            pairs.reserve(entries.len());
+            for e in entries {
+                pairs.push((string.String.from_str(e.key.as_str()), e.val));
+            }
+        }
+        _ => {}
+    }
+    if pairs.is_empty() {
+        return Result.Ok(empty_tbl);
+    }
+
+    let mut resolved_pairs = vec.Vec::<(string.String, string.String)>.with_capacity(pairs.len());
+    for pair in &pairs {
+        let val_id = d.resolve_obj_id(pair.1)?;
+        match d.store.get(val_id) {
+            types.CosObj.Name(target) => {
+                resolved_pairs.push((
+                    string.String.from_str(pair.0.as_str()),
+                    string.String.from_str(target.as_str()),
+                ));
+            }
+            _ => {}
+        }
+    }
+    if resolved_pairs.is_empty() {
+        return Result.Ok(empty_tbl);
+    }
+
+    let min_cap = if resolved_pairs.len() * 4 > 16 then resolved_pairs.len() * 4 else 16;
+    let mut cap: usize = 16;
+    while cap < min_cap {
+        cap = cap * 2;
+    }
+    let mask = cap - 1;
+    let mut keys = vec.Vec::<u8>.new();
+    let mut vals = vec.Vec::<u8>.new();
+    let empty_slot = RoleMapSlot.{
+        occupied: false,
+        hash: 0,
+        key_off: 0,
+        key_len: 0,
+        val_off: 0,
+        val_len: 0,
+    };
+    let mut slots = vec.Vec.filled(cap, empty_slot);
+
+    for rp in &resolved_pairs {
+        let kb = mem.str_bytes(rp.0.as_str());
+        let vb = mem.str_bytes(rp.1.as_str());
+        let h = fnv1a_32(kb);
+        let val_off = vals.len() as% u32;
+        vals.extend_from_slice(vb);
+
+        let mut idx = (h as usize) & mask;
+        loop {
+            let slot = slots[idx];
+            if !slot.occupied {
+                let key_off = keys.len() as% u32;
+                keys.extend_from_slice(kb);
+                slots[idx] = RoleMapSlot.{
+                    occupied: true,
+                    hash: h,
+                    key_off: key_off,
+                    key_len: kb.len() as% u32,
+                    val_off: val_off,
+                    val_len: vb.len() as% u32,
+                };
+                break;
+            }
+            if slot.hash == h && (slot.key_len as usize) == kb.len() {
+                let koff = slot.key_off as usize;
+                if kb.eq(&keys.as_slice()[koff..(koff + kb.len())]) {
+                    slots[idx].val_off = val_off;
+                    slots[idx].val_len = vb.len() as% u32;
+                    break;
+                }
+            }
+            idx = (idx + 1) & mask;
+        }
+    }
+
+    let _ = &mut empty_tbl;
+    return Result.Ok(RoleMapTable.{
+        keys: keys,
+        vals: vals,
+        slots: slots,
+        mask: mask,
+        empty: false,
+    });
+}
+
+fn page_hash_u32(k: u32) -> u32 {
+    let mut h = k *% 0x9E3779B1;
+    h = h ^ (h >> 16);
+    return h *% 0x85EBCA6B;
+}
+
+struct PageIndexTable {
+    keys: vec.Vec<u32>,
+    vals: vec.Vec<u32>,
+    mask: usize,
+    empty: bool,
+}
+
+impl PageIndexTable {
+    fn lookup(&self, obj_num: u32) -> u32 {
+        if self.empty || obj_num == 0 {
+            return 0xFFFF_FFFF;
+        }
+        let mut idx = (page_hash_u32(obj_num) as usize) & self.mask;
+        loop {
+            let k = self.keys[idx];
+            if k == 0 {
+                return 0xFFFF_FFFF;
+            }
+            if k == obj_num {
+                return self.vals[idx];
+            }
+            idx = (idx + 1) & self.mask;
+        }
+    }
+}
+
+fn build_page_index_table(page_refs: &[types.ObjRef]) -> PageIndexTable {
+    if page_refs.len() == 0 {
+        return PageIndexTable.{
+            keys: vec.Vec::<u32>.new(),
+            vals: vec.Vec::<u32>.new(),
+            mask: 0,
+            empty: true,
+        };
+    }
+    let min_cap = if page_refs.len() * 4 > 16 then page_refs.len() * 4 else 16;
+    let mut cap: usize = 16;
+    while cap < min_cap {
+        cap = cap * 2;
+    }
+    let mask = cap - 1;
+    let mut keys = vec.Vec.filled(cap, 0u32);
+    let mut vals = vec.Vec.filled(cap, 0xFFFF_FFFFu32);
+    for i in 0..page_refs.len() {
+        let obj_num = page_refs[i].num;
+        if obj_num == 0 {
+            continue;
+        }
+        let mut idx = (page_hash_u32(obj_num) as usize) & mask;
+        loop {
+            let k = keys[idx];
+            if k == 0 || k == obj_num {
+                keys[idx] = obj_num;
+                vals[idx] = i as% u32;
+                break;
+            }
+            idx = (idx + 1) & mask;
+        }
+    }
+    return PageIndexTable.{
+        keys: keys,
+        vals: vals,
+        mask: mask,
+        empty: false,
+    };
+}
+
+fn clst_write_u32_le(out: &mut vec.Vec<u8>, off: usize, v: u32) {
+    out[off] = (v & 0xFF) as% u8;
+    out[off + 1] = ((v >> 8) & 0xFF) as% u8;
+    out[off + 2] = ((v >> 16) & 0xFF) as% u8;
+    out[off + 3] = ((v >> 24) & 0xFF) as% u8;
+}
+
+fn clst_push_str(out: &mut vec.Vec<u8>, s: &str) {
+    let b = mem.str_bytes(s);
+    clst_push_u32_le(out, b.len() as% u32);
+    out.extend_from_slice(b);
+}
+
+fn resolve_clst_field_ref(
+    d: &mut doc.PdfDocument,
+    tmp_store: &types.CosStore,
+    raw_id: idx.Id<types.ObjSlot>,
+    in_tmp: bool,
+) -> Result<(idx.Id<types.ObjSlot>, bool), error.PdfError> {
+    let cur_store = if in_tmp then tmp_store else &d.store;
+    let mut ref_num: u32 = 0;
+    let mut is_ref = false;
+    match cur_store.get(raw_id) {
+        types.CosObj.Ref(r) => {
+            ref_num = r.num;
+            is_ref = true;
+        }
+        _ => {}
+    }
+    if !is_ref {
+        return Result.Ok((raw_id, in_tmp));
+    }
+    let next_id = d.get_object(ref_num)?;
+    let resolved = d.resolve_obj_id(next_id)?;
+    return Result.Ok((resolved, false));
+}
+
+fn clst_read_name_in(
+    d: &mut doc.PdfDocument,
+    tmp_store: &types.CosStore,
+    raw_id: idx.Id<types.ObjSlot>,
+    in_tmp: bool,
+) -> Result<string.String, error.PdfError> {
+    let (vid, vid_tmp) = resolve_clst_field_ref(d, tmp_store, raw_id, in_tmp)?;
+    let st = if vid_tmp then tmp_store else &d.store;
+    return match st.get(vid) {
+        types.CosObj.Name(nm) => Result.Ok(string.String.from_str(nm.as_str())),
+        _ => Result.Ok(string.String.new()),
+    };
+}
+
+fn clst_is_name_eq(
+    d: &mut doc.PdfDocument,
+    tmp_store: &types.CosStore,
+    raw_id: idx.Id<types.ObjSlot>,
+    in_tmp: bool,
+    expected: &str,
+) -> Result<bool, error.PdfError> {
+    let (vid, vid_tmp) = resolve_clst_field_ref(d, tmp_store, raw_id, in_tmp)?;
+    let st = if vid_tmp then tmp_store else &d.store;
+    return match st.get(vid) {
+        types.CosObj.Name(nm) => Result.Ok(nm.as_str().eq(expected)),
+        _ => Result.Ok(false),
+    };
+}
+
+fn clst_push_raw_bytes(out: &mut vec.Vec<u8>, b: &[u8]) {
+    clst_push_u32_le(out, b.len() as% u32);
+    out.extend_from_slice(b);
+}
+
+fn clst_push_decoded_text_bytes(out: &mut vec.Vec<u8>, raw: &[u8]) {
+    let len_off = out.len();
+    clst_push_u32_le(out, 0);
+    ops.push_decoded_pdf_text_string(raw, out);
+    let written_len = out.len() - len_off - 4;
+    clst_write_u32_le(out, len_off, written_len as% u32);
+}
+
+struct ClstFastScratch {
+    buf_s: vec.Vec<u8>,
+    buf_t: vec.Vec<u8>,
+    buf_alt: vec.Vec<u8>,
+    buf_actual: vec.Vec<u8>,
+    buf_lang: vec.Vec<u8>,
+    rc4_sbox: [u8; 256],
+    k_ref_stack: vec.Vec<u32>,
+    // Staging block for one CLST record head (`emit_fast_elem`).
+    rec_head: [u8; 80],
+    // Decoded bytes of a short hex string (`short_hex_string_at`).
+    hex_tmp: [u8; 16],
+    visit_budget: u32,
+}
+
+impl ClstFastScratch {
+    fn new() -> ClstFastScratch {
+        return ClstFastScratch.{
+            buf_s: vec.Vec::<u8>.with_capacity(64),
+            buf_t: vec.Vec::<u8>.with_capacity(64),
+            buf_alt: vec.Vec::<u8>.with_capacity(64),
+            buf_actual: vec.Vec::<u8>.with_capacity(64),
+            buf_lang: vec.Vec::<u8>.with_capacity(16),
+            rc4_sbox: [0; 256],
+            k_ref_stack: vec.Vec::<u32>.with_capacity(64),
+            rec_head: [0; 80],
+            hex_tmp: [0; 16],
+            visit_budget: 200_000,
+        };
+    }
+}
+
+// Scans an ASCII PDF name (`/Name`), decoding `#XX` hex escapes into `dst` when needed.
+// Returns `(in_dst, start, end)`. On invalid syntax or non-ASCII bytes, rewinds `lex.pos` and returns `None`.
+fn read_name_fast(lex: &mut lexer.Lexer, dst: &mut vec.Vec<u8>) -> Option<(bool, usize, usize)> {
+    let saved = lex.pos;
+    lex.skip_ws_and_comments();
+    let src = lex.src();
+    let n = src.len();
+    if lex.pos >= n || src[lex.pos] != chars.SLASH {
+        lex.pos = saved;
+        return Option.None;
+    }
+    let start = lex.pos + 1;
+    let mut end = lexer.find_class_at(src, start, chars.CLS_WS_DELIM | chars.CLS_HIGH | chars.CLS_HASH);
+    let mut has_hash = false;
+    if end < n && src[end] == chars.HASH {
+        has_hash = true;
+        end = lexer.find_class_at(src, end, chars.CLS_WS_DELIM | chars.CLS_HIGH);
+    }
+    if end < n && src[end] >= 0x80 {
+        lex.pos = saved;
+        return Option.None;
+    }
+    lex.pos = end;
+    if !has_hash {
+        return Option.Some((false, start, end));
+    }
+    dst.clear();
+    let mut p = start;
+    while p < end {
+        let c = src[p];
+        p = p + 1;
+        if c == chars.HASH {
+            if p + 2 > end {
+                lex.pos = saved;
+                return Option.None;
+            }
+            let mut h1: u8 = 0;
+            let mut h2: u8 = 0;
+            match chars.hex_val(src[p]) {
+                Option.Some(v) => { h1 = v; }
+                Option.None => {
+                    lex.pos = saved;
+                    return Option.None;
+                }
+            }
+            match chars.hex_val(src[p + 1]) {
+                Option.Some(v) => { h2 = v; }
+                Option.None => {
+                    lex.pos = saved;
+                    return Option.None;
+                }
+            }
+            p = p + 2;
+            let decoded = (h1 << 4) | h2;
+            if decoded == 0 || decoded >= 0x80 {
+                lex.pos = saved;
+                return Option.None;
+            }
+            dst.push(decoded);
+        } else {
+            dst.push(c);
+        }
+    }
+    return Option.Some((true, 0, dst.len()));
+}
+
+// `lexer.skip_ws_at` with the common case decided inline: the next byte, or the one after a
+// single whitespace byte, is neither whitespace nor the `%` of a comment.
+fn ws_at(src: &[u8], pos: usize) -> usize {
+    if pos + 1 < src.len() {
+        let c0 = src[pos];
+        if (chars.BYTE_CLASS[c0 as usize] & chars.CLS_WS) == 0 {
+            if c0 != chars.PERCENT {
+                return pos;
+            }
+        } else {
+            let c1 = src[pos + 1];
+            if (chars.BYTE_CLASS[c1 as usize] & chars.CLS_WS) == 0 && c1 != chars.PERCENT {
+                return pos + 1;
+            }
+        }
+    }
+    return lexer.skip_ws_at(src, pos);
+}
+
+// `lexer.find_class_at` with its first 16-byte block inline.
+fn class_end_at(src: &[u8], pos: usize, m: u8) -> usize {
+    if pos + 16 <= src.len() {
+        let hit = chars.class_bits(chars.class16(src, pos), m);
+        if hit != 0 {
+            return pos + (hit.ctz() as usize);
+        }
+    }
+    return lexer.find_class_at(src, pos, m);
+}
+
+// True when `pos` is past the end or at whitespace or a delimiter (the end of a token).
+fn at_token_end(src: &[u8], pos: usize) -> bool {
+    return pos >= src.len() || (chars.BYTE_CLASS[src[pos] as usize] & chars.CLS_WS_DELIM) != 0;
+}
+
+// Scans an integer or an indirect reference (`num gen R`) at `pos0` (after optional whitespace).
+// Returns (kind, int_val, ref_num, end): kind 0 = neither (end = pos0), 1 = integer, 2 = reference.
+fn scan_int_or_ref_at(src: &[u8], pos0: usize) -> (u8, i64, u32, usize) {
+    let n = src.len();
+    let mut pos = ws_at(src, pos0);
+    if pos >= n {
+        return (0, 0, 0, pos0);
+    }
+    let mut is_neg = false;
+    let first = src[pos];
+    if first == 0x2D || first == 0x2B {
+        is_neg = first == 0x2D;
+        pos = pos + 1;
+    }
+    if pos >= n || (src[pos] -% chars.ZERO) > 9 {
+        return (0, 0, 0, pos0);
+    }
+    let mut val: u64 = 0;
+    while pos < n {
+        let d = src[pos] -% chars.ZERO;
+        if d > 9 {
+            break;
+        }
+        if val > 922337203685477580 {
+            return (0, 0, 0, pos0);
+        }
+        val = val * 10 + (d as u64);
+        pos = pos + 1;
+    }
+    if !at_token_end(src, pos) {
+        return (0, 0, 0, pos0);
+    }
+    let int_val: i64 = if is_neg then -(val as% i64) else (val as% i64);
+
+    if !is_neg && val <= 0xFFFF_FFFF {
+        // `lexer.scan_uint_at` for the generation: a value above 0xFFFF only grows with more
+        // digits, so it ends the scan as a plain integer.
+        let mut gp = ws_at(src, pos);
+        if gp < n && (src[gp] -% chars.ZERO) <= 9 {
+            let mut gen: u64 = 0;
+            while gp < n && gen <= 0xFFFF {
+                let d = src[gp] -% chars.ZERO;
+                if d > 9 {
+                    break;
+                }
+                gen = gen * 10 + (d as u64);
+                gp = gp + 1;
+            }
+            if gen <= 0xFFFF && at_token_end(src, gp) {
+                let rp = ws_at(src, gp);
+                if rp < n && src[rp] == 0x52 && at_token_end(src, rp + 1) {
+                    return (2, 0, val as% u32, rp + 1);
+                }
+            }
+        }
+    }
+    return (1, int_val, 0, pos);
+}
+
+fn slice_is_ascii(b: &[u8]) -> bool {
+    for ch in b {
+        if *ch >= 0x80 {
+            return false;
+        }
+    }
+    return true;
+}
+
+// Decrypts the text fields the fast struct-element scan read (RC4 only). Kept out of line so its
+// key schedule loop is not merged into the caller's large dispatch loop. Returns false when the
+// string cipher needs the generic path.
+fn decrypt_fast_elem_texts(
+    ctx: &encrypt.EncryptContext,
+    rnum: u32,
+    obj_gen: u16,
+    has_t: bool,
+    has_alt: bool,
+    has_actual: bool,
+    has_lang: bool,
+    scratch: &mut ClstFastScratch,
+) -> bool {
+    let skip_dec = ctx.str_identity || (ctx.encrypt_obj_num != 0 && rnum == ctx.encrypt_obj_num);
+    if skip_dec {
+        return true;
+    }
+    let is_rc4 = match ctx.str_cipher {
+        pdf_sec.CipherKind.Rc4 => true,
+        _ => false,
+    };
+    if !is_rc4 {
+        return false;
+    }
+    encrypt.rc4_object_ksa_into(ctx.file_key.as_slice(), rnum, obj_gen as u32, &mut scratch.rc4_sbox);
+    // `rc4_crypt_in_place_sbox` (copying the schedule) stays out of line; its keystream equals
+    // the in-place variant's.
+    if has_t {
+        rc4.rc4_crypt_in_place_sbox(&scratch.rc4_sbox, scratch.buf_t.as_mut_slice());
+    }
+    if has_alt {
+        rc4.rc4_crypt_in_place_sbox(&scratch.rc4_sbox, scratch.buf_alt.as_mut_slice());
+    }
+    if has_actual {
+        rc4.rc4_crypt_in_place_sbox(&scratch.rc4_sbox, scratch.buf_actual.as_mut_slice());
+    }
+    if has_lang {
+        rc4.rc4_crypt_in_place_sbox(&scratch.rc4_sbox, scratch.buf_lang.as_mut_slice());
+    }
+    return true;
+}
+
+// Result of scanning one struct element dictionary on the fast path.
+struct ElemScan {
+    s_in_buf: bool,
+    s_start: usize,
+    s_end: usize,
+    seen_s: bool,
+    has_pg: bool,
+    pg_obj_num: u32,
+    has_t: bool,
+    has_alt: bool,
+    has_actual: bool,
+    has_lang: bool,
+    seen_k: bool,
+    k_arr_mcids: u32,
+    k_depth_delta: u32,
+}
+
+impl ElemScan {
+    fn new() -> ElemScan {
+        return ElemScan.{
+            s_in_buf: false,
+            s_start: 0,
+            s_end: 0,
+            seen_s: false,
+            has_pg: false,
+            pg_obj_num: 0,
+            has_t: false,
+            has_alt: false,
+            has_actual: false,
+            has_lang: false,
+            seen_k: false,
+            k_arr_mcids: 0,
+            k_depth_delta: 1,
+        };
+    }
+}
+
+const KEY_BAIL: u8 = 0;
+const KEY_END: u8 = 1;
+const KEY_S: u8 = 2;
+const KEY_K: u8 = 3;
+const KEY_P: u8 = 4;
+const KEY_C: u8 = 5;
+const KEY_PG: u8 = 6;
+const KEY_T: u8 = 7;
+const KEY_ALT: u8 = 8;
+const KEY_LANG: u8 = 9;
+const KEY_ACTUAL: u8 = 10;
+const KEY_TYPE: u8 = 11;
+const KEY_OTHER: u8 = 12;
+
+// Reads the next dictionary key (or the closing `>>`) at `pos0`. Returns (KEY_*, end): `end` is
+// just past the key name (or `>>`). KEY_BAIL on syntax the fast path does not handle (EOF, a
+// lone `>`, a non-name key, a key with `#` escapes).
+fn dict_key_at(src: &[u8], pos0: usize) -> (u8, usize) {
+    let n = src.len();
+    let pos = ws_at(src, pos0);
+    if pos >= n {
+        return (KEY_BAIL, pos);
+    }
+    let c = src[pos];
+    if c == 0x3E {
+        if pos + 1 < n && src[pos + 1] == 0x3E {
+            return (KEY_END, pos + 2);
+        }
+        return (KEY_BAIL, pos);
+    }
+    if c != chars.SLASH {
+        return (KEY_BAIL, pos);
+    }
+    let ks = pos + 1;
+    let ke = class_end_at(src, ks, chars.CLS_WS_DELIM | chars.CLS_HASH);
+    if ke < n && src[ke] == chars.HASH {
+        return (KEY_BAIL, pos);
+    }
+    let kl = ke - ks;
+    if kl == 0 {
+        return (KEY_OTHER, ke);
+    }
+    let k0 = src[ks];
+    if kl == 1 {
+        let code = if k0 == 0x53 then KEY_S
+            else if k0 == 0x4B then KEY_K
+            else if k0 == 0x50 then KEY_P
+            else if k0 == 0x43 then KEY_C
+            else if k0 == 0x54 then KEY_T
+            else KEY_OTHER;
+        return (code, ke);
+    }
+    if kl == 2 && k0 == 0x50 && src[ks + 1] == 0x67 {
+        return (KEY_PG, ke);
+    }
+    if kl == 3 && k0 == 0x41 && src[ks + 1] == 0x6C && src[ks + 2] == 0x74 {
+        return (KEY_ALT, ke);
+    }
+    if kl == 4 {
+        let w = src[ks + 1];
+        if k0 == 0x4C && w == 0x61 && src[ks + 2] == 0x6E && src[ks + 3] == 0x67 {
+            return (KEY_LANG, ke);
+        }
+        if k0 == 0x54 && w == 0x79 && src[ks + 2] == 0x70 && src[ks + 3] == 0x65 {
+            return (KEY_TYPE, ke);
+        }
+        return (KEY_OTHER, ke);
+    }
+    if kl == 10 && src[ks..ke].eq(mem.str_bytes("ActualText")) {
+        return (KEY_ACTUAL, ke);
+    }
+    return (KEY_OTHER, ke);
+}
+
+// `Lexer.skip_value(0)` at `pos`: returns (ok, end).
+fn skip_value_at(src: &[u8], pos: usize) -> (bool, usize) {
+    let mut vl = lexer.at(src, pos);
+    let ok = vl.skip_value(0);
+    return (ok, vl.pos);
+}
+
+// /K value: one kid (reference or MCID) or an array of them. Pushes kid references onto `stack`.
+fn k_value_at(src: &[u8], pos0: usize, stack: &mut vec.Vec<u32>, st: &mut ElemScan) -> (bool, usize) {
+    let n = src.len();
+    let mut pos = ws_at(src, pos0);
+    if pos >= n {
+        return (false, pos);
+    }
+    if src[pos] != 0x5B {
+        st.k_depth_delta = 1;
+        let (kk, kiv, krn, kp) = scan_int_or_ref_at(src, pos);
+        if kk == 2 {
+            stack.push(krn);
+        } else if kk == 1 {
+            if kiv >= 0 && kiv <= 0xFFFF_FFFF {
+                st.k_arr_mcids = st.k_arr_mcids + 1;
+            }
+        } else {
+            return (false, kp);
+        }
+        return (true, kp);
+    }
+    pos = pos + 1;
+    st.k_depth_delta = 2;
+    let mut mcids = st.k_arr_mcids;
+    loop {
+        pos = ws_at(src, pos);
+        if pos >= n {
+            return (false, pos);
+        }
+        if src[pos] == 0x5D {
+            st.k_arr_mcids = mcids;
+            return (true, pos + 1);
+        }
+        let (ek, eiv, ern, ep) = scan_int_or_ref_at(src, pos);
+        pos = ep;
+        if ek == 2 {
+            stack.push(ern);
+        } else if ek == 1 {
+            if eiv >= 0 && eiv <= 0xFFFF_FFFF {
+                mcids = mcids + 1;
+            }
+        } else {
+            return (false, pos);
+        }
+    }
+}
+
+// /S value: a name. Plain names are returned as a span of `src`; names with `#` escapes are
+// decoded into `scratch.buf_s` by `read_name_fast`.
+fn s_value_at(src: &[u8], pos0: usize, scratch: &mut ClstFastScratch, st: &mut ElemScan) -> (bool, usize) {
+    let n = src.len();
+    let np = ws_at(src, pos0);
+    if np < n && src[np] == chars.SLASH {
+        let ns = np + 1;
+        let ne = class_end_at(src, ns, chars.CLS_WS_DELIM | chars.CLS_HIGH | chars.CLS_HASH);
+        if ne >= n || (chars.BYTE_CLASS[src[ne] as usize] & chars.CLS_WS_DELIM) != 0 {
+            st.s_in_buf = false;
+            st.s_start = ns;
+            st.s_end = ne;
+            return (true, ne);
+        }
+    }
+    let mut nl = lexer.at(src, pos0);
+    match read_name_fast(&mut nl, &mut scratch.buf_s) {
+        Option.Some((in_buf, sst, sen)) => {
+            st.s_in_buf = in_buf;
+            st.s_start = sst;
+            st.s_end = sen;
+            return (true, nl.pos);
+        }
+        Option.None => {
+            return (false, pos0);
+        }
+    }
+}
+
+// /C value: a name or any other value.
+fn c_value_at(src: &[u8], pos0: usize) -> (bool, usize) {
+    let pos = ws_at(src, pos0);
+    if pos < src.len() && src[pos] == chars.SLASH {
+        return (true, class_end_at(src, pos + 1, chars.CLS_WS_DELIM));
+    }
+    return skip_value_at(src, pos);
+}
+
+// /Type value: a name other than `MCR`.
+fn type_value_at(src: &[u8], pos0: usize) -> (bool, usize) {
+    let mut vl = lexer.at(src, pos0);
+    match vl.read_name_raw() {
+        Option.Some(tb) => {
+            if tb.eq(mem.str_bytes("MCR")) {
+                return (false, pos0);
+            }
+        }
+        Option.None => {
+            return (false, pos0);
+        }
+    }
+    return (true, vl.pos);
+}
+
+// Lane picks pairing hex digits (even lanes = high nibbles) for `short_hex_string_at`.
+static HEX_HI_IDX: [u8; 16] = [0, 2, 4, 6, 8, 10, 12, 14, 255, 255, 255, 255, 255, 255, 255, 255];
+static HEX_LO_IDX: [u8; 16] = [1, 3, 5, 7, 9, 11, 13, 15, 255, 255, 255, 255, 255, 255, 255, 255];
+
+// A hex string `<..>` at `p` (on the `<`) of at most 14 digits, an even count with no whitespace,
+// decoded into `dst` as `Lexer.read_hex_string_into` does. Returns the end (after `>`), or 0
+// (nothing written) for any other form.
+fn short_hex_string_at(src: &[u8], p: usize, dst: &mut vec.Vec<u8>, tmp: &mut [u8; 16]) -> usize {
+    if p + 17 > src.len() {
+        return 0;
+    }
+    let v = u8x16.load(src, p + 1);
+    let dig = v -% u8x16.splat(chars.ZERO);
+    let let_v = (v | u8x16.splat(0x20)) -% u8x16.splat(0x61);
+    let is_dig = dig <= u8x16.splat(9);
+    let is_let = let_v <= u8x16.splat(5);
+    let run = (((is_dig | is_let).to_bits() as u32) ^ 0xFFFF).ctz() as usize;
+    if run >= 16 || (run & 1) != 0 || src[p + 1 + run] != chars.GT {
+        return 0;
+    }
+    let vals = is_dig.select(dig, let_v +% u8x16.splat(10));
+    let packed = (vals.lookup(u8x16.load(&HEX_HI_IDX, 0)) << 4) | vals.lookup(u8x16.load(&HEX_LO_IDX, 0));
+    packed.store(tmp, 0);
+    dst.clear();
+    dst.extend_from_slice(&tmp[0..(run / 2)]);
+    return p + 2 + run;
+}
+
+// A literal string `(..)` at `p` (on the `(`) whose `)` comes within 32 bytes with no `(`, `\`
+// or CR before it, copied into `dst` as `Lexer.read_literal_string_into` does. Returns the end
+// (after `)`), or 0 (nothing written) for any other form.
+fn short_literal_string_at(src: &[u8], p: usize, dst: &mut vec.Vec<u8>) -> usize {
+    let start = p + 1;
+    let limit = if start + 32 < src.len() then start + 32 else src.len();
+    for fp in start..limit {
+        let c = src[fp];
+        if c == chars.RPAREN {
+            dst.clear();
+            dst.extend_from_slice(&src[start..fp]);
+            return fp + 1;
+        }
+        if c == chars.LPAREN || c == chars.BACKSLASH || c == chars.CR {
+            return 0;
+        }
+    }
+    return 0;
+}
+
+// A text string value into `dst`: returns (is_string, end).
+fn str_value_at(src: &[u8], pos0: usize, dst: &mut vec.Vec<u8>, tmp: &mut [u8; 16]) -> Result<(bool, usize), error.PdfError> {
+    let p = ws_at(src, pos0);
+    if p < src.len() {
+        let c = src[p];
+        let end = if c == chars.LT then short_hex_string_at(src, p, dst, tmp)
+            else if c == chars.LPAREN then short_literal_string_at(src, p, dst)
+            else 0;
+        if end != 0 {
+            return Result.Ok((true, end));
+        }
+    }
+    let mut vl = lexer.at(src, pos0);
+    let got = vl.read_str_into(dst)?;
+    return Result.Ok((got, vl.pos));
+}
+
+// Scans the body of a struct element dictionary (just after `<<`) up to and including `>>`.
+// Returns (ok, end); ok = false when the generic path must handle the object.
+fn scan_struct_elem_dict(
+    src: &[u8],
+    pos0: usize,
+    scratch: &mut ClstFastScratch,
+    st: &mut ElemScan,
+) -> Result<(bool, usize), error.PdfError> {
+    let mut pos = pos0;
+    loop {
+        let (code, kp) = dict_key_at(src, pos);
+        if code == KEY_END {
+            return Result.Ok((true, kp));
+        }
+        let mut ok = true;
+        let mut np = kp;
+        if code == KEY_P {
+            let (pk, _, _, pe) = scan_int_or_ref_at(src, kp);
+            if pk == 0 {
+                let (sok, se) = skip_value_at(src, kp);
+                ok = sok;
+                np = se;
+            } else {
+                np = pe;
+            }
+        } else if code == KEY_K {
+            if st.seen_k {
+                ok = false;
+            } else {
+                st.seen_k = true;
+                let (kok, ke) = k_value_at(src, kp, &mut scratch.k_ref_stack, st);
+                ok = kok;
+                np = ke;
+            }
+        } else if code == KEY_S {
+            if st.seen_s {
+                ok = false;
+            } else {
+                st.seen_s = true;
+                let (sok, se) = s_value_at(src, kp, scratch, st);
+                ok = sok;
+                np = se;
+            }
+        } else if code == KEY_C {
+            let (cok, ce) = c_value_at(src, kp);
+            ok = cok;
+            np = ce;
+        } else if code == KEY_PG {
+            let (pk, _, prn, pe) = scan_int_or_ref_at(src, kp);
+            if pk != 2 {
+                ok = false;
+            } else {
+                st.has_pg = true;
+                st.pg_obj_num = prn;
+                np = pe;
+            }
+        } else if code == KEY_LANG {
+            let (got, se) = str_value_at(src, kp, &mut scratch.buf_lang, &mut scratch.hex_tmp)?;
+            ok = got;
+            st.has_lang = st.has_lang || got;
+            np = se;
+        } else if code == KEY_ACTUAL {
+            let (got, se) = str_value_at(src, kp, &mut scratch.buf_actual, &mut scratch.hex_tmp)?;
+            ok = got;
+            st.has_actual = st.has_actual || got;
+            np = se;
+        } else if code == KEY_T {
+            let (got, se) = str_value_at(src, kp, &mut scratch.buf_t, &mut scratch.hex_tmp)?;
+            ok = got;
+            st.has_t = st.has_t || got;
+            np = se;
+        } else if code == KEY_ALT {
+            let (got, se) = str_value_at(src, kp, &mut scratch.buf_alt, &mut scratch.hex_tmp)?;
+            ok = got;
+            st.has_alt = st.has_alt || got;
+            np = se;
+        } else if code == KEY_TYPE {
+            let (tok, te) = type_value_at(src, kp);
+            ok = tok;
+            np = te;
+        } else if code == KEY_OTHER {
+            let (sok, se) = skip_value_at(src, kp);
+            ok = sok;
+            np = se;
+        } else {
+            ok = false;
+        }
+        if !ok {
+            return Result.Ok((false, np));
+        }
+        pos = np;
+    }
+}
+
+// `num gen obj <<` at `offset` for object `rnum`: returns (ok, gen, position after `<<`); the
+// position is unspecified when not ok.
+fn obj_dict_header_at(src: &[u8], offset: usize, rnum: u32) -> (bool, u16, usize) {
+    let n = src.len();
+    // `lexer.scan_uint_at` for the object number: equal to `rnum` needs at most 10 digits.
+    let mut p = ws_at(src, offset);
+    if p >= n || (src[p] -% chars.ZERO) > 9 {
+        return (false, 0, p);
+    }
+    let mut num: u64 = 0;
+    while p < n && num <= 0xFFFF_FFFF {
+        let d = src[p] -% chars.ZERO;
+        if d > 9 {
+            break;
+        }
+        num = num * 10 + (d as u64);
+        p = p + 1;
+    }
+    if num != (rnum as u64) || !at_token_end(src, p) {
+        return (false, 0, p);
+    }
+    // The generation: a value above 0xFFFF only grows with more digits.
+    p = ws_at(src, p);
+    if p >= n || (src[p] -% chars.ZERO) > 9 {
+        return (false, 0, p);
+    }
+    let mut gen: u64 = 0;
+    while p < n && gen <= 0xFFFF {
+        let d = src[p] -% chars.ZERO;
+        if d > 9 {
+            break;
+        }
+        gen = gen * 10 + (d as u64);
+        p = p + 1;
+    }
+    if gen > 0xFFFF || !at_token_end(src, p) {
+        return (false, 0, p);
+    }
+    // The word `obj` (`lexer.word_at`: a word ends at whitespace or a delimiter).
+    let w = ws_at(src, p);
+    if w + 3 > n || src[w] != 0x6F || src[w + 1] != 0x62 || src[w + 2] != 0x6A || !at_token_end(src, w + 3) {
+        return (false, 0, w);
+    }
+    let pos = ws_at(src, w + 3);
+    if pos + 2 > n || src[pos] != 0x3C || src[pos + 1] != 0x3C {
+        return (false, 0, pos);
+    }
+    return (true, gen as% u16, pos + 2);
+}
+
+// True when the word at `pos` (after whitespace) is `endobj` (`lexer.word_at`).
+fn endobj_at(src: &[u8], pos: usize) -> bool {
+    let e = ws_at(src, pos);
+    return e + 6 <= src.len()
+        && src[e] == 0x65
+        && src[e + 1] == 0x6E
+        && src[e + 2] == 0x64
+        && src[e + 3] == 0x6F
+        && src[e + 4] == 0x62
+        && src[e + 5] == 0x6A
+        && at_token_end(src, e + 6);
+}
+
+// Writes `v` little-endian at `buf[off..off + 4]`.
+fn put_u32_le(buf: &mut [u8; 80], off: usize, v: u32) {
+    buf[off] = v as% u8;
+    buf[off + 1] = (v >> 8) as% u8;
+    buf[off + 2] = (v >> 16) as% u8;
+    buf[off + 3] = (v >> 24) as% u8;
+}
+
+// Appends the CLST record of a fast-scanned element.
+fn emit_fast_elem(
+    src: &[u8],
+    st: &ElemScan,
+    parent_u32: u32,
+    page_map: &PageIndexTable,
+    role_map: &RoleMapTable,
+    scratch: &mut ClstFastScratch,
+    out: &mut vec.Vec<u8>,
+) {
+    let page_u32: u32 = if !st.has_pg then 0xFFFF_FFFF else page_map.lookup(st.pg_obj_num);
+    let raw_role_bytes = if st.s_in_buf
+        then &scratch.buf_s.as_slice()[st.s_start..st.s_end]
+        else &src[st.s_start..st.s_end];
+    let mapped_role_bytes = match role_map.lookup_span(raw_role_bytes) {
+        Option.Some((v_start, v_end)) => &role_map.vals.as_slice()[v_start..v_end],
+        Option.None => raw_role_bytes,
+    };
+    let no_text = !st.has_t && !st.has_alt && !st.has_actual && !st.has_lang;
+    let rl = raw_role_bytes.len();
+    let ml = mapped_role_bytes.len();
+
+    if rl <= 16 && ml <= 16 {
+        // The record head (and the four empty texts) staged in one block: one append.
+        let h = &mut scratch.rec_head;
+        put_u32_le(h, 0, parent_u32);
+        put_u32_le(h, 4, page_u32);
+        put_u32_le(h, 8, st.k_arr_mcids);
+        put_u32_le(h, 12, rl as% u32);
+        u8x16.load_masked(raw_role_bytes, 0, mask8x16.first_n(rl)).store(h, 16);
+        put_u32_le(h, 16 + rl, ml as% u32);
+        u8x16.load_masked(mapped_role_bytes, 0, mask8x16.first_n(ml)).store(h, 20 + rl);
+        let mut len = 20 + rl + ml;
+        if no_text {
+            u8x16.splat(0).store(h, len);
+            len = len + 16;
+        }
+        out.extend_from_slice(&h[0..len]);
+    } else {
+        clst_push_u32x3_le(out, parent_u32, page_u32, st.k_arr_mcids);
+        clst_push_raw_bytes(out, raw_role_bytes);
+        clst_push_raw_bytes(out, mapped_role_bytes);
+        if no_text {
+            let zeros: [u8; 16] = [0; 16];
+            out.extend_from_slice(&zeros[0..16]);
+        }
+    }
+
+    if !no_text {
+        if st.has_t {
+            clst_push_decoded_text_bytes(out, scratch.buf_t.as_slice());
+        } else {
+            clst_push_u32_le(out, 0);
+        }
+        if st.has_alt {
+            clst_push_decoded_text_bytes(out, scratch.buf_alt.as_slice());
+        } else {
+            clst_push_u32_le(out, 0);
+        }
+        if st.has_actual {
+            clst_push_decoded_text_bytes(out, scratch.buf_actual.as_slice());
+        } else {
+            clst_push_u32_le(out, 0);
+        }
+        if st.has_lang {
+            clst_push_decoded_text_bytes(out, scratch.buf_lang.as_slice());
+        } else {
+            clst_push_u32_le(out, 0);
+        }
+    }
+}
+
+fn try_fast_uncompressed_struct_elem(
+    d: &doc.PdfDocument,
+    rnum: u32,
+    offset: usize,
+    parent_info: Option<(usize, usize)>,
+    page_map: &PageIndexTable,
+    role_map: &RoleMapTable,
+    scratch: &mut ClstFastScratch,
+    elem_count: &mut usize,
+    out: &mut vec.Vec<u8>,
+) -> Result<(bool, usize, usize, usize, usize, u32), error.PdfError> {
+    let k_ref_start = scratch.k_ref_stack.len();
+    let src = d.src_bytes();
+
+    let (h_ok, obj_gen, body) = obj_dict_header_at(src, offset, rnum);
+    if !h_ok {
+        return Result.Ok((false, 0, 0, k_ref_start, k_ref_start, 0));
+    }
+    let mut st = ElemScan.new();
+    let (d_ok, d_end) = scan_struct_elem_dict(src, body, scratch, &mut st)?;
+    let mut ok = d_ok && endobj_at(src, d_end);
+    if ok && (st.has_t || st.has_alt || st.has_actual || st.has_lang) {
+        match &d.encrypt_ctx {
+            Option.Some(ctx) => {
+                ok = decrypt_fast_elem_texts(ctx, rnum, obj_gen, st.has_t, st.has_alt, st.has_actual, st.has_lang, scratch);
+            }
+            Option.None => {}
+        }
+    }
+    if !ok {
+        scratch.k_ref_stack.truncate(k_ref_start);
+        return Result.Ok((false, 0, 0, k_ref_start, k_ref_start, 0));
+    }
+
+    if !st.seen_s || st.s_end <= st.s_start {
+        scratch.k_ref_stack.truncate(k_ref_start);
+        return Result.Ok((true, 0, 0, k_ref_start, k_ref_start, 0));
+    }
+
+    let elem_idx = *elem_count;
+    *elem_count = elem_idx + 1;
+    let rec_off = out.len();
+    let parent_u32: u32 = match parent_info {
+        Option.Some((pidx, _)) => pidx as% u32,
+        Option.None => 0xFFFF_FFFF,
+    };
+    emit_fast_elem(src, &st, parent_u32, page_map, role_map, scratch, out);
+
+    let k_ref_end = scratch.k_ref_stack.len();
+    return Result.Ok((true, elem_idx, rec_off, k_ref_start, k_ref_end, st.k_depth_delta));
+}
+
+fn clst_read_int_in(
+    d: &mut doc.PdfDocument,
+    tmp_store: &types.CosStore,
+    raw_id: idx.Id<types.ObjSlot>,
+    in_tmp: bool,
+) -> Result<Option<i64>, error.PdfError> {
+    let (vid, vid_tmp) = resolve_clst_field_ref(d, tmp_store, raw_id, in_tmp)?;
+    let st = if vid_tmp then tmp_store else &d.store;
+    return match st.get(vid) {
+        types.CosObj.Int(n) => Result.Ok(Option.Some(*n)),
+        _ => Result.Ok(Option.None),
+    };
+}
+
+fn clst_push_text_opt(
+    d: &mut doc.PdfDocument,
+    tmp_store: &types.CosStore,
+    opt_id: Option<idx.Id<types.ObjSlot>>,
+    in_tmp: bool,
+    out: &mut vec.Vec<u8>,
+) -> Result<(), error.PdfError> {
+    let mut raw_id = idx.Id::<types.ObjSlot>.none();
+    match opt_id {
+        Option.Some(id) => { raw_id = id; }
+        Option.None => {
+            clst_push_u32_le(out, 0);
+            return Result.Ok(());
+        }
+    }
+    let (vid, vid_tmp) = resolve_clst_field_ref(d, tmp_store, raw_id, in_tmp)?;
+    let st = if vid_tmp then tmp_store else &d.store;
+    match st.get(vid) {
+        types.CosObj.Str(bytes) => {
+            clst_push_decoded_text_bytes(out, bytes.as_slice());
+        }
+        _ => {
+            clst_push_u32_le(out, 0);
+        }
+    }
+    return Result.Ok(());
+}
+
+fn clst_read_pg_index(
+    d: &doc.PdfDocument,
+    tmp_store: &types.CosStore,
+    pg_raw: Option<idx.Id<types.ObjSlot>>,
+    in_tmp: bool,
+    page_map: &PageIndexTable,
+) -> u32 {
+    let mut pr_id = idx.Id::<types.ObjSlot>.none();
+    match pg_raw {
+        Option.Some(id) => { pr_id = id; }
+        Option.None => { return 0xFFFF_FFFF; }
+    }
+    let st = if in_tmp then tmp_store else &d.store;
+    return match st.get(pr_id) {
+        types.CosObj.Ref(pg_ref) => page_map.lookup(pg_ref.num),
+        _ => 0xFFFF_FFFF,
+    };
+}
+
+fn clst_get_ref_num(
+    d: &doc.PdfDocument,
+    tmp_store: &types.CosStore,
+    id: idx.Id<types.ObjSlot>,
+    in_tmp: bool,
+) -> Option<u32> {
+    let st = if in_tmp then tmp_store else &d.store;
+    return match st.get(id) {
+        types.CosObj.Ref(r) => Option.Some(r.num),
+        _ => Option.None,
+    };
+}
+
+fn clst_inspect_resolved(
+    d: &doc.PdfDocument,
+    tmp_store: &types.CosStore,
+    resolved_id: idx.Id<types.ObjSlot>,
+    in_tmp: bool,
+    arr_stack: &mut vec.Vec<idx.Id<types.ObjSlot>>,
+) -> (
+    u8,
+    i64,
+    Option<idx.Id<types.ObjSlot>>,
+    Option<idx.Id<types.ObjSlot>>,
+    Option<idx.Id<types.ObjSlot>>,
+    Option<idx.Id<types.ObjSlot>>,
+    Option<idx.Id<types.ObjSlot>>,
+    Option<idx.Id<types.ObjSlot>>,
+    Option<idx.Id<types.ObjSlot>>,
+    Option<idx.Id<types.ObjSlot>>,
+    Option<idx.Id<types.ObjSlot>>,
+) {
+    let mut kind: u8 = 0;
+    let mut int_val: i64 = 0;
+    let mut type_raw: Option<idx.Id<types.ObjSlot>> = Option.None;
+    let mut mcid_raw: Option<idx.Id<types.ObjSlot>> = Option.None;
+    let mut pg_raw: Option<idx.Id<types.ObjSlot>> = Option.None;
+    let mut s_raw_opt: Option<idx.Id<types.ObjSlot>> = Option.None;
+    let mut t_raw_opt: Option<idx.Id<types.ObjSlot>> = Option.None;
+    let mut alt_raw_opt: Option<idx.Id<types.ObjSlot>> = Option.None;
+    let mut actual_raw_opt: Option<idx.Id<types.ObjSlot>> = Option.None;
+    let mut lang_raw_opt: Option<idx.Id<types.ObjSlot>> = Option.None;
+    let mut k_raw_opt: Option<idx.Id<types.ObjSlot>> = Option.None;
+
+    let st = if in_tmp then tmp_store else &d.store;
+    match st.get(resolved_id) {
+        types.CosObj.Int(n) => {
+            kind = 1;
+            int_val = *n;
+        }
+        types.CosObj.Array(arr) => {
+            kind = 2;
+            for item in arr {
+                arr_stack.push(*item);
+            }
+        }
+        types.CosObj.Dict(es) => {
+            kind = 3;
+            for e in es {
+                let kb = mem.str_bytes(e.key.as_str());
+                let kl = kb.len();
+                if kl == 1 {
+                    let b0 = kb[0];
+                    if b0 == 0x53 {
+                        s_raw_opt = Option.Some(e.val);
+                    } else if b0 == 0x4B {
+                        k_raw_opt = Option.Some(e.val);
+                    } else if b0 == 0x54 {
+                        t_raw_opt = Option.Some(e.val);
+                    }
+                } else if kl == 2 && kb[0] == 0x50 && kb[1] == 0x67 {
+                    pg_raw = Option.Some(e.val);
+                } else if kl == 3 && kb.eq(mem.str_bytes("Alt")) {
+                    alt_raw_opt = Option.Some(e.val);
+                } else if kl == 4 {
+                    if kb.eq(mem.str_bytes("Type")) {
+                        type_raw = Option.Some(e.val);
+                    } else if kb.eq(mem.str_bytes("MCID")) {
+                        mcid_raw = Option.Some(e.val);
+                    } else if kb.eq(mem.str_bytes("Lang")) {
+                        lang_raw_opt = Option.Some(e.val);
+                    }
+                } else if kl == 10 && kb.eq(mem.str_bytes("ActualText")) {
+                    actual_raw_opt = Option.Some(e.val);
+                }
+            }
+        }
+        _ => {}
+    }
+    return (
+        kind,
+        int_val,
+        type_raw,
+        mcid_raw,
+        pg_raw,
+        s_raw_opt,
+        t_raw_opt,
+        alt_raw_opt,
+        actual_raw_opt,
+        lang_raw_opt,
+        k_raw_opt,
+    );
+}
+
+rec fn parse_k_resolved_clst(
+    d: &mut doc.PdfDocument,
+    tmp_store: &mut types.CosStore,
+    scratch: &mut ClstFastScratch,
+    resolved_id: idx.Id<types.ObjSlot>,
+    in_tmp: bool,
+    parent_info: Option<(usize, usize)>,
+    page_map: &PageIndexTable,
+    role_map: &RoleMapTable,
+    visited: &mut vec.Vec<u32>,
+    arr_stack: &mut vec.Vec<idx.Id<types.ObjSlot>>,
+    elem_count: &mut usize,
+    out: &mut vec.Vec<u8>,
+    depth: u32,
+) -> Result<(), error.PdfError> {
+    let arr_start = arr_stack.len();
+    let (
+        kind,
+        int_val,
+        type_raw,
+        mcid_raw,
+        pg_raw,
+        s_raw_opt,
+        t_raw_opt,
+        alt_raw_opt,
+        actual_raw_opt,
+        lang_raw_opt,
+        k_raw_opt,
+    ) = clst_inspect_resolved(d, tmp_store, resolved_id, in_tmp, arr_stack);
+    let is_int = kind == 1;
+    let is_arr = kind == 2;
+    let is_dict = kind == 3;
+    let arr_end = arr_stack.len();
+
+    if is_int {
+        match parent_info {
+            Option.Some((_, prec_off)) => {
+                if int_val >= 0 && int_val <= 0xFFFF_FFFF {
+                    let prev_mcid = dl.read_u32_le(out.as_slice(), prec_off + 8);
+                    clst_write_u32_le(out, prec_off + 8, prev_mcid + 1);
+                }
+            }
+            Option.None => {}
+        }
+        return Result.Ok(());
+    }
+
+    if is_arr {
+        for i in arr_start..arr_end {
+            match parse_k_entry_clst(
+                d,
+                tmp_store,
+                scratch,
+                arr_stack[i],
+                in_tmp,
+                parent_info,
+                page_map,
+                role_map,
+                visited,
+                arr_stack,
+                elem_count,
+                out,
+                depth + 1,
+            ) {
+                Result.Ok(()) => {}
+                Result.Err(e) => {
+                    arr_stack.truncate(arr_start);
+                    return Result.Err(e);
+                }
+            }
+        }
+        arr_stack.truncate(arr_start);
+        return Result.Ok(());
+    }
+
+    if is_dict {
+        let mut is_mcr = false;
+        match type_raw {
+            Option.Some(tr_id) => {
+                is_mcr = clst_is_name_eq(d, tmp_store, tr_id, in_tmp, "MCR")?;
+            }
+            Option.None => {}
+        }
+        if is_mcr {
+            match parent_info {
+                Option.Some((_, prec_off)) => {
+                    match mcid_raw {
+                        Option.Some(m_id) => {
+                            match clst_read_int_in(d, tmp_store, m_id, in_tmp)? {
+                                Option.Some(m) => {
+                                    if m >= 0 && m <= 0xFFFF_FFFF {
+                                        let prev_mcid = dl.read_u32_le(out.as_slice(), prec_off + 8);
+                                        clst_write_u32_le(out, prec_off + 8, prev_mcid + 1);
+                                    }
+                                }
+                                Option.None => {}
+                            }
+                        }
+                        Option.None => {}
+                    }
+                    if dl.read_u32_le(out.as_slice(), prec_off + 4) == 0xFFFF_FFFF {
+                        let pgi_u32 = clst_read_pg_index(d, tmp_store, pg_raw, in_tmp, page_map);
+                        if pgi_u32 != 0xFFFF_FFFF {
+                            clst_write_u32_le(out, prec_off + 4, pgi_u32);
+                        }
+                    }
+                }
+                Option.None => {}
+            }
+            return Result.Ok(());
+        }
+
+        let mut raw_role = string.String.new();
+        match s_raw_opt {
+            Option.Some(s_raw) => {
+                raw_role = clst_read_name_in(d, tmp_store, s_raw, in_tmp)?;
+            }
+            Option.None => {}
+        }
+
+        if !raw_role.is_empty() {
+            let elem_idx = *elem_count;
+            *elem_count = elem_idx + 1;
+            let rec_off = out.len();
+
+            let parent_u32: u32 = match parent_info {
+                Option.Some((pidx, _)) => pidx as% u32,
+                Option.None => 0xFFFF_FFFF,
+            };
+            let page_u32 = clst_read_pg_index(d, tmp_store, pg_raw, in_tmp, page_map);
+
+            clst_push_u32x3_le(out, parent_u32, page_u32, 0);
+            clst_push_str(out, raw_role.as_str());
+            match role_map.lookup_span(mem.str_bytes(raw_role.as_str())) {
+                Option.Some((v_start, v_end)) => {
+                    clst_push_raw_bytes(out, &role_map.vals.as_slice()[v_start..v_end]);
+                }
+                Option.None => {
+                    clst_push_str(out, raw_role.as_str());
+                }
+            }
+            clst_push_text_opt(d, tmp_store, t_raw_opt, in_tmp, out)?;
+            clst_push_text_opt(d, tmp_store, alt_raw_opt, in_tmp, out)?;
+            clst_push_text_opt(d, tmp_store, actual_raw_opt, in_tmp, out)?;
+            clst_push_text_opt(d, tmp_store, lang_raw_opt, in_tmp, out)?;
+
+            match k_raw_opt {
+                Option.Some(k_id) => {
+                    parse_k_entry_clst(
+                        d,
+                        tmp_store,
+                        scratch,
+                        k_id,
+                        in_tmp,
+                        Option.Some((elem_idx, rec_off)),
+                        page_map,
+                        role_map,
+                        visited,
+                        arr_stack,
+                        elem_count,
+                        out,
+                        depth + 1,
+                    )?;
+                }
+                Option.None => {}
+            }
+        }
+    }
+
+    return Result.Ok(());
+}
+
+rec fn parse_k_ref_num_clst(
+    d: &mut doc.PdfDocument,
+    tmp_store: &mut types.CosStore,
+    scratch: &mut ClstFastScratch,
+    rnum: u32,
+    parent_info: Option<(usize, usize)>,
+    page_map: &PageIndexTable,
+    role_map: &RoleMapTable,
+    visited: &mut vec.Vec<u32>,
+    arr_stack: &mut vec.Vec<idx.Id<types.ObjSlot>>,
+    elem_count: &mut usize,
+    out: &mut vec.Vec<u8>,
+    depth: u32,
+) -> Result<(), error.PdfError> {
+    if depth > 64 || scratch.visit_budget == 0 {
+        return Result.Err(error.PdfError.RecursionLimit);
+    }
+    scratch.visit_budget = scratch.visit_budget - 1;
+    if visited.as_slice().find(rnum).is_some() {
+        return Result.Err(error.PdfError.RecursionLimit);
+    }
+    visited.push(rnum);
+
+    if depth < 63 {
+        match d.uncompressed_offset_if_uncached(rnum) {
+            Option.Some(offset) => {
+                // Two call sites keep wasm-opt from inlining the scanner into this recursive
+                // function (one big dispatch loop spills every live value around each call).
+                let fast_res = match parent_info {
+                    Option.Some(pi) => try_fast_uncompressed_struct_elem(
+                        d,
+                        rnum,
+                        offset,
+                        Option.Some(pi),
+                        page_map,
+                        role_map,
+                        scratch,
+                        elem_count,
+                        out,
+                    ),
+                    Option.None => try_fast_uncompressed_struct_elem(
+                        d,
+                        rnum,
+                        offset,
+                        Option.None,
+                        page_map,
+                        role_map,
+                        scratch,
+                        elem_count,
+                        out,
+                    ),
+                };
+                match fast_res {
+                    Result.Ok((true, c_idx, c_rec, k_start, k_end, k_delta)) => {
+                        for ki in k_start..k_end {
+                            let child_rnum = scratch.k_ref_stack[ki];
+                            match parse_k_ref_num_clst(
+                                d,
+                                tmp_store,
+                                scratch,
+                                child_rnum,
+                                Option.Some((c_idx, c_rec)),
+                                page_map,
+                                role_map,
+                                visited,
+                                arr_stack,
+                                elem_count,
+                                out,
+                                depth + k_delta,
+                            ) {
+                                Result.Ok(()) => {}
+                                Result.Err(e) => {
+                                    scratch.k_ref_stack.truncate(k_start);
+                                    let _ = visited.pop();
+                                    return Result.Err(e);
+                                }
+                            }
+                        }
+                        scratch.k_ref_stack.truncate(k_start);
+                        let _ = visited.pop();
+                        return Result.Ok(());
+                    }
+                    Result.Ok((false, _, _, _, _, _)) => {}
+                    Result.Err(e) => {
+                        let _ = visited.pop();
+                        return Result.Err(e);
+                    }
+                }
+            }
+            Option.None => {}
+        }
+    }
+
+    let tmp_mark = tmp_store.objs.len();
+    let mut resolved_id = idx.Id::<types.ObjSlot>.none();
+    let mut resolved_in_tmp = false;
+
+    match d.parse_uncompressed_ephemeral(rnum, tmp_store) {
+        Result.Ok(Option.Some(tid)) => {
+            resolved_id = tid;
+            resolved_in_tmp = true;
+        }
+        Result.Ok(Option.None) => {
+            match d.get_object(rnum) {
+                Result.Ok(oid) => {
+                    resolved_id = oid;
+                    resolved_in_tmp = false;
+                }
+                Result.Err(e) => {
+                    tmp_store.objs.truncate(tmp_mark);
+                    let _ = visited.pop();
+                    return Result.Err(e);
+                }
+            }
+        }
+        Result.Err(e) => {
+            tmp_store.objs.truncate(tmp_mark);
+            let _ = visited.pop();
+            return Result.Err(e);
+        }
+    }
+
+    let res = parse_k_resolved_clst(
+        d,
+        tmp_store,
+        scratch,
+        resolved_id,
+        resolved_in_tmp,
+        parent_info,
+        page_map,
+        role_map,
+        visited,
+        arr_stack,
+        elem_count,
+        out,
+        depth,
+    );
+    tmp_store.objs.truncate(tmp_mark);
+    let _ = visited.pop();
+    return res;
+}
+
+rec fn parse_k_entry_clst(
+    d: &mut doc.PdfDocument,
+    tmp_store: &mut types.CosStore,
+    scratch: &mut ClstFastScratch,
+    item_id: idx.Id<types.ObjSlot>,
+    in_tmp: bool,
+    parent_info: Option<(usize, usize)>,
+    page_map: &PageIndexTable,
+    role_map: &RoleMapTable,
+    visited: &mut vec.Vec<u32>,
+    arr_stack: &mut vec.Vec<idx.Id<types.ObjSlot>>,
+    elem_count: &mut usize,
+    out: &mut vec.Vec<u8>,
+    depth: u32,
+) -> Result<(), error.PdfError> {
+    if depth > 64 {
+        return Result.Err(error.PdfError.RecursionLimit);
+    }
+
+    match clst_get_ref_num(d, tmp_store, item_id, in_tmp) {
+        Option.Some(rnum) => {
+            return parse_k_ref_num_clst(
+                d,
+                tmp_store,
+                scratch,
+                rnum,
+                parent_info,
+                page_map,
+                role_map,
+                visited,
+                arr_stack,
+                elem_count,
+                out,
+                depth,
+            );
+        }
+        Option.None => {}
+    }
+
+    return parse_k_resolved_clst(
+        d,
+        tmp_store,
+        scratch,
+        item_id,
+        in_tmp,
+        parent_info,
+        page_map,
+        role_map,
+        visited,
+        arr_stack,
+        elem_count,
+        out,
+        depth,
+    );
+}
+
+/// Streams logical structure directly into the `CLST` v1 binary format without
+/// allocating persistent `CosObj` or intermediate `StructElem` trees.
+pub fn write_struct_tree_clst_from_doc(
+    d: &mut doc.PdfDocument,
+) -> Result<vec.Vec<u8>, error.PdfError> {
+    let mut out = vec.Vec::<u8>.with_capacity(16);
+    clst_push_u32_le(&mut out, 0x54534C43); // "CLST"
+    clst_push_u32_le(&mut out, 1);
+    clst_push_u32_le(&mut out, 0);
+    clst_push_u32_le(&mut out, 0);
+
+    let mut is_marked = false;
+    let mut has_struct_tree = false;
+
+    let Option.Some(root_ref) = d.trailer_ref("Root") else {
+        return Result.Ok(out);
+    };
+    let cat_id = d.get_object(root_ref.num)?;
+
+    match d.store.dict_get(cat_id, "MarkInfo") {
+        Option.Some(mi_raw) => {
+            let mi_id = d.resolve_obj_id(mi_raw)?;
+            match d.store.dict_get_bool(mi_id, "Marked") {
+                Option.Some(b) => { is_marked = b; }
+                Option.None => {}
+            }
+        }
+        Option.None => {}
+    }
+
+    let _ = read_text_entry(d, cat_id, "Lang")?;
+
+    let Option.Some(str_root_raw) = d.store.dict_get(cat_id, "StructTreeRoot") else {
+        let flags: u32 = if is_marked then 1 else 0;
+        clst_write_u32_le(&mut out, 8, flags);
+        return Result.Ok(out);
+    };
+    has_struct_tree = true;
+    let str_root_id = d.resolve_obj_id(str_root_raw)?;
+
+    let est = (d.xref_table.size as usize) * 32;
+    let cap = if est < 4096 then 4096 else if est > 6_291_456 then 6_291_456 else est;
+    out.reserve(cap);
+
+    let page_refs = d.page_refs()?;
+    let page_map = build_page_index_table(page_refs.as_slice());
+
+    let role_map = read_role_map_table(d, str_root_id)?;
+    let mut elem_count: usize = 0;
+
+    match d.store.dict_get(str_root_id, "K") {
+        Option.Some(k_id) => {
+            let mut visited = vec.Vec::<u32>.new();
+            let mut arr_stack = vec.Vec::<idx.Id<types.ObjSlot>>.new();
+            let mut tmp_store = types.CosStore.new();
+            let mut scratch = ClstFastScratch.new();
+            parse_k_entry_clst(
+                d,
+                &mut tmp_store,
+                &mut scratch,
+                k_id,
+                false,
+                Option.None,
+                &page_map,
+                &role_map,
+                &mut visited,
+                &mut arr_stack,
+                &mut elem_count,
+                &mut out,
+                0,
+            )?;
+        }
+        Option.None => {}
+    }
+
+    let mut flags: u32 = 0;
+    if is_marked {
+        flags = flags | 1;
+    }
+    if has_struct_tree || elem_count > 0 {
+        flags = flags | 2;
+    }
+    clst_write_u32_le(&mut out, 8, flags);
+    clst_write_u32_le(&mut out, 12, elem_count as% u32);
+    return Result.Ok(out);
+}
+
+pub fn read_struct_tree_maybe_pw(
+    pdf_bytes: &[u8],
+    pw_opt: Option<&[u8]>,
+) -> Result<StructTree, error.PdfError> {
+    let mut d = doc.open_maybe_with_password(vec.Vec.from_slice(pdf_bytes), pw_opt)?;
+    return read_struct_tree_from_doc(&mut d);
+}
+
+pub fn read_struct_tree(pdf_bytes: &[u8]) -> Result<StructTree, error.PdfError> {
+    return read_struct_tree_maybe_pw(pdf_bytes, Option.None);
+}
+
+pub fn write_struct_tree_to_store(
+    store: &mut types.CosStore,
+    objs: &mut vec.Vec<writer.IndirectObj>,
+    next_num: &mut u32,
+    cat_dict_id: idx.Id<types.ObjSlot>,
+    page_refs: &[types.ObjRef],
+    tree: &StructTree,
+) {
+    let mut mark_info = vec.Vec::<types.DictEntry>.new();
+    let marked = tree.is_marked || !tree.elems.is_empty();
+    types.entries_set(&mut mark_info, "Marked", store.add_bool(marked));
+    let mark_info_id = store.add_dict(mark_info);
+
+    match store.get_mut(cat_dict_id) {
+        types.CosObj.Dict(entries) => {
+            types.entries_set(entries, "MarkInfo", mark_info_id);
+        }
+        _ => {}
+    }
+
+    if !tree.lang.is_empty() {
+        let lang_bytes = ops.encode_pdf_text_string(tree.lang.as_str());
+        let lang_id = store.add_str_vec(lang_bytes);
+        match store.get_mut(cat_dict_id) {
+            types.CosObj.Dict(entries) => {
+                types.entries_set(entries, "Lang", lang_id);
+            }
+            _ => {}
+        }
+    }
+
+    if tree.elems.is_empty() && tree.roots.is_empty() {
+        return;
+    }
+
+    let root_ref = types.ObjRef.{ num: *next_num, gen: 0 };
+    *next_num = *next_num + 1;
+
+    let mut elem_refs = vec.Vec::<types.ObjRef>.with_capacity(tree.elems.len());
+    for _ in 0..tree.elems.len() {
+        elem_refs.push(types.ObjRef.{ num: *next_num, gen: 0 });
+        *next_num = *next_num + 1;
+    }
+
+    for i in 0..tree.elems.len() {
+        let el = &tree.elems[i];
+        let mut ed = vec.Vec::<types.DictEntry>.new();
+        types.entries_set(&mut ed, "Type", store.add_name("StructElem"));
+        let role_str = if el.role.is_empty() then "Span" else el.role.as_str();
+        types.entries_set(&mut ed, "S", store.add_name(role_str));
+
+        let mut parent_ref = root_ref;
+        match el.parent {
+            Option.Some(pidx) => {
+                if pidx < elem_refs.len() {
+                    parent_ref = elem_refs[pidx];
+                }
+            }
+            Option.None => {}
+        }
+        types.entries_set(&mut ed, "P", store.add_ref(parent_ref));
+
+        match el.page_index {
+            Option.Some(pidx) => {
+                if pidx < page_refs.len() {
+                    types.entries_set(&mut ed, "Pg", store.add_ref(page_refs[pidx]));
+                }
+            }
+            Option.None => {}
+        }
+        if !el.title.is_empty() {
+            types.entries_set(&mut ed, "T", store.add_str_vec(ops.encode_pdf_text_string(el.title.as_str())));
+        }
+        if !el.alt.is_empty() {
+            types.entries_set(&mut ed, "Alt", store.add_str_vec(ops.encode_pdf_text_string(el.alt.as_str())));
+        }
+        if !el.actual_text.is_empty() {
+            types.entries_set(&mut ed, "ActualText", store.add_str_vec(ops.encode_pdf_text_string(el.actual_text.as_str())));
+        }
+        if !el.lang.is_empty() {
+            types.entries_set(&mut ed, "Lang", store.add_str_vec(ops.encode_pdf_text_string(el.lang.as_str())));
+        }
+
+        let mut k_items = vec.Vec::<idx.Id<types.ObjSlot>>.new();
+        for cidx_ref in &el.children {
+            let cidx = *cidx_ref;
+            if cidx < elem_refs.len() {
+                k_items.push(store.add_ref(elem_refs[cidx]));
+            }
+        }
+        for mcid in &el.mcids {
+            k_items.push(store.add_int(*mcid as i64));
+        }
+        if k_items.len() == 1 {
+            types.entries_set(&mut ed, "K", k_items[0]);
+        } else if k_items.len() > 1 {
+            types.entries_set(&mut ed, "K", store.add_array(k_items));
+        }
+
+        objs.push(writer.IndirectObj.{ obj_ref: elem_refs[i], id: store.add_dict(ed) });
+    }
+
+    let mut root_dict = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut root_dict, "Type", store.add_name("StructTreeRoot"));
+    let mut root_k = vec.Vec::<idx.Id<types.ObjSlot>>.with_capacity(tree.roots.len());
+    for ridx_ref in &tree.roots {
+        let ridx = *ridx_ref;
+        if ridx < elem_refs.len() {
+            root_k.push(store.add_ref(elem_refs[ridx]));
+        }
+    }
+    if root_k.len() == 1 {
+        types.entries_set(&mut root_dict, "K", root_k[0]);
+    } else if root_k.len() > 1 {
+        types.entries_set(&mut root_dict, "K", store.add_array(root_k));
+    }
+    objs.push(writer.IndirectObj.{ obj_ref: root_ref, id: store.add_dict(root_dict) });
+
+    let root_ref_id = store.add_ref(root_ref);
+    match store.get_mut(cat_dict_id) {
+        types.CosObj.Dict(entries) => {
+            types.entries_set(entries, "StructTreeRoot", root_ref_id);
+        }
+        _ => {}
+    }
+}
+
+pub fn add_struct_tree(pdf_bytes: &[u8], tree: &StructTree) -> Result<vec.Vec<u8>, error.PdfError> {
+    let mut copied = ops.copy_all_pages_catalog_maybe_pw(pdf_bytes, Option.None, ops.KEEP_CATALOG_LAYERS | ops.KEEP_CATALOG_VIEW | ops.KEEP_CATALOG_LABELS | ops.KEEP_CATALOG_NAMES)?;
+    let cat_id = ops.find_dst_obj_id(copied.objs.as_slice(), copied.cat_ref.num)
+        .ok_or(error.PdfError.ObjectNotFound)?;
+    write_struct_tree_to_store(
+        &mut copied.store,
+        &mut copied.objs,
+        &mut copied.next_obj_num,
+        cat_id,
+        copied.page_refs.as_slice(),
+        tree,
+    );
+    return Result.Ok(writer.write_pdf(&copied.store, copied.objs.as_slice(), copied.cat_ref, Option.None));
+}
+
+test fn tagged_pdf_roundtrip_and_untagged() {
+    let p1 = doc.create_hello_pdf("Page one");
+    let p2 = doc.create_hello_pdf("Page two");
+    let two_pages = ops.extract_pages(p1.as_slice(), &[0usize]).unwrap();
+    let _ = p2;
+    let untagged = read_struct_tree(two_pages.as_slice()).unwrap();
+    debug.assert(!untagged.is_marked, "untagged pdf is_marked == false");
+    debug.assert(untagged.elems.is_empty() && untagged.roots.is_empty(), "untagged pdf empty tree");
+
+    // Build 2-page PDF via split/merge or extract+extract? Use ops: wait, create_hello_pdf is 1 page;
+    // test page 0 + optional page 1 via hand-crafted or single-page + multi-page in lib.stv.
+    let mut tree = StructTree.new();
+    tree.lang = string.String.from_str("en");
+    let doc_root = tree.add_root("Document");
+    tree.add_mcid(doc_root, 9);
+    let h1 = tree.add_child(doc_root, "H1");
+    tree.set_title(h1, "Heading");
+    tree.set_page(h1, 0);
+    tree.add_mcid(h1, 0);
+
+    let p = tree.add_child(doc_root, "P");
+    tree.set_lang(p, "en-US");
+    tree.set_page(p, 0);
+    tree.add_mcid(p, 1);
+
+    let fig = tree.add_child(doc_root, "Figure");
+    tree.set_alt(fig, "Chart");
+    tree.set_actual_text(fig, "42%");
+    tree.set_page(fig, 0);
+
+    let tagged_bytes = add_struct_tree(two_pages.as_slice(), &tree).unwrap();
+    let read_back = read_struct_tree(tagged_bytes.as_slice()).unwrap();
+    debug.assert(read_back.is_marked, "marked true");
+    debug.assert(mem.str_bytes(read_back.lang.as_str()).eq(mem.str_bytes("en")), "catalog lang");
+    debug.assert(read_back.roots.len() == 1, "1 root");
+    debug.assert(read_back.elems.len() == 4, "4 struct elems");
+
+    let r0 = &read_back.elems[read_back.roots[0]];
+    debug.assert(mem.str_bytes(r0.role.as_str()).eq(mem.str_bytes("Document")), "Document root");
+    debug.assert(r0.children.len() == 3, "3 children");
+
+    let c0 = &read_back.elems[r0.children[0]];
+    debug.assert(mem.str_bytes(c0.role.as_str()).eq(mem.str_bytes("H1")), "H1 role");
+    debug.assert(mem.str_bytes(c0.title.as_str()).eq(mem.str_bytes("Heading")), "H1 title");
+    debug.assert(c0.mcids.len() == 1 && c0.mcids[0] == 0, "H1 mcid 0");
+    debug.assert(match c0.page_index { Option.Some(0) => true, _ => false }, "H1 page 0");
+
+    let c1 = &read_back.elems[r0.children[1]];
+    debug.assert(mem.str_bytes(c1.lang.as_str()).eq(mem.str_bytes("en-US")), "P lang");
+    debug.assert(c1.mcids.len() == 1 && c1.mcids[0] == 1, "P mcid 1");
+
+    let c2 = &read_back.elems[r0.children[2]];
+    debug.assert(mem.str_bytes(c2.role.as_str()).eq(mem.str_bytes("Figure")), "Figure role");
+    debug.assert(mem.str_bytes(c2.alt.as_str()).eq(mem.str_bytes("Chart")), "Figure alt");
+    debug.assert(mem.str_bytes(c2.actual_text.as_str()).eq(mem.str_bytes("42%")), "Figure actual_text");
+}
+
+test fn tagged_rolemap_mcr_and_cycle_guard() {
+    let mut store = types.CosStore.new();
+    let mut objs = vec.Vec::<writer.IndirectObj>.new();
+    let cat_ref = types.ObjRef.{ num: 1, gen: 0 };
+    let pages_ref = types.ObjRef.{ num: 2, gen: 0 };
+    let page0_ref = types.ObjRef.{ num: 3, gen: 0 };
+    let st_root_ref = types.ObjRef.{ num: 4, gen: 0 };
+    let elem_ref = types.ObjRef.{ num: 5, gen: 0 };
+
+    let mut page0 = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut page0, "Type", store.add_name("Page"));
+    types.entries_set(&mut page0, "Parent", store.add_ref(pages_ref));
+    objs.push(writer.IndirectObj.{ obj_ref: page0_ref, id: store.add_dict(page0) });
+
+    let mut kids = vec.Vec::<idx.Id<types.ObjSlot>>.new();
+    kids.push(store.add_ref(page0_ref));
+    let mut pages = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut pages, "Type", store.add_name("Pages"));
+    types.entries_set(&mut pages, "Kids", store.add_array(kids));
+    types.entries_set(&mut pages, "Count", store.add_int(1));
+    objs.push(writer.IndirectObj.{ obj_ref: pages_ref, id: store.add_dict(pages) });
+
+    let mut role_map = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut role_map, "MyHeading", store.add_name("H1"));
+
+    let mut st_root = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut st_root, "Type", store.add_name("StructTreeRoot"));
+    types.entries_set(&mut st_root, "RoleMap", store.add_dict(role_map));
+    types.entries_set(&mut st_root, "K", store.add_ref(elem_ref));
+    objs.push(writer.IndirectObj.{ obj_ref: st_root_ref, id: store.add_dict(st_root) });
+
+    let mut mcr = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut mcr, "Type", store.add_name("MCR"));
+    types.entries_set(&mut mcr, "Pg", store.add_ref(page0_ref));
+    types.entries_set(&mut mcr, "MCID", store.add_int(7));
+
+    let mut elem = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut elem, "Type", store.add_name("StructElem"));
+    types.entries_set(&mut elem, "S", store.add_name("MyHeading"));
+    types.entries_set(&mut elem, "P", store.add_ref(st_root_ref));
+    types.entries_set(&mut elem, "K", store.add_dict(mcr));
+    let elem_id = store.add_dict(elem);
+    objs.push(writer.IndirectObj.{ obj_ref: elem_ref, id: elem_id });
+
+    let mut mi = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut mi, "Marked", store.add_bool(true));
+    let mut cat = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut cat, "Type", store.add_name("Catalog"));
+    types.entries_set(&mut cat, "Pages", store.add_ref(pages_ref));
+    types.entries_set(&mut cat, "MarkInfo", store.add_dict(mi));
+    types.entries_set(&mut cat, "StructTreeRoot", store.add_ref(st_root_ref));
+    objs.push(writer.IndirectObj.{ obj_ref: cat_ref, id: store.add_dict(cat) });
+
+    let pdf_bytes = writer.write_pdf(&store, objs.as_slice(), cat_ref, Option.None);
+    let tree = read_struct_tree(pdf_bytes.as_slice()).unwrap();
+    debug.assert(tree.is_marked, "RoleMap PDF marked");
+    debug.assert(tree.elems.len() == 1, "1 elem");
+    debug.assert(mem.str_bytes(tree.elems[0].role.as_str()).eq(mem.str_bytes("H1")), "RoleMap MyHeading -> H1");
+    debug.assert(tree.elems[0].mcids.len() == 1 && tree.elems[0].mcids[0] == 7, "MCR MCID 7");
+    debug.assert(match tree.elems[0].page_index { Option.Some(0) => true, _ => false }, "MCR Pg page 0");
+
+    // Mutate elem's /K to self-reference -> RecursionLimit
+    let self_ref_id = store.add_ref(elem_ref);
+    match store.get_mut(elem_id) {
+        types.CosObj.Dict(entries) => {
+            types.entries_set(entries, "K", self_ref_id);
+        }
+        _ => {}
+    }
+    let cyclic_bytes = writer.write_pdf(&store, objs.as_slice(), cat_ref, Option.None);
+    debug.assert(match read_struct_tree(cyclic_bytes.as_slice()) {
+        Result.Err(error.PdfError.RecursionLimit) => true,
+        _ => false,
+    }, "cyclic /K returns RecursionLimit");
+}
+
+test fn tagged_read_struct_tree_maybe_pw_encrypted() {
+    let base = doc.create_hello_pdf("Tagged Encrypted");
+    let mut tree = StructTree.new();
+    let root = tree.add_root("Document");
+    let h1 = tree.add_child(root, "H1");
+    tree.set_page(h1, 0);
+    tree.add_mcid(h1, 0);
+    let tagged_bytes = add_struct_tree(base.as_slice(), &tree).unwrap();
+
+    let pw = mem.str_bytes("tag-secret");
+    let enc_bytes = encrypt.encrypt_pdf(tagged_bytes.as_slice(), pw, mem.str_bytes("owner"), -4, true).unwrap();
+
+    debug.assert(match read_struct_tree_maybe_pw(enc_bytes.as_slice(), Option.None) {
+        Result.Err(error.PdfError.UnsupportedEncryption) => true,
+        _ => false,
+    }, "no password on encrypted tagged PDF returns UnsupportedEncryption");
+
+    debug.assert(match read_struct_tree_maybe_pw(enc_bytes.as_slice(), Option.Some(mem.str_bytes("wrong"))) {
+        Result.Err(error.PdfError.InvalidPassword) => true,
+        _ => false,
+    }, "wrong password on encrypted tagged PDF returns InvalidPassword");
+
+    let got = read_struct_tree_maybe_pw(enc_bytes.as_slice(), Option.Some(pw)).unwrap();
+    debug.assert(got.is_marked && got.has_struct_tree, "encrypted tagged PDF marked & has_struct_tree");
+    debug.assert(got.elems.len() == 2 && got.roots.len() == 1, "encrypted tagged PDF 2 elems");
+    debug.assert(mem.str_bytes(got.elems[1].role.as_str()).eq(mem.str_bytes("H1")), "encrypted tagged PDF H1 role");
+    debug.assert(got.elems[1].mcids.len() == 1 && got.elems[1].mcids[0] == 0, "encrypted tagged PDF MCID 0");
+}
+
+fn encode_legacy_clst(tree: &StructTree) -> vec.Vec<u8> {
+    let mut flags: u32 = 0;
+    if tree.is_marked {
+        flags = flags | 1;
+    }
+    if tree.has_struct_tree || !tree.elems.is_empty() {
+        flags = flags | 2;
+    }
+    let mut out = vec.Vec::<u8>.with_capacity(16 + tree.elems.len() * 48);
+    clst_push_u32_le(&mut out, 0x54534C43);
+    clst_push_u32_le(&mut out, 1);
+    clst_push_u32_le(&mut out, flags);
+    clst_push_u32_le(&mut out, tree.elems.len() as% u32);
+    for el in &tree.elems {
+        let parent_idx: i32 = match el.parent {
+            Option.Some(pi) => pi as% i32,
+            Option.None => -1,
+        };
+        let page_idx: i32 = match el.page_index {
+            Option.Some(pg) => pg as% i32,
+            Option.None => -1,
+        };
+        let role_s = if el.raw_role.is_empty() then el.role.as_str() else el.raw_role.as_str();
+        clst_push_u32_le(&mut out, parent_idx as% u32);
+        clst_push_u32_le(&mut out, page_idx as% u32);
+        clst_push_u32_le(&mut out, el.mcids.len() as% u32);
+        clst_push_str(&mut out, role_s);
+        clst_push_str(&mut out, el.role.as_str());
+        clst_push_str(&mut out, el.title.as_str());
+        clst_push_str(&mut out, el.alt.as_str());
+        clst_push_str(&mut out, el.actual_text.as_str());
+        clst_push_str(&mut out, el.lang.as_str());
+    }
+    return out;
+}
+
+test fn tagged_streaming_clst_parity() {
+    let base = doc.create_hello_pdf("CLST Parity");
+    let mut tree = StructTree.new();
+    tree.is_marked = true;
+    tree.lang = string.String.from_str("en");
+    let doc_root = tree.add_root("Document");
+    tree.add_mcid(doc_root, 9);
+    let h1 = tree.add_child(doc_root, "H1");
+    tree.set_title(h1, "Heading");
+    tree.set_page(h1, 0);
+    tree.add_mcid(h1, 0);
+    let fig = tree.add_child(doc_root, "Figure");
+    tree.set_alt(fig, "Chart");
+    tree.set_actual_text(fig, "42%");
+    tree.set_lang(fig, "en-US");
+    tree.set_page(fig, 0);
+
+    let tagged_bytes = add_struct_tree(base.as_slice(), &tree).unwrap();
+    let copy_bytes = vec.Vec.from_slice(tagged_bytes.as_slice());
+
+    let mut d_legacy = doc.open(copy_bytes).unwrap();
+    let legacy_tree = read_struct_tree_from_doc(&mut d_legacy).unwrap();
+    let expected = encode_legacy_clst(&legacy_tree);
+
+    let mut enc_copy1 = vec.Vec::<u8>.new();
+    enc_copy1.extend_from_slice(tagged_bytes.as_slice());
+    let mut d1 = doc.open(tagged_bytes).unwrap();
+    let got = write_struct_tree_clst_from_doc(&mut d1).unwrap();
+    debug.assert(got.as_slice().eq(expected.as_slice()), "streaming CLST parity on normal tagged PDF");
+
+    // Encrypted parity check
+    let pw = mem.str_bytes("clst-pw");
+    let enc_bytes = encrypt.encrypt_pdf(enc_copy1.as_slice(), pw, mem.str_bytes("owner"), -4, true).unwrap();
+    let enc_copy2 = vec.Vec.from_slice(enc_bytes.as_slice());
+    let mut enc1 = doc.open_with_password(enc_bytes, pw).unwrap();
+    let mut enc2 = doc.open_with_password(enc_copy2, pw).unwrap();
+    let enc_legacy = encode_legacy_clst(&read_struct_tree_from_doc(&mut enc2).unwrap());
+    let enc_got = write_struct_tree_clst_from_doc(&mut enc1).unwrap();
+    debug.assert(enc_got.as_slice().eq(enc_legacy.as_slice()), "streaming CLST parity on encrypted PDF");
+}
+
+test fn tagged_streaming_clst_hex_escape_and_rc4_parity() {
+    let base = doc.create_hello_pdf("Hex Escape RoleMap & RC4 CLST");
+    let mut copied = ops.copy_all_pages(base.as_slice(), true).unwrap();
+    let pg_ref = copied.page_refs[0];
+    let cat_ref = copied.cat_ref;
+    let mut next_num = copied.next_obj_num;
+
+    let root_ref = types.ObjRef.{ num: next_num, gen: 0 };
+    next_num = next_num + 1;
+    let elem1_ref = types.ObjRef.{ num: next_num, gen: 0 };
+    next_num = next_num + 1;
+    let elem2_ref = types.ObjRef.{ num: next_num, gen: 0 };
+    next_num = next_num + 1;
+
+    // 1. Elem1: hex-escaped /S + RoleMap lookup + single RC4 string (/Lang only)
+    let mut e1 = vec.Vec::<types.DictEntry>.new();
+    e1.push(types.DictEntry.{ key: string.String.from_str("S"), val: copied.store.add_name("Table title (appx)") });
+    e1.push(types.DictEntry.{ key: string.String.from_str("P"), val: copied.store.add_ref(root_ref) });
+    e1.push(types.DictEntry.{ key: string.String.from_str("Pg"), val: copied.store.add_ref(pg_ref) });
+    e1.push(types.DictEntry.{ key: string.String.from_str("C"), val: copied.store.add_name("Cls.1") });
+    e1.push(types.DictEntry.{ key: string.String.from_str("Lang"), val: copied.store.add_str(mem.str_bytes("en-US")) });
+    e1.push(types.DictEntry.{ key: string.String.from_str("K"), val: copied.store.add_int(0) });
+    copied.objs.push(writer.IndirectObj.{ obj_ref: elem1_ref, id: copied.store.add_dict(e1) });
+
+    // 2. Elem2: unmapped hex-escaped /S + multi-string RC4 (/Alt + /ActualText + /Lang)
+    let mut e2 = vec.Vec::<types.DictEntry>.new();
+    e2.push(types.DictEntry.{ key: string.String.from_str("S"), val: copied.store.add_name("Figure item") });
+    e2.push(types.DictEntry.{ key: string.String.from_str("P"), val: copied.store.add_ref(root_ref) });
+    e2.push(types.DictEntry.{ key: string.String.from_str("Pg"), val: copied.store.add_ref(pg_ref) });
+    e2.push(types.DictEntry.{ key: string.String.from_str("Alt"), val: copied.store.add_str(mem.str_bytes("Alt caption")) });
+    e2.push(types.DictEntry.{ key: string.String.from_str("ActualText"), val: copied.store.add_str(mem.str_bytes("42%")) });
+    e2.push(types.DictEntry.{ key: string.String.from_str("Lang"), val: copied.store.add_str(mem.str_bytes("fr")) });
+    let mut mcids = vec.Vec::<idx.Id<types.ObjSlot>>.new();
+    mcids.push(copied.store.add_int(1));
+    mcids.push(copied.store.add_int(2));
+    e2.push(types.DictEntry.{ key: string.String.from_str("K"), val: copied.store.add_array(mcids) });
+    copied.objs.push(writer.IndirectObj.{ obj_ref: elem2_ref, id: copied.store.add_dict(e2) });
+
+    // RoleMap dict mapping "Table title (appx)" -> "P"
+    let mut rm = vec.Vec::<types.DictEntry>.new();
+    rm.push(types.DictEntry.{ key: string.String.from_str("Table title (appx)"), val: copied.store.add_name("P") });
+
+    let mut kids = vec.Vec::<idx.Id<types.ObjSlot>>.new();
+    kids.push(copied.store.add_ref(elem1_ref));
+    kids.push(copied.store.add_ref(elem2_ref));
+
+    let mut root_dict = vec.Vec::<types.DictEntry>.new();
+    root_dict.push(types.DictEntry.{ key: string.String.from_str("Type"), val: copied.store.add_name("StructTreeRoot") });
+    root_dict.push(types.DictEntry.{ key: string.String.from_str("RoleMap"), val: copied.store.add_dict(rm) });
+    root_dict.push(types.DictEntry.{ key: string.String.from_str("K"), val: copied.store.add_array(kids) });
+    copied.objs.push(writer.IndirectObj.{ obj_ref: root_ref, id: copied.store.add_dict(root_dict) });
+
+    let cat_id = ops.find_dst_obj_id(copied.objs.as_slice(), cat_ref.num).unwrap();
+    let mut mi = vec.Vec::<types.DictEntry>.new();
+    mi.push(types.DictEntry.{ key: string.String.from_str("Marked"), val: copied.store.add_bool(true) });
+    let mi_id = copied.store.add_dict(mi);
+    let root_ref_id = copied.store.add_ref(root_ref);
+    match copied.store.get_mut(cat_id) {
+        types.CosObj.Dict(es) => {
+            types.entries_set(es, "MarkInfo", mi_id);
+            types.entries_set(es, "StructTreeRoot", root_ref_id);
+        }
+        _ => {}
+    }
+
+    let plain_bytes = writer.write_pdf(&copied.store, copied.objs.as_slice(), cat_ref, Option.None);
+    let pw = mem.str_bytes("rc4-clst");
+    let enc_bytes = encrypt.encrypt_pdf(plain_bytes.as_slice(), pw, mem.str_bytes("owner"), -4, false).unwrap();
+    let enc_copy = vec.Vec.from_slice(enc_bytes.as_slice());
+
+    let mut d1 = doc.open_with_password(enc_bytes, pw).unwrap();
+    let mut d2 = doc.open_with_password(enc_copy, pw).unwrap();
+    let got = write_struct_tree_clst_from_doc(&mut d1).unwrap();
+    let expected = encode_legacy_clst(&read_struct_tree_from_doc(&mut d2).unwrap());
+    debug.assert(got.as_slice().eq(expected.as_slice()), "streaming CLST parity with hex-escaped RoleMap and RC4");
+}

@@ -1,0 +1,1649 @@
+// Turns a page stream into a part (part.stv): a PDF content stream, its resources, and the objects they need. Nothing here depends on
+// what the document holds, except for fonts, images and templates that it names by their ids.
+//
+// "Base" coordinates are points of the page with the origin at the top left and y down. The page content starts with a matrix
+// that flips y; the content of a form XObject starts in base coordinates already. Those of a template have their origin at its own.
+//
+// Written content nests like this: q and clips, as many levels as needed; inside them, sometimes, q and a soft mask; and innermost
+// q and the current matrix. Everything is opened when something is drawn, so what draws nothing leaves nothing in the file.
+
+import check;
+import file;
+import font.outline_types;
+import gradient;
+import num;
+import part;
+import path;
+import std.map;
+import std.mem;
+import std.vec;
+import stroke;
+import type0;
+
+// Decimals of a coordinate in points, and of TJ corrections, which are in 1/1000 em. See "Numbers" in docs/ABI.md.
+const DEC: usize = 6;
+const FINE: usize = 8; // of matrices, sizes and widths, and of coordinates that a matrix makes larger
+const TJ_DEC: usize = 6;
+const TJ_UNIT: f64 = 1.0e6;
+// Smaller corrections, below 0.05/1000 em, are left out.
+const TJ_LEAST: f64 = 0.05 * TJ_UNIT;
+
+// Clips that are open one inside the other, each in a `q` of its own. PDF/A allows 28 levels in all.
+const MAX_CLIP_LEVELS: usize = 16;
+
+// The size of a curve's error on a picture that shows a point as 4 pixels: 1/25 pixel.
+const CURVE_ERROR: f64 = 0.01;
+
+const BLEND_NAMES: [&str; 16] = [
+    "Normal", "Multiply", "Screen", "Overlay", "Darken", "Lighten", "ColorDodge", "ColorBurn",
+    "HardLight", "SoftLight", "Difference", "Exclusion", "Hue", "Saturation", "Color", "Luminosity",
+];
+
+// With the number of an entry of the part.
+const PATTERN: u32 = 0x8000_0000;
+
+// The part of the PDF graphics state that q and Q save and that this writer changes.
+struct Gs {
+    // A color, or PATTERN with a pattern.
+    fill: u32,
+    stroke: u32,
+    alpha: u32,
+    blend: u32,
+    font: u32,
+    size: f64,
+    line: f64,
+    miter: f64,
+    cap: u32,
+    join: u32,
+    dashed: bool,
+    render: u32,
+}
+
+impl Copy for Gs {}
+
+const NEW_GS: Gs = Gs.{
+    fill: 0, stroke: 0, alpha: 255, blend: 0, font: 0, size: 0.0, line: 1.0, miter: 10.0, cap: 0, join: 0, dashed: false, render: 0,
+};
+
+const UNKNOWN: u32 = 0x4000_0000;
+
+// A form starts with the colors and lines of whoever draws it.
+const FORM_GS: Gs = Gs.{
+    fill: UNKNOWN, stroke: UNKNOWN, alpha: 255, blend: 0, font: 0, size: 0.0, line: -1.0, miter: -1.0, cap: UNKNOWN, join: UNKNOWN, dashed: true,
+    render: UNKNOWN,
+};
+
+// Entries of the part with the numbers that their names have in one content stream, from 1 in the order of use, so that equal
+// drawings on different pages are equal objects.
+struct Names {
+    list: vec.Vec<u32>,
+    known: map.BTreeMap<u32, u32>,
+}
+
+impl Names {
+    fn new() -> Names {
+        return Names.{ list: vec.Vec::<u32>.new(), known: map.BTreeMap::<u32, u32>.new() };
+    }
+
+    fn name(&mut self, entry: u32) -> u32 {
+        match self.known.get(&entry) {
+            Option.Some(n) => { return *n; }
+            Option.None => {}
+        }
+        self.list.push(entry);
+        let n = self.list.len() as% u32;
+        let _ = self.known.insert(entry, n);
+        return n;
+    }
+
+    fn write(&self, out: &mut part.Body, prefix: &str) {
+        for i in 0..self.list.len() {
+            out.str(prefix);
+            num.push_uint(&mut out.text, (i + 1) as% u64);
+            out.str(" ");
+            out.reference(part.OBJECT | self.list[i]);
+        }
+    }
+}
+
+// What one content stream names. Fonts, images and templates go by their ids.
+struct Resources {
+    fonts: map.BTreeMap<u32, u32>,
+    images: map.BTreeMap<u32, u32>,
+    templates: map.BTreeMap<u32, u32>,
+    states: map.BTreeMap<u32, u32>,
+    forms: Names,
+    patterns: Names,
+    // The form times 4 and its MASK_ kind.
+    masks: Names,
+}
+
+impl Resources {
+    fn new() -> Resources {
+        return Resources.{
+            fonts: map.BTreeMap::<u32, u32>.new(),
+            images: map.BTreeMap::<u32, u32>.new(),
+            templates: map.BTreeMap::<u32, u32>.new(),
+            states: map.BTreeMap::<u32, u32>.new(),
+            forms: Names.new(),
+            patterns: Names.new(),
+            masks: Names.new(),
+        };
+    }
+
+    fn write(&self, out: &mut part.Body) {
+        out.str("/Resources<<");
+        if !self.fonts.is_empty() {
+            out.str("/Font<<");
+            push_ids(out, "/F", &self.fonts, part.FONT);
+            out.str(">>");
+        }
+        if !self.images.is_empty() || !self.forms.list.is_empty() || !self.templates.is_empty() {
+            out.str("/XObject<<");
+            push_ids(out, "/I", &self.images, part.IMAGE);
+            self.forms.write(out, "/T");
+            push_ids(out, "/R", &self.templates, part.TEMPLATE);
+            out.str(">>");
+        }
+        if !self.patterns.list.is_empty() {
+            out.str("/Pattern<<");
+            self.patterns.write(out, "/P");
+            out.str(">>");
+        }
+        if !self.states.is_empty() || !self.masks.list.is_empty() {
+            out.str("/ExtGState<<");
+            let text = &mut out.text;
+            self.states.for_each(fn(k: &u32, _v: &u32) {
+                let alpha = ((*k & 255) as f64) / 255.0;
+                push_state_name(text, *k);
+                num.push_str(text, "<</ca ");
+                num.push_num(text, alpha, 4);
+                num.push_str(text, "/CA ");
+                num.push_num(text, alpha, 4);
+                if (*k & STATE_BLENDS) != 0 {
+                    num.push_str(text, "/BM/");
+                    num.push_str(text, BLEND_NAMES[((*k >> 8) & 15) as usize]);
+                }
+                num.push_str(text, ">>");
+            });
+            for i in 0..self.masks.list.len() {
+                let kind = self.masks.list[i] & 3;
+                out.str("/M");
+                num.push_uint(&mut out.text, (i + 1) as% u64);
+                out.str("<</SMask<</S");
+                out.str(if kind == MASK_ALPHA then "/Alpha" else if kind == MASK_LIGHT then "/Luminosity/BC[0 0 0]" else "/Luminosity");
+                out.str("/G ");
+                out.reference(part.OBJECT | (self.masks.list[i] >> 2));
+                out.str(">>>>");
+            }
+            out.str(">>");
+        }
+        out.str(">>");
+    }
+}
+
+fn push_ids(out: &mut part.Body, prefix: &str, ids: &map.BTreeMap<u32, u32>, kind: u32) {
+    ids.for_each(fn(id: &u32, _v: &u32) {
+        out.str(prefix);
+        num.push_uint(&mut out.text, *id as u64);
+        out.str(" ");
+        out.reference(kind | *id);
+    });
+}
+
+const MASK_ALPHA: u32 = 0;
+const MASK_LIGHT: u32 = 1;
+const MASK_GRAY: u32 = 2;
+
+// The key of an alpha and blend mode: alpha, blend mode << 8, and this when the blend mode is written.
+const STATE_BLENDS: u32 = 0x1000;
+
+fn push_state_name(out: &mut vec.Vec<u8>, key: u32) {
+    num.push_str(out, "/A");
+    num.push_uint(out, (key & 255) as u64);
+    if (key & STATE_BLENDS) != 0 {
+        num.push_str(out, "B");
+        num.push_uint(out, ((key >> 8) & 15) as u64);
+    }
+}
+
+struct Clip {
+    path: path.Path, // in base coordinates
+    even_odd: bool,
+    // What this clip and those before it leave.
+    left: path.Box,
+}
+
+struct Saved {
+    m: path.Matrix,
+    clips: usize,
+}
+
+impl Copy for Saved {}
+
+// One content stream while it is written: the page, the template or a form.
+struct Content {
+    out: vec.Vec<u8>,
+    res: Resources,
+    gs: Gs,
+    // One for each open q.
+    outer_gs: vec.Vec<Gs>,
+    // What can be seen of it.
+    area: path.Box,
+    clips: vec.Vec<Clip>,
+    // How many clips are written after each q that is open for clips.
+    levels: vec.Vec<usize>,
+    // How many of the written clips still count.
+    valid: usize,
+    matrix_open: bool,
+    saves: vec.Vec<Saved>,
+}
+
+impl Content {
+    fn new(area: path.Box, gs: Gs) -> Content {
+        return Content.{
+            out: vec.Vec::<u8>.new(),
+            res: Resources.new(),
+            gs: gs,
+            outer_gs: vec.Vec::<Gs>.new(),
+            area: area,
+            clips: vec.Vec::<Clip>.new(),
+            levels: vec.Vec::<usize>.new(),
+            valid: 0,
+            matrix_open: false,
+            saves: vec.Vec::<Saved>.new(),
+        };
+    }
+
+    fn visible(&self) -> path.Box {
+        return if self.clips.is_empty() then self.area else self.clips[self.clips.len() - 1].left;
+    }
+
+    fn push_q(&mut self) {
+        num.push_str(&mut self.out, "q\n");
+        self.outer_gs.push(self.gs);
+    }
+
+    fn pop_q(&mut self) {
+        num.push_str(&mut self.out, "Q\n");
+        match self.outer_gs.pop() {
+            Option.Some(gs) => { self.gs = gs; }
+            Option.None => {}
+        }
+    }
+
+    fn close_matrix(&mut self) {
+        if self.matrix_open {
+            self.matrix_open = false;
+            self.pop_q();
+        }
+    }
+
+    // Opens and closes levels until exactly the current clips are open, in base coordinates.
+    fn sync_clips(&mut self) {
+        let want = self.clips.len();
+        let mut open = if self.levels.is_empty() then 0usize else self.levels[self.levels.len() - 1];
+        if open == want && self.valid == want {
+            return;
+        }
+        self.close_matrix();
+        let keep = if self.levels.len() >= MAX_CLIP_LEVELS && want > self.valid then 0 else self.valid;
+        while open > keep {
+            let _ = self.levels.pop();
+            self.pop_q();
+            open = if self.levels.is_empty() then 0 else self.levels[self.levels.len() - 1];
+        }
+        if open < want {
+            self.push_q();
+            for i in open..want {
+                let c = &self.clips[i];
+                match c.path.as_box() {
+                    Option.Some(b) => {
+                        num.push_nums(&mut self.out, &[b[0], b[1], b[2] - b[0], b[3] - b[1]], DEC, "re");
+                    }
+                    Option.None => { c.path.write(&mut self.out, 0.0, 0.0, DEC); }
+                }
+                num.push_str(&mut self.out, if c.even_odd then "W* n\n" else "W n\n");
+            }
+            self.levels.push(want);
+        }
+        self.valid = want;
+    }
+
+    fn close_all(&mut self) {
+        while !self.outer_gs.is_empty() {
+            self.pop_q();
+        }
+    }
+
+    // Alpha counts for fill and stroke.
+    fn set_state(&mut self, alpha: u32, blend: u32) {
+        if alpha == self.gs.alpha && blend == self.gs.blend {
+            return;
+        }
+        let key = alpha | (blend << 8) | (if blend != 0 || self.gs.blend != 0 then STATE_BLENDS else 0u32);
+        self.gs.alpha = alpha;
+        self.gs.blend = blend;
+        let _ = self.res.states.insert(key, 0);
+        push_state_name(&mut self.out, key);
+        num.push_str(&mut self.out, " gs\n");
+    }
+
+    fn set_mask(&mut self, form: u32, kind: u32) {
+        let name = self.res.masks.name((form << 2) | kind);
+        num.push_str(&mut self.out, "/M");
+        num.push_uint(&mut self.out, name as u64);
+        num.push_str(&mut self.out, " gs\n");
+    }
+
+    fn set_color(&mut self, color: u32, stroke: bool) {
+        if color == (if stroke then self.gs.stroke else self.gs.fill) {
+            return;
+        }
+        if stroke {
+            self.gs.stroke = color;
+        } else {
+            self.gs.fill = color;
+        }
+        if (color & PATTERN) != 0 {
+            let n = self.res.patterns.name(color & ~PATTERN);
+            num.push_str(&mut self.out, if stroke then "/Pattern CS/P" else "/Pattern cs/P");
+            num.push_uint(&mut self.out, n as u64);
+            num.push_str(&mut self.out, if stroke then " SCN\n" else " scn\n");
+            return;
+        }
+        let r = ((color & 255) as f64) / 255.0;
+        let g = (((color >> 8) & 255) as f64) / 255.0;
+        let b = (((color >> 16) & 255) as f64) / 255.0;
+        if r == g && g == b {
+            num.push_nums(&mut self.out, &[r], 3, if stroke then "G" else "g");
+        } else {
+            num.push_nums(&mut self.out, &[r, g, b], 3, if stroke then "RG" else "rg");
+        }
+    }
+
+    fn set_line(&mut self, l: &Line) {
+        let s = l.style;
+        if s.width != self.gs.line {
+            self.gs.line = s.width;
+            num.push_nums(&mut self.out, &[s.width], FINE, "w");
+        }
+        if s.miter != self.gs.miter {
+            self.gs.miter = s.miter;
+            num.push_nums(&mut self.out, &[s.miter], FINE, "M");
+        }
+        if s.cap != self.gs.cap {
+            self.gs.cap = s.cap;
+            num.push_uint(&mut self.out, s.cap as u64);
+            num.push_str(&mut self.out, " J\n");
+        }
+        if s.join != self.gs.join {
+            self.gs.join = s.join;
+            num.push_uint(&mut self.out, s.join as u64);
+            num.push_str(&mut self.out, " j\n");
+        }
+        let dashed = !l.dashes.is_empty();
+        if dashed || self.gs.dashed {
+            self.gs.dashed = dashed;
+            num.push_str(&mut self.out, "[");
+            for d in &l.dashes {
+                num.push_num(&mut self.out, *d, FINE);
+                self.out.push(32);
+            }
+            num.push_str(&mut self.out, "]");
+            num.push_nums(&mut self.out, &[l.phase], FINE, "d");
+        }
+    }
+}
+
+// How the outline of a shape is drawn. Width 0 is the thinnest line of the device.
+struct Line {
+    style: stroke.Style,
+    dashes: vec.Vec<f64>,
+    phase: f64,
+}
+
+struct Brush {
+    color: u32, // without alpha
+    alpha: u32,
+    blend: u32,
+    // Index + 1 of a gradient whose colors differ from each other, else 0.
+    gradient: usize,
+}
+
+impl Copy for Brush {}
+
+// What `begin_shape` opened.
+struct Opened {
+    brush: Brush,
+    group: bool,
+    // A form for a soft mask, or 0.
+    soft: u32,
+}
+
+impl Copy for Opened {}
+
+struct Layer {
+    m: path.Matrix,
+    alpha: u32,
+    blend: u32,
+    isolated: bool,
+    // The form with the content, once the mask has begun.
+    content: u32,
+    has_mask: bool,
+    kind: u32,
+}
+
+impl Copy for Layer {}
+
+// GLYPHS and TEXT.
+struct Run {
+    font: u32,
+    size: f64,
+    x: f64,
+    y: f64,
+    scale: f64,
+    skew: f64,
+    fill: bool,
+    n: usize,
+    // Where the glyphs start in the record's body.
+    at: usize,
+}
+
+impl Copy for Run {}
+
+struct Page {
+    c: Content,
+    // The content streams around `c`.
+    outer: vec.Vec<Content>,
+    layers: vec.Vec<Layer>,
+    most_layers: u32,
+    // Links and destinations as in the part. Rectangles and points are in PDF page space, y up.
+    places: vec.Vec<u8>,
+    place_count: u32,
+    marks: vec.Vec<gradient.Mark>,
+    // Template ids with the largest number of layers that are open where one is shown.
+    templates: map.BTreeMap<u32, u32>,
+    // Blend modes, layers or masks are used, so the page needs a color space for blending. What its templates use, the document knows.
+    blends: bool,
+    gradients: vec.Vec<gradient.Gradient>,
+    h: f64,
+    in_template: bool,
+    raster: bool,
+    m: path.Matrix,
+    // Added to coordinates in place of a `cm`, when the matrix only moves.
+    ox: f64,
+    oy: f64,
+    singular: bool,
+    // Decimals of coordinates under the matrix.
+    dec: usize,
+}
+
+pub struct Job {
+    // Of the document.
+    pub token: u32,
+    pub raster: bool,
+    // The template that is made, or 0 for a page.
+    pub template: u32,
+    // Of the page.
+    pub w: f64,
+    pub h: f64,
+}
+
+// Half a side of the area that a template can draw on: CLEFW_TEMPLATE_REACH.
+pub const REACH: f64 = 32000.0;
+
+// Checks a page stream and makes a part of it. `templates` is how many the document has.
+pub fn make(j: &Job, s: &[u8], fonts: &mut [type0.Face], images: &[part.Image], templates: usize) -> Result<vec.Vec<u8>, file.Fail> {
+    let in_template = j.template != 0;
+    if in_template {
+        if (j.template as usize) > templates {
+            return Result.Err(file.fail(file.ERR_ARGUMENT, "unknown template"));
+        }
+    } else if !j.w.is_finite() || !j.h.is_finite() || !(j.w > 0.0 && j.h > 0.0) {
+        return Result.Err(file.fail(file.ERR_ARGUMENT, "page size is not a finite number greater than 0"));
+    }
+    let why = check.check(s, fonts, images, if in_template then (j.template - 1) as usize else templates, in_template, j.raster);
+    if !why.is_empty() {
+        return Result.Err(file.fail(file.ERR_ARGUMENT, why.as_str()));
+    }
+    let mut objects = part.Parts.new(j.raster);
+    let p = draw(&mut objects, s, j, fonts, images);
+
+    let mut out = vec.Vec::<u8>.with_capacity(objects.size() + p.c.out.len() / 2 + 4096);
+    for v in [part.MAGIC, part.VERSION, 0, 0, 0, j.token, j.template, if p.blends then part.BLENDS else 0] {
+        part.put_u32(&mut out, v);
+    }
+    part.put_f64(&mut out, j.w);
+    part.put_f64(&mut out, j.h);
+    objects.write(&mut out);
+    let count_at = out.len();
+    let mut count: u32 = 0;
+    part.put_u32(&mut out, 0);
+    for i in 0..fonts.len() {
+        if fonts[i].take_uses((i + 1) as% u32, &mut out) {
+            count = count + 1;
+        }
+    }
+    set_u32(&mut out, count_at, count);
+    part.put_u32(&mut out, p.place_count);
+    out.extend_from_slice(p.places.as_slice());
+    part.put_u32(&mut out, p.marks.len() as% u32);
+    for m in &p.marks {
+        m.write(&mut out);
+    }
+    part.put_u32(&mut out, p.most_layers);
+    part.put_u32(&mut out, p.templates.len() as% u32);
+    p.templates.for_each(fn(id: &u32, layers: &u32) {
+        part.put_u32(&mut out, *id);
+        part.put_u32(&mut out, *layers);
+    });
+    let mut res = part.Body.new();
+    p.c.res.write(&mut res);
+    res.write(&mut out, "");
+    part.write_stream(&mut out, p.c.out.as_slice(), j.raster);
+
+    let size = out.len() as% u32;
+    set_u32(&mut out, 8, size);
+    let sum = part.checksum(&out.as_slice()[part.CHECKED..out.len()]);
+    set_u32(&mut out, 12, sum as% u32);
+    set_u32(&mut out, 16, (sum >> 32) as% u32);
+    return Result.Ok(out);
+}
+
+fn set_u32(out: &mut vec.Vec<u8>, at: usize, v: u32) {
+    for i in 0..4usize {
+        out[at + i] = (v >>% (8 * (i as% u32))) as% u8;
+    }
+}
+
+// Content is often half as long as the page stream.
+const MOST_RESERVED: usize = 1024 * 1024;
+
+// `s` has passed the check.
+fn draw(f: &mut part.Parts, s: &[u8], j: &Job, fonts: &mut [type0.Face], images: &[part.Image]) -> Page {
+    let in_template = j.template != 0;
+    let h = j.h;
+    let mut p = Page.{
+        c: if in_template then Content.new([-REACH, -REACH, REACH, REACH], FORM_GS) else Content.new([0.0, 0.0, j.w, h], NEW_GS),
+        outer: vec.Vec::<Content>.new(),
+        layers: vec.Vec::<Layer>.new(),
+        most_layers: 0,
+        places: vec.Vec::<u8>.new(),
+        place_count: 0,
+        marks: vec.Vec::<gradient.Mark>.new(),
+        templates: map.BTreeMap::<u32, u32>.new(),
+        blends: false,
+        gradients: vec.Vec::<gradient.Gradient>.new(),
+        h: h,
+        in_template: in_template,
+        raster: j.raster,
+        m: path.IDENTITY,
+        ox: 0.0,
+        oy: 0.0,
+        singular: false,
+        dec: DEC,
+    };
+    if !j.raster {
+        p.c.out.reserve((s.len() / 2).min(MOST_RESERVED));
+    }
+    if !in_template {
+        num.push_nums(&mut p.c.out, &[1.0, 0.0, 0.0, -1.0, 0.0, h], DEC, "cm");
+    }
+    let mut at: usize = 0;
+    while at < s.len() {
+        let op = num.read_u32(s, at);
+        let n = num.read_u32(s, at + 4) as usize;
+        let b = &s[at + check.HEAD..at + check.HEAD + n];
+        at = at + check.HEAD + n;
+        if op == check.OP_MATRIX {
+            p.set_matrix(path.Matrix.read(b, 0));
+        } else if op == check.OP_RECT {
+            p.rect(b);
+        } else if op == check.OP_GLYPHS {
+            p.glyphs(f, b, fonts);
+        } else if op == check.OP_IMAGE {
+            p.image(f, b, images, 255, 0);
+        } else if op == check.OP_LINK_URI || op == check.OP_LINK_DEST {
+            p.link(b, op == check.OP_LINK_URI);
+        } else if op == check.OP_DEST {
+            let (x, y) = p.m.apply(num.read_f32(b, 0), num.read_f32(b, 4));
+            p.place(part.DEST);
+            part.put_f64(&mut p.places, x);
+            part.put_f64(&mut p.places, h - y);
+            part.put_bytes(&mut p.places, text_of(b, 12));
+        } else if op == check.OP_SAVE {
+            p.c.saves.push(Saved.{ m: p.m, clips: p.c.clips.len() });
+        } else if op == check.OP_RESTORE {
+            p.restore();
+        } else if op == check.OP_CLIP {
+            p.clip(b);
+        } else if op == check.OP_PATH {
+            p.path(f, b);
+        } else if op == check.OP_GRADIENT {
+            p.gradients.push(gradient.read(b));
+        } else if op == check.OP_TEXT {
+            p.text(f, b, fonts);
+        } else if op == check.OP_IMAGE_BLEND {
+            p.image(f, b, images, num.read_u32(b, 20), num.read_u32(b, 24));
+        } else if op == check.OP_LAYER {
+            p.layer(b);
+        } else if op == check.OP_LAYER_MASK {
+            p.layer_mask(f, num.read_u32(b, 0));
+        } else if op == check.OP_LAYER_END {
+            p.layer_end(f);
+        } else {
+            p.template(f, b);
+        }
+    }
+    p.c.close_all();
+    return p;
+}
+
+fn text_of(b: &[u8], at: usize) -> &[u8] from b {
+    return &b[at..at + (num.read_u32(b, at - 4) as usize)];
+}
+
+fn same(a: path.Matrix, b: path.Matrix) -> bool {
+    return a.a == b.a && a.b == b.b && a.c == b.c && a.d == b.d && a.e == b.e && a.f == b.f;
+}
+
+impl Page {
+    // ---- State -------------------------------------------------------------------------------------------------------
+
+    fn set_matrix(&mut self, m: path.Matrix) {
+        if same(m, self.m) {
+            return;
+        }
+        self.c.close_matrix();
+        self.use_matrix(m);
+    }
+
+    fn use_matrix(&mut self, m: path.Matrix) {
+        self.m = m;
+        self.ox = if m.moves_only() then m.e else 0.0;
+        self.oy = if m.moves_only() then m.f else 0.0;
+        self.singular = m.singular();
+        self.dec = if m.scale() > 6.0 then FINE else DEC;
+    }
+
+    fn restore(&mut self) {
+        let Option.Some(s) = self.c.saves.pop() else {
+            return;
+        };
+        self.c.clips.truncate(s.clips);
+        self.c.valid = self.c.valid.min(s.clips);
+        self.set_matrix(s.m);
+    }
+
+    fn clip(&mut self, b: &[u8]) {
+        let mut p = path.Path.read(b, check.CLIP_HEAD, num.read_u32(b, 4) as usize, num.read_u32(b, 8) as usize);
+        p.map(self.m);
+        let left = path.meet(self.c.visible(), p.bounds());
+        self.c.clips.push(Clip.{ path: p, even_odd: num.read_u32(b, 0) == 1, left: left });
+    }
+
+    // Nothing that is drawn now can be seen.
+    fn hidden(&self) -> bool {
+        return self.singular || path.is_empty(self.c.visible());
+    }
+
+    // Called before anything is drawn under the current matrix.
+    fn ready(&mut self, alpha: u32, blend: u32) {
+        self.c.sync_clips();
+        if !self.c.matrix_open && !self.m.moves_only() {
+            self.c.matrix_open = true;
+            self.c.push_q();
+            num.push_nums(&mut self.c.out, &self.m.list(), FINE, "cm");
+        }
+        self.c.set_state(alpha, blend);
+        self.blends = self.blends || blend != 0;
+    }
+
+    // The same for something in base coordinates.
+    fn base(&mut self) {
+        self.c.sync_clips();
+        self.c.close_matrix();
+    }
+
+    // ---- Forms -------------------------------------------------------------------------------------------------------
+
+    fn enter_form(&mut self, area: path.Box) {
+        let outer = mem.replace(&mut self.c, Content.new(area, FORM_GS));
+        self.outer.push(outer);
+    }
+
+    // The form, 0 if nothing was drawn. The caller restores the matrix.
+    fn leave_form(&mut self, f: &mut part.Parts, isolated: bool) -> u32 {
+        self.c.close_all();
+        let Option.Some(outer) = self.outer.pop() else {
+            return 0;
+        };
+        let inner = mem.replace(&mut self.c, outer);
+        if inner.out.is_empty() {
+            return 0;
+        }
+        let mut d = part.Body.new();
+        d.str("/Type/XObject/Subtype/Form/Group<</S/Transparency/CS/DeviceRGB");
+        d.str(if isolated then "/I true>>/BBox[" else ">>/BBox[");
+        for v in &inner.area {
+            num.push_num(&mut d.text, *v, DEC);
+            d.str(" ");
+        }
+        d.str("]");
+        inner.res.write(&mut d);
+        return f.intern_stream(&d, inner.out.as_slice());
+    }
+
+    // Draws a form in base coordinates. `mask` is 0 or a form.
+    fn put_form(&mut self, n: u32, alpha: u32, blend: u32, mask: u32, mask_kind: u32) {
+        self.base();
+        if mask != 0 {
+            self.c.push_q();
+            self.c.set_mask(mask, mask_kind);
+        }
+        self.c.set_state(alpha, blend);
+        self.blends = self.blends || blend != 0;
+        self.use_form(n);
+        if mask != 0 {
+            self.c.pop_q();
+        }
+    }
+
+    fn use_form(&mut self, n: u32) {
+        let name = self.c.res.forms.name(n);
+        num.push_str(&mut self.c.out, "/T");
+        num.push_uint(&mut self.c.out, name as u64);
+        num.push_str(&mut self.c.out, " Do\n");
+    }
+
+    fn layer(&mut self, b: &[u8]) {
+        let flags = num.read_u32(b, 24);
+        let mut area = self.c.visible();
+        if (flags & 1) != 0 {
+            let x = num.read_f32(b, 0);
+            let y = num.read_f32(b, 4);
+            area = path.meet(area, path.map_box(self.m, [x, y, x + num.read_f32(b, 8), y + num.read_f32(b, 12)]));
+        }
+        self.layers.push(Layer.{
+            m: self.m,
+            alpha: num.read_u32(b, 16),
+            blend: num.read_u32(b, 20),
+            isolated: (flags & 2) != 0,
+            content: 0,
+            has_mask: false,
+            kind: 0,
+        });
+        self.most_layers = self.most_layers.max(self.layers.len() as% u32);
+        self.blends = true;
+        self.enter_form(if path.is_empty(area) then [0.0, 0.0, 0.0, 0.0] else area);
+    }
+
+    fn layer_mask(&mut self, f: &mut part.Parts, kind: u32) {
+        let area = self.c.area;
+        let top = self.layers.len() - 1;
+        let mut l = self.layers[top];
+        l.content = self.leave_form(f, l.isolated);
+        l.has_mask = true;
+        l.kind = kind;
+        self.layers[top] = l;
+        self.use_matrix(l.m);
+        self.enter_form(area);
+    }
+
+    fn layer_end(&mut self, f: &mut part.Parts) {
+        let Option.Some(l) = self.layers.pop() else {
+            return;
+        };
+        let last = self.leave_form(f, l.isolated || l.has_mask);
+        self.use_matrix(l.m);
+        if last == 0 || (l.has_mask && l.content == 0) || path.is_empty(self.c.visible()) {
+            return;
+        }
+        if l.has_mask {
+            self.put_form(l.content, l.alpha, l.blend, last, l.kind);
+        } else {
+            self.put_form(last, l.alpha, l.blend, 0, 0);
+        }
+    }
+
+    // ---- Paint -------------------------------------------------------------------------------------------------------
+
+    fn brush(&self, b: &[u8]) -> Option<Brush> {
+        let color = num.read_u32(b, 0);
+        let g = num.read_u32(b, 4) as usize;
+        let mut out = Brush.{ color: color & 0xFF_FFFF, alpha: color >> 24, blend: num.read_u32(b, 8), gradient: g };
+        if g != 0 {
+            let gr = &self.gradients[g - 1];
+            if gr.collapsed() {
+                // Everything lies after the end.
+                if !gr.end {
+                    return Option.None;
+                }
+                let c = gr.stops[gr.stops.len() - 1].color;
+                out.color = (c[0] as| u32) | ((c[1] as| u32) << 8) | ((c[2] as| u32) << 16);
+                out.alpha = (out.alpha * (c[3] as| u32) + 127) / 255;
+                out.gradient = 0;
+            } else if !self.raster {
+                match gr.even_alpha() {
+                    Option.Some(a) => { out.alpha = (out.alpha * a + 127) / 255; }
+                    Option.None => {}
+                }
+            }
+        }
+        return if out.alpha == 0 then Option.None else Option.Some(out);
+    }
+
+    // From the coordinates of a gradient to base coordinates.
+    fn gradient_matrix(&self, i: usize) -> path.Matrix {
+        return self.m.after(self.gradients[i - 1].m);
+    }
+
+    // The part of `area`, in base coordinates, that the gradient must cover, in its own coordinates.
+    fn gradient_area(&self, i: usize, area: path.Box) -> path.Box {
+        return path.map_box(self.gradient_matrix(i).inverse(), area);
+    }
+
+    // The value of a fill or stroke color.
+    fn color_of(&mut self, f: &mut part.Parts, b: Brush) -> u32 {
+        if b.gradient == 0 {
+            return b.color;
+        }
+        let area = self.gradient_area(b.gradient, self.c.area);
+        let sh = self.gradients[b.gradient - 1].shading(f, false, area);
+        // Relative to the start of the content stream, whatever the matrix is now.
+        let mut m = self.gradient_matrix(b.gradient);
+        if self.outer.is_empty() && !self.in_template {
+            m = path.Matrix.{ a: 1.0, b: 0.0, c: 0.0, d: -1.0, e: 0.0, f: self.h }.after(m);
+        }
+        let mut d = part.Body.new();
+        d.str("<</Type/Pattern/PatternType 2/Matrix[");
+        for v in &m.list() {
+            num.push_num(&mut d.text, *v, 8);
+            d.str(" ");
+        }
+        d.str("]/Shading ");
+        d.reference(part.OBJECT | sh);
+        d.str(">>");
+        return PATTERN | f.intern(&d);
+    }
+
+    // A form that paints the alpha of a gradient as gray.
+    fn alpha_form(&mut self, f: &mut part.Parts, i: usize, bounds: path.Box) -> u32 {
+        let area = self.gradient_area(i, bounds);
+        let sh = self.gradients[i - 1].shading(f, true, area);
+        let mut d = part.Body.new();
+        d.str("/Type/XObject/Subtype/Form/Group<</S/Transparency/CS/DeviceGray>>/BBox[");
+        for v in &bounds {
+            num.push_num(&mut d.text, *v, DEC);
+            d.str(" ");
+        }
+        d.str("]/Resources<</Shading<</S ");
+        d.reference(part.OBJECT | sh);
+        d.str(">>>>");
+        let mut c = vec.Vec::<u8>.new();
+        num.push_nums(&mut c, &self.gradient_matrix(i).list(), 8, "cm");
+        num.push_str(&mut c, "/S sh");
+        return f.intern_stream(&d, c.as_slice());
+    }
+
+    // Prepares for one or two drawings that together are one shape, and gives the brush to use for them. `both`: fill and stroke,
+    // which overlap, and viewers differ in whether that shows. So a transparent shape is drawn opaque into a group.
+    fn begin_shape(&mut self, f: &mut part.Parts, b: Brush, both: bool, bounds: path.Box) -> Opened {
+        let area = path.meet(self.c.visible(), bounds);
+        let mut mask: u32 = 0;
+        let mut uneven = false;
+        if b.gradient != 0 {
+            // The brush has the even alpha already, but on a picture the marks bring it.
+            uneven = match self.gradients[b.gradient - 1].even_alpha() {
+                Option.Some(a) => self.raster && a != 255,
+                Option.None => true,
+            };
+            if uneven && !self.raster {
+                mask = self.alpha_form(f, b.gradient, area);
+                self.blends = true;
+            }
+        }
+        if both && (b.alpha != 255 || b.blend != 0 || uneven) {
+            self.enter_form(area);
+            if self.raster && b.gradient != 0 {
+                // The marks bring the alpha of the gradient, which would count twice in the overlap. `end_shape` paints one mark
+                // through the whole shape.
+                return Opened.{ brush: Brush.{ color: 0, alpha: 255, blend: 0, gradient: 0 }, group: true, soft: 0 };
+            }
+            return Opened.{ brush: Brush.{ color: b.color, alpha: 255, blend: 0, gradient: b.gradient }, group: true, soft: mask };
+        }
+        if mask != 0 {
+            self.base();
+            self.c.push_q();
+            self.c.set_mask(mask, MASK_GRAY);
+        }
+        return Opened.{ brush: b, group: false, soft: mask };
+    }
+
+    fn end_shape(&mut self, f: &mut part.Parts, b: Brush, o: Opened) {
+        if o.group {
+            let area = self.c.area;
+            let n = self.leave_form(f, false);
+            if n != 0 && self.raster && b.gradient != 0 {
+                let mut p = path.Path.new();
+                p.move_to(area[0], area[1]);
+                p.line_to(area[2], area[1]);
+                p.line_to(area[2], area[3]);
+                p.line_to(area[0], area[3]);
+                p.close();
+                self.base();
+                self.c.push_q();
+                self.c.set_mask(n, MASK_ALPHA);
+                self.fill_mark(f, &p, false, b);
+                self.c.pop_q();
+            } else if n != 0 {
+                self.put_form(n, b.alpha, b.blend, o.soft, MASK_GRAY);
+            }
+        } else if o.soft != 0 {
+            self.c.close_matrix();
+            self.c.pop_q();
+        }
+    }
+
+    // Fills a path, given in base coordinates, with a gradient on a page that is only drawn.
+    fn fill_mark(&mut self, f: &mut part.Parts, q: &path.Path, even_odd: bool, b: Brush) {
+        let bounds = path.meet(self.c.visible(), q.bounds());
+        let g = &self.gradients[b.gradient - 1];
+        let to_gradient = self.gradient_matrix(b.gradient).inverse();
+        if path.is_empty(bounds) || !to_gradient.scale().is_finite() {
+            return;
+        }
+        let id = self.marks.len();
+        let mut stops = vec.Vec::<gradient.Stop>.new();
+        stops.extend_from_slice(g.stops.as_slice());
+        self.marks.push(gradient.Mark.{
+            g: gradient.Gradient.{ kind: g.kind, start: g.start, end: g.end, m: g.m, g: g.g, stops: stops },
+            to_gradient: to_gradient,
+            bounds: bounds,
+            moved: self.in_template,
+        });
+        let n = f.mark(id);
+        self.base();
+        self.c.push_q();
+        q.write(&mut self.c.out, 0.0, 0.0, DEC);
+        num.push_str(&mut self.c.out, if even_odd then "W* n\n" else "W n\n");
+        self.c.set_state(b.alpha, b.blend);
+        self.blends = self.blends || b.blend != 0;
+        num.push_nums(&mut self.c.out, &[bounds[2] - bounds[0], 0.0, 0.0, bounds[1] - bounds[3], bounds[0], bounds[3]], FINE, "cm");
+        self.use_form(n);
+        self.c.pop_q();
+    }
+
+    // Draws a path in current coordinates. At least one of `fill` and `line` is given.
+    fn shape(&mut self, f: &mut part.Parts, p: &path.Path, even_odd: bool, fill: bool, line: Option<Line>, b: Brush) {
+        if self.hidden() || p.verbs.is_empty() {
+            return;
+        }
+        let (stroked, l) = match line {
+            Option.Some(x) => (true, x),
+            Option.None => (false, Line.{ style: stroke.Style.{ width: 0.0, cap: 0, join: 0, miter: 10.0 }, dashes: vec.Vec::<f64>.new(), phase: 0.0 }),
+        };
+        let reach = if stroked then l.style.width / 2.0 * (if l.style.join == 0 then l.style.miter.max(1.5) else 1.5) else 0.0;
+        // A line of width 0 covers up to a pixel of an unknown device.
+        let bounds = path.grow(path.map_box(self.m, path.grow(p.bounds(), reach)), if stroked then 2.0 else 0.0);
+        if path.is_empty(path.meet(self.c.visible(), bounds)) {
+            return;
+        }
+        let o = self.begin_shape(f, b, fill && stroked, bounds);
+        if !self.raster {
+            let color = self.color_of(f, o.brush);
+            self.ready(o.brush.alpha, o.brush.blend);
+            if fill {
+                self.c.set_color(color, false);
+            }
+            if stroked {
+                self.c.set_color(color, true);
+                self.c.set_line(&l);
+            }
+            self.write_path(p, stroked);
+            num.push_str(&mut self.c.out, if !stroked then (if even_odd then "f*\n" else "f\n") else if !fill then "S\n"
+                else if even_odd then "B*\n" else "B\n");
+        } else {
+            if fill {
+                self.fill_raster(f, p, even_odd, o.brush);
+            }
+            if stroked && l.style.width == 0.0 && o.brush.gradient == 0 {
+                self.ready(o.brush.alpha, o.brush.blend);
+                self.c.set_color(o.brush.color, true);
+                self.c.set_line(&l);
+                self.write_path(p, true);
+                num.push_str(&mut self.c.out, "S\n");
+            } else if stroked {
+                let scale = self.m.scale();
+                let mut style = l.style;
+                if style.width == 0.0 {
+                    // The renderer cannot clip to a line, and the size of a pixel is not known yet.
+                    style.width = 0.5 / scale;
+                }
+                let outline = stroke.outline(p, style, l.dashes.as_slice(), l.phase, CURVE_ERROR / scale);
+                self.fill_raster(f, &outline, false, o.brush);
+            }
+        }
+        self.end_shape(f, b, o);
+    }
+
+    fn fill_raster(&mut self, f: &mut part.Parts, p: &path.Path, even_odd: bool, b: Brush) {
+        if p.verbs.is_empty() {
+            return;
+        }
+        if b.gradient != 0 {
+            let mut q = path.Path.{ verbs: vec.Vec.from_slice(p.verbs.as_slice()), pts: vec.Vec.from_slice(p.pts.as_slice()) };
+            q.map(self.m);
+            self.fill_mark(f, &q, even_odd, b);
+            return;
+        }
+        self.ready(b.alpha, b.blend);
+        self.c.set_color(b.color, false);
+        self.write_path(p, false);
+        num.push_str(&mut self.c.out, if even_odd then "f*\n" else "f\n");
+    }
+
+    fn write_path(&mut self, p: &path.Path, stroked: bool) {
+        if !stroked {
+            match p.as_box() {
+                Option.Some(b) => {
+                    num.push_nums(&mut self.c.out, &[b[0] + self.ox, b[1] + self.oy, b[2] - b[0], b[3] - b[1]], self.dec, "re");
+                    return;
+                }
+                Option.None => {}
+            }
+        }
+        p.write(&mut self.c.out, self.ox, self.oy, self.dec);
+    }
+
+    // ---- Records -----------------------------------------------------------------------------------------------------
+
+    fn rect(&mut self, b: &[u8]) {
+        let box = num.read_4(b, 0).bitcast::<f32x4>();
+        let w = box.extract::<2>() as f64;
+        let h = box.extract::<3>() as f64;
+        let color = num.read_u32(b, 16);
+        if !(w > 0.0 && h > 0.0) || self.hidden() || (color >> 24) == 0 {
+            return;
+        }
+        self.ready(color >> 24, 0);
+        self.c.set_color(color & 0xFF_FFFF, false);
+        num.push_nums(&mut self.c.out, &[(box.extract::<0>() as f64) + self.ox, (box.extract::<1>() as f64) + self.oy, w, h], self.dec, "re f");
+    }
+
+    fn path(&mut self, f: &mut part.Parts, b: &[u8]) {
+        let Option.Some(brush) = self.brush(b) else {
+            return;
+        };
+        let flags = num.read_u32(b, 12);
+        let dashes = num.read_u32(b, 36) as usize;
+        let p = path.Path.read(b, check.PATH_HEAD + 4 * dashes, num.read_u32(b, 40) as usize, num.read_u32(b, 44) as usize);
+        let mut line: Option<Line> = Option.None;
+        if (flags & 2) != 0 {
+            let mut d = vec.Vec::<f64>.new();
+            for i in 0..dashes {
+                d.push(num.read_f32(b, check.PATH_HEAD + 4 * i));
+            }
+            line = Option.Some(Line.{
+                style: stroke.Style.{ width: num.read_f32(b, 16), cap: num.read_u32(b, 24), join: num.read_u32(b, 28), miter: num.read_f32(b, 20) },
+                dashes: d,
+                phase: if dashes == 0 then 0.0 else num.read_f32(b, 32),
+            });
+        }
+        self.shape(f, &p, (flags & 4) != 0, (flags & 1) != 0, line, brush);
+    }
+
+    // The graphics state of a new page, which imported content expects. Inside q and Q.
+    fn reset_state(&mut self) {
+        self.c.set_color(0, false);
+        self.c.set_color(0, true);
+        self.c.set_line(&Line.{ style: stroke.Style.{ width: 1.0, cap: 0, join: 0, miter: 10.0 }, dashes: vec.Vec::<f64>.new(), phase: 0.0 });
+        self.set_render(0);
+    }
+
+    // Links and destinations inside of the page are known only to the document.
+    fn place_form(&mut self, id: u32, spot: [f64; 4]) {
+        self.place(part.FORM);
+        part.put_u32(&mut self.places, id);
+        for v in &self.m.list() {
+            part.put_f64(&mut self.places, *v);
+        }
+        for v in &spot {
+            part.put_f64(&mut self.places, *v);
+        }
+    }
+
+    fn form(&mut self, b: &[u8], img: &part.Image) {
+        let w = num.read_f32(b, 12);
+        let h = num.read_f32(b, 16);
+        let x = num.read_f32(b, 4);
+        let y = num.read_f32(b, 8);
+        let sx = w / img.w;
+        let sy = h / img.h;
+        self.reset_state();
+        num.push_nums(&mut self.c.out, &[sx, 0.0, 0.0, -sy, x + self.ox, y + self.oy + h], FINE, "cm");
+        if img.linked {
+            self.place_form(num.read_u32(b, 0), [x, y, sx, sy]);
+        }
+    }
+
+    // Shows a template, which may still be empty.
+    fn template(&mut self, f: &mut part.Parts, b: &[u8]) {
+        let id = num.read_u32(b, 0);
+        // The renderer clips text by rectangles only, but a group by anything.
+        let grouped = self.raster && !self.square_clip();
+        let layers = (self.layers.len() as% u32) + (if grouped then 1u32 else 0u32);
+        let most = match self.templates.get(&id) { Option.Some(n) => layers.max(*n), Option.None => layers };
+        let _ = self.templates.insert(id, most);
+        if self.hidden() {
+            return;
+        }
+        if grouped {
+            let area = self.c.visible();
+            self.enter_form(area);
+        }
+        self.ready(255, 0);
+        let x = num.read_f32(b, 4) + self.ox;
+        let y = num.read_f32(b, 8) + self.oy;
+        let moved = x != 0.0 || y != 0.0;
+        if moved {
+            self.c.push_q();
+            num.push_nums(&mut self.c.out, &[1.0, 0.0, 0.0, 1.0, x, y], FINE, "cm");
+        }
+        let _ = self.c.res.templates.insert(id, 0);
+        num.push_str(&mut self.c.out, "/R");
+        num.push_uint(&mut self.c.out, id as u64);
+        num.push_str(&mut self.c.out, " Do\n");
+        if moved {
+            self.c.pop_q();
+        }
+        if grouped {
+            let n = self.leave_form(f, false);
+            self.put_form(n, 255, 0, 0, 0);
+        }
+    }
+
+    fn image(&mut self, f: &mut part.Parts, b: &[u8], images: &[part.Image], alpha: u32, blend: u32) {
+        let id = num.read_u32(b, 0);
+        let img = &images[(id - 1) as usize];
+        let x = num.read_f32(b, 4);
+        let y = num.read_f32(b, 8);
+        let w = num.read_f32(b, 12);
+        let h = num.read_f32(b, 16);
+        if !(w > 0.0 && h > 0.0) || self.hidden() || alpha == 0 {
+            return;
+        }
+        // The parts of an imported page overlap; the whole of it gets the alpha and blend mode.
+        let group = img.is_form && (alpha != 255 || blend != 0);
+        if group {
+            let area = path.meet(self.c.visible(), path.map_box(self.m, [x, y, x + w, y + h]));
+            if path.is_empty(area) {
+                return;
+            }
+            self.enter_form(area);
+        }
+        self.ready(if group then 255 else alpha, if group then 0 else blend);
+        self.c.push_q();
+        if img.is_form {
+            self.form(b, img);
+        } else {
+            num.push_nums(&mut self.c.out, &[w, 0.0, 0.0, -h, x + self.ox, y + self.oy + h], FINE, "cm");
+        }
+        let _ = self.c.res.images.insert(id, 0);
+        num.push_str(&mut self.c.out, "/I");
+        num.push_uint(&mut self.c.out, id as u64);
+        num.push_str(&mut self.c.out, " Do\n");
+        self.c.pop_q();
+        if group {
+            let n = self.leave_form(f, false);
+            self.put_form(n, alpha, blend, 0, 0);
+        }
+    }
+
+    fn link(&mut self, b: &[u8], uri: bool) {
+        if self.singular {
+            return;
+        }
+        match link_area(self.m, self.h, num.read_f32(b, 0), num.read_f32(b, 4), num.read_f32(b, 8), num.read_f32(b, 12)) {
+            Option.Some(r) => {
+                self.place(if uri then part.LINK_URI else part.LINK_DEST);
+                for v in &r {
+                    part.put_f64(&mut self.places, *v);
+                }
+                part.put_bytes(&mut self.places, text_of(b, 20));
+            }
+            Option.None => {}
+        }
+    }
+
+    fn place(&mut self, kind: u32) {
+        part.put_u32(&mut self.places, kind);
+        self.place_count = self.place_count + 1;
+    }
+
+    // ---- Text --------------------------------------------------------------------------------------------------------
+
+    fn glyphs(&mut self, f: &mut part.Parts, b: &[u8], fonts: &mut [type0.Face]) {
+        let color = num.read_u32(b, 16);
+        let run = Run.{
+            font: num.read_u32(b, 0),
+            size: num.read_f32(b, 4),
+            x: num.read_f32(b, 8),
+            y: num.read_f32(b, 12),
+            scale: 1.0,
+            skew: num.read_f32(b, 20),
+            fill: true,
+            n: num.read_u32(b, 28) as usize,
+            at: check.GLYPHS_HEAD,
+        };
+        let bold = num.read_f32(b, 24);
+        let line = if bold > 0.0 then Option.Some(Line.{
+            style: stroke.Style.{ width: bold, cap: 0, join: 0, miter: 4.0 },
+            dashes: vec.Vec::<f64>.new(),
+            phase: 0.0,
+        }) else Option.None;
+        self.run(f, b, run, line, Brush.{ color: color & 0xFF_FFFF, alpha: color >> 24, blend: 0, gradient: 0 }, fonts);
+    }
+
+    fn text(&mut self, f: &mut part.Parts, b: &[u8], fonts: &mut [type0.Face]) {
+        let Option.Some(brush) = self.brush(b) else {
+            return;
+        };
+        let flags = num.read_u32(b, 12);
+        let run = Run.{
+            font: num.read_u32(b, 28),
+            size: num.read_f32(b, 32),
+            x: num.read_f32(b, 36),
+            y: num.read_f32(b, 40),
+            scale: num.read_f32(b, 44),
+            skew: num.read_f32(b, 48),
+            fill: (flags & 1) != 0,
+            n: num.read_u32(b, 56) as usize,
+            at: check.TEXT_HEAD,
+        };
+        let bold = num.read_f32(b, 52);
+        let mut line: Option<Line> = Option.None;
+        if (flags & 2) != 0 {
+            line = Option.Some(Line.{
+                style: stroke.Style.{ width: bold + num.read_f32(b, 16), cap: 0, join: num.read_u32(b, 24), miter: num.read_f32(b, 20) },
+                dashes: vec.Vec::<f64>.new(),
+                phase: 0.0,
+            });
+        } else if bold > 0.0 {
+            line = Option.Some(Line.{ style: stroke.Style.{ width: bold, cap: 0, join: 0, miter: 4.0 }, dashes: vec.Vec::<f64>.new(), phase: 0.0 });
+        }
+        self.run(f, b, run, line, brush, fonts);
+    }
+
+    fn run(&mut self, f: &mut part.Parts, b: &[u8], r: Run, line: Option<Line>, brush: Brush, fonts: &mut [type0.Face]) {
+        if r.n == 0 || self.hidden() {
+            return;
+        }
+        let res = &mut fonts[(r.font - 1) as usize];
+        let gs = &b[r.at..r.at + r.n * check.GLYPH];
+        let units = num.read_u32(b, r.at - 4) as usize;
+        let text_at = r.at + r.n * check.GLYPH;
+        let text = &b[text_at..text_at + units * 2];
+        let mut spelled = if self.raster then vec.Vec::<Spelled>.new() else map_clusters(res, gs, r.n, text);
+        if self.raster && (line.is_some() || brush.gradient != 0 || !self.square_clip()) {
+            // The renderer clips text by rectangles only, gives it no patterns, and makes its lines too wide.
+            let p = outlines(res, r, gs);
+            self.shape(f, &p, false, r.fill, line, brush);
+            return;
+        }
+        if !res.numbered {
+            res.numbered = true;
+            f.font(r.font);
+        }
+        let x = r.x;
+        let y = r.y;
+        let mut bounds: path.Box = [x, y, x, y];
+        let mut grouped = false;
+        if (r.fill && line.is_some()) || brush.gradient != 0 {
+            for i in 0..r.n {
+                let at = i * check.GLYPH;
+                let gx = x + num.read_f32(gs, at + 4);
+                let gy = y + num.read_f32(gs, at + 8);
+                bounds = [bounds[0].min(gx), bounds[1].min(gy), bounds[2].max(gx), bounds[3].max(gy)];
+            }
+            // Far more than any glyph reaches from its origin.
+            let far = r.size * 8.0 * r.scale.abs().max(1.0) + (match &line { Option.Some(l) => l.style.width * l.style.miter, Option.None => 0.0 });
+            bounds = path.map_box(self.m, path.grow(bounds, far));
+            grouped = true;
+        }
+        let o = if grouped then self.begin_shape(f, brush, r.fill && line.is_some(), bounds) else Opened.{ brush: brush, group: false, soft: 0 };
+        let color = self.color_of(f, o.brush);
+        self.ready(o.brush.alpha, o.brush.blend);
+        if r.fill {
+            self.c.set_color(color, false);
+        }
+        match &line {
+            Option.Some(l) => {
+                self.c.set_color(color, true);
+                self.c.set_line(l);
+                self.set_render(if r.fill then 2 else 1);
+            }
+            Option.None => { self.set_render(0); }
+        }
+        self.show(r, gs, res, text, spelled.as_slice());
+        if grouped {
+            self.end_shape(f, brush, o);
+        }
+    }
+
+    fn set_render(&mut self, mode: u32) {
+        if mode != self.c.gs.render {
+            self.c.gs.render = mode;
+            num.push_uint(&mut self.c.out, mode as u64);
+            num.push_str(&mut self.c.out, " Tr\n");
+        }
+    }
+
+    // Whether all clips are rectangles along the axes.
+    fn square_clip(&self) -> bool {
+        for c in &self.c.clips {
+            if c.path.as_box().is_none() {
+                return false;
+            }
+        }
+        for o in &self.outer {
+            for c in &o.clips {
+                if c.path.as_box().is_none() {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
+    // The text operators. At least one glyph.
+    fn show(&mut self, r: Run, gs: &[u8], res: &mut type0.Face, text: &[u8], spelled: &[Spelled]) {
+        let size = r.size;
+        if r.font != self.c.gs.font || size != self.c.gs.size {
+            let _ = self.c.res.fonts.insert(r.font, 0);
+            self.c.gs.font = r.font;
+            self.c.gs.size = size;
+            num.push_str(&mut self.c.out, "/F");
+            num.push_uint(&mut self.c.out, r.font as u64);
+            self.c.out.push(32);
+            num.push_nums(&mut self.c.out, &[size], FINE, "Tf");
+        }
+        let x = r.x + self.ox;
+        let y = r.y + self.oy;
+        let dec = self.dec;
+        let out = &mut self.c.out;
+        num.push_str(out, "BT\n");
+        // `pen` is where the PDF puts the next glyph, rounding included, so errors do not add up.
+        let em = size * r.scale / 1000.0;
+        let plain = r.scale == 1.0 && r.skew == 0.0;
+        // A text matrix is set. An array of TJ has begun, which ends before a cluster of `spelled` and after it.
+        let mut open = false;
+        let mut array = false;
+        let mut pen: f64 = 0.0;
+        let mut line_y: f64 = 0.0;
+        let mut next: usize = 0;
+        let mut inside = false;
+        let mut edge = if spelled.len() == 0 then r.n else spelled[0].first;
+        res.mark(gs);
+        let (widths, cids) = res.tables();
+        let per_unit = TJ_UNIT / em;
+        for i in 0..r.n {
+            while i == edge {
+                if array {
+                    num.push_str(out, ")]TJ\n");
+                    array = false;
+                }
+                let s = spelled[next];
+                if inside {
+                    num.push_str(out, "EMC\n");
+                    next = next + 1;
+                    edge = if next == spelled.len() then r.n else spelled[next].first;
+                } else {
+                    push_actual_text(out, &text[s.text * 2..s.text_end * 2]);
+                    edge = s.end;
+                }
+                inside = !inside;
+            }
+            let g = num.read_4(gs, i * check.GLYPH);
+            let gid = g.extract::<0>() as usize;
+            let at = g.bitcast::<f32x4>();
+            let gx = x + (at.extract::<1>() as f64);
+            let gy = y + (at.extract::<2>() as f64);
+            let about = (pen - gx) * per_unit;
+            let mut units: f64 = 0.0;
+            // Positions are rounded floats, so nearly every glyph is off by a little. A small error stays in `pen` and counts again at
+            // the next glyph, so it cannot grow.
+            if !(about.abs() < TJ_LEAST) {
+                // ((pen - gx) / em * TJ_UNIT).round() without a division: the same unless it is near a tie, for all that TJ is used for.
+                units = about + num.ROUNDER - num.ROUNDER;
+                if !((about - units).abs() < 0.499) {
+                    units = ((pen - gx) / em * TJ_UNIT).round();
+                }
+            }
+            let adj = units / TJ_UNIT;
+            // Another line, or a jump that is too large for TJ (also when `size` is tiny).
+            if !open || gy != line_y || !(adj.abs() < 20000.0) {
+                if array {
+                    num.push_str(out, ")]TJ\n");
+                }
+                if plain {
+                    num.push_str(out, "1 0 0 -1 \n");
+                } else {
+                    num.push_nums(out, &[r.scale, 0.0, -r.skew, -1.0], FINE, "");
+                }
+                num.push_nums(out, &[gx, gy], dec, "Tm");
+                num.push_str(out, "[(");
+                open = true;
+                array = true;
+                line_y = gy;
+                pen = gx;
+                units = 0.0;
+            } else {
+                if !array {
+                    num.push_str(out, "[(");
+                    array = true;
+                }
+                pen = pen - adj * em;
+            }
+            num.push_shown(out, units as| i64, TJ_DEC, if gid < cids.len() then cids[gid] else gid as% u16);
+            pen = pen + widths[gid] * em;
+        }
+        num.push_str(out, if inside then ")]TJ\nEMC\nET\n" else ")]TJ\nET\n");
+    }
+}
+
+// The rectangle of a link in PDF page space, from one in current coordinates.
+pub fn link_area(m: path.Matrix, page_h: f64, x: f64, y: f64, w: f64, h: f64) -> Option<path.Box> {
+    if !(w > 0.0 && h > 0.0) {
+        return Option.None;
+    }
+    let r = path.map_box(m, [x, y, x + w, y + h]);
+    return Option.Some([r[0], page_h - r[3], r[2], page_h - r[1]]);
+}
+
+// The outlines of a run in current coordinates.
+fn outlines(res: &type0.Face, r: Run, gs: &[u8]) -> path.Path {
+    let mut p = path.Path.new();
+    for i in 0..r.n {
+        let at = i * check.GLYPH;
+        let gx = r.x + num.read_f32(gs, at + 4);
+        let gy = r.y + num.read_f32(gs, at + 8);
+        let Option.Some(o) = res.outline(num.read_u32(gs, at) as% u16) else {
+            continue;
+        };
+        let k = r.size / res.upem();
+        let to = fn(x: f32, y: f32) -> (f64, f64) {
+            return (gx + ((x as f64) * r.scale - (y as f64) * r.skew) * k, gy - (y as f64) * k);
+        };
+        let mut open = false;
+        let mut last: (f64, f64) = (0.0, 0.0);
+        for s in &o.segs {
+            let end = match s.kind {
+                outline_types.PathSegKind.QuadTo => to(s.x2, s.y2),
+                _ => to(s.x1, s.y1),
+            };
+            let (ex, ey) = end;
+            match s.kind {
+                outline_types.PathSegKind.MoveTo => {
+                    if open {
+                        p.close();
+                    }
+                    p.move_to(ex, ey);
+                    open = true;
+                }
+                outline_types.PathSegKind.LineTo => { p.line_to(ex, ey); }
+                outline_types.PathSegKind.QuadTo => {
+                    let (cx, cy) = to(s.x1, s.y1);
+                    let (lx, ly) = last;
+                    p.cubic_to([lx + (cx - lx) * 2.0 / 3.0, ly + (cy - ly) * 2.0 / 3.0, ex + (cx - ex) * 2.0 / 3.0, ey + (cy - ey) * 2.0 / 3.0, ex, ey]);
+                }
+            }
+            last = end;
+        }
+        if open {
+            p.close();
+        }
+    }
+    return p;
+}
+
+// A code point of UTF-16LE text; a lone surrogate gives itself.
+fn code_point(text: &[u8], at: usize) -> u32 {
+    let u = num.read_u16(text, at * 2);
+    if type0.char_len(text, at) == 1 {
+        return u;
+    }
+    return 0x10000 + ((u & 0x3FF) << 10) + (num.read_u16(text, at * 2 + 2) & 0x3FF);
+}
+
+// Glyphs first..end stand for the characters text..text_end, but not one by one: ToUnicode cannot say it.
+struct Spelled {
+    first: usize,
+    end: usize,
+    text: usize,
+    text_end: usize,
+}
+
+impl Copy for Spelled {}
+
+fn push_actual_text(out: &mut vec.Vec<u8>, text: &[u8]) {
+    num.push_str(out, "/Span<</ActualText<FEFF");
+    let n = text.len() / 2;
+    let mut i: usize = 0;
+    while i < n {
+        if i + 8 <= n {
+            let v = u8x16.load(text, i * 2).bitcast::<u16x8>();
+            if ((v >> u16x8.splat(11)) == u16x8.splat(0x1B)).to_bits() == 0 {
+                for k in 0..8usize {
+                    num.push_hex16(out, num.read_u16(text, (i + k) * 2));
+                }
+                i = i + 8;
+                continue;
+            }
+        }
+        let u = num.read_u16(text, i * 2);
+        if type0.char_len(text, i) == 2 {
+            num.push_hex16(out, u);
+            num.push_hex16(out, num.read_u16(text, i * 2 + 2));
+            i = i + 2;
+        } else {
+            num.push_hex16(out, if (u & 0xF800) == 0xD800 then 0xFFFD else u);
+            i = i + 1;
+        }
+    }
+    num.push_str(out, ">>>BDC\n");
+}
+
+// Above this many comparisons, the glyphs of a cluster are matched with its characters by order only.
+const MAX_MATCHES: usize = 4096;
+
+// /ToUnicode text for each glyph from its cluster. A single glyph gets all of it (a ligature). Of several glyphs, first
+// those that the font's cmap gives for a character of the cluster get that character, because shaping reorders vowel
+// signs and marks. The others share what is left: one to one if the numbers agree, else the first glyph gets all.
+// `text` is UTF-16LE. Returns the clusters of which a reader of the glyphs would not get the text: a glyph has none, or the order differs.
+fn map_clusters(res: &mut type0.Face, gs: &[u8], n: usize, text: &[u8]) -> vec.Vec<Spelled> {
+    let units = text.len() / 2;
+    let mut spelled = vec.Vec::<Spelled>.new();
+    let mut i: usize = 0;
+    while i < n {
+        let g = num.read_4(gs, i * check.GLYPH);
+        if (i + 1 == n || num.read_u32(gs, i * check.GLYPH + 28) != g.extract::<3>()) && res.has_unicode(g.extract::<0>() as% u16) {
+            i = i + 1;
+            continue;
+        }
+        let start = g.extract::<3>() as usize;
+        let mut end = units;
+        let mut j = i + 1;
+        while j < n {
+            let c = num.read_u32(gs, j * check.GLYPH + 12) as usize;
+            if c != start {
+                end = c;
+                break;
+            }
+            j = j + 1;
+        }
+        if j - i == 1 {
+            if start < end {
+                res.set_unicode(num.read_u32(gs, i * check.GLYPH) as% u16, &text[start * 2..end * 2]);
+            }
+            i = j;
+            continue;
+        }
+
+        // Where each character starts; `units` once a glyph has it.
+        let mut chars = vec.Vec::<usize>.new();
+        let mut at = start;
+        while at < end {
+            chars.push(at);
+            at = at + type0.char_len(text, at);
+        }
+        let mut rest = vec.Vec::<u16>.new();
+        let by_cmap = chars.len() * (j - i) <= MAX_MATCHES;
+        let mut in_order = chars.len() == j - i;
+        for g in i..j {
+            let gid = num.read_u32(gs, g * check.GLYPH) as% u16;
+            let mut found = false;
+            if by_cmap {
+                for k in 0..chars.len() {
+                    let c = chars[k];
+                    if !found && c != units && res.glyph_id(code_point(text, c)) == gid {
+                        res.set_unicode(gid, &text[c * 2..(c + type0.char_len(text, c)) * 2]);
+                        chars[k] = units;
+                        found = true;
+                        in_order = in_order && k == g - i;
+                    }
+                }
+            }
+            if !found {
+                rest.push(gid);
+            }
+        }
+        let mut left = vec.Vec::<u8>.new();
+        let mut count: usize = 0;
+        for c in &chars {
+            if *c != units {
+                count = count + 1;
+                for b in &text[*c * 2..(*c + type0.char_len(text, *c)) * 2] {
+                    left.push(*b);
+                }
+            }
+        }
+        if count == rest.len() {
+            at = 0;
+            for gid in &rest {
+                let len = type0.char_len(left.as_slice(), at);
+                res.set_unicode(*gid, &left.as_slice()[at * 2..(at + len) * 2]);
+                at = at + len;
+            }
+        } else if count > 0 && !rest.is_empty() {
+            res.set_unicode(rest[0], left.as_slice());
+        }
+        // When each found one stands in its place, so do the others.
+        if start < end && !(in_order && count == rest.len()) {
+            spelled.push(Spelled.{ first: i, end: j, text: start, text_end: end });
+        }
+        i = j;
+    }
+    return spelled;
+}

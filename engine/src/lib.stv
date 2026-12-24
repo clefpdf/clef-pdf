@@ -1,0 +1,659 @@
+// Exports of the PDF writer, private to native/src/clef_writer.c. The list and its rules are in docs/ABI.md, "Engine exports".
+// Multi-session handle table with Take-and-Put: the table mutex is held only while taking or returning a session entry,
+// so concurrent sessions never block each other and a panic leaves the table unlocked and unpoisoned.
+
+import doc;
+import file;
+import std.mem;
+import std.sync;
+import std.vec;
+import worker;
+
+const ERR_MEMORY: u32 = 5;
+const ERR_HANDLE: u32 = 12;
+
+const FLAG_RASTER: u32 = 1;
+const FLAG_PDFA: u32 = 2;
+const FLAG_WHOLE_CFF: u32 = 4;
+
+const FONT_LATE: u32 = 1;
+const FONT_COLOR: u32 = 2;
+
+struct Entry {
+    doc: Option<doc.Doc>,
+    worker: Option<worker.Worker>,
+    // Memory behind the last result of `cwe_output`, `cwe_render`, `cwe_render_png`, `cwe_font_face`, `cwe_image_facts`, or `cwe_worker_make`.
+    lent: vec.Vec<u8>,
+    // Memory behind the last result of `cwe_font_glyphs`.
+    lent_u32: vec.Vec<u32>,
+    error: vec.Vec<u8>,
+}
+
+struct Table {
+    slots: vec.Vec<Option<Entry>>,
+    free_ids: vec.Vec<u32>,
+}
+
+static TABLE: sync.Once<sync.Mutex<Table, 1>, 0> = sync.Once::<sync.Mutex<Table, 1>, 0>.new();
+
+fn init_table() -> sync.Mutex<Table, 1> {
+    return sync.Mutex::<Table, 1>.new(Table.{
+        slots: vec.Vec::<Option<Entry>>.new(),
+        free_ids: vec.Vec::<u32>.new(),
+    });
+}
+
+// Invariant: `free_ids.capacity() >= slots.len()` is preserved on every slot push,
+// so `free_ids.push` in `close_entry` never allocates or panics while holding TABLE.
+fn alloc_entry(entry: Entry) -> u32 {
+    let mut g = TABLE.get_or_init(init_table).lock();
+    let t = g.get_mut();
+    match t.free_ids.pop() {
+        Option.Some(idx) => {
+            t.slots[idx as usize] = Option.Some(entry);
+            return idx + 1;
+        }
+        Option.None => {
+            if t.slots.len() >= 0xFFFF_FFFF {
+                return 0;
+            }
+            let need = t.slots.len() +% 1;
+            if t.free_ids.capacity() < need {
+                let cur = t.free_ids.capacity();
+                let doubled = if cur > 0x7FFF_FFFF then need else if cur < 16 then 16 else cur * 2;
+                let target = if doubled < need then need else doubled;
+                if t.free_ids.try_reserve(target -% t.free_ids.len()).is_err() {
+                    return 0;
+                }
+            }
+            let idx = t.slots.len() as% u32;
+            if t.slots.try_push(Option.Some(entry)).is_err() {
+                return 0;
+            }
+            return idx + 1;
+        }
+    }
+}
+
+fn take_entry(id: u32) -> Option<Entry> {
+    if id == 0 {
+        return Option.None;
+    }
+    let idx = (id - 1) as usize;
+    let mut g = TABLE.get_or_init(init_table).lock();
+    let t = g.get_mut();
+    if idx >= t.slots.len() {
+        return Option.None;
+    }
+    return mem.replace(&mut t.slots[idx], Option.None);
+}
+
+fn put_entry(id: u32, entry: Entry) {
+    if id == 0 {
+        return;
+    }
+    let idx = (id - 1) as usize;
+    let mut g = TABLE.get_or_init(init_table).lock();
+    let t = g.get_mut();
+    if idx < t.slots.len() {
+        t.slots[idx] = Option.Some(entry);
+    }
+}
+
+fn close_entry(id: u32) -> u32 {
+    if id == 0 {
+        return ERR_HANDLE;
+    }
+    let idx = (id - 1) as usize;
+    let mut taken: Option<Entry> = Option.None;
+    {
+        let mut g = TABLE.get_or_init(init_table).lock();
+        let t = g.get_mut();
+        if idx < t.slots.len() {
+            taken = mem.replace(&mut t.slots[idx], Option.None);
+            match &taken {
+                Option.Some(_) => {
+                    t.free_ids.push(idx as% u32);
+                }
+                Option.None => {}
+            }
+        }
+    }
+    return match taken {
+        Option.Some(_) => 0,
+        Option.None => ERR_HANDLE,
+    };
+}
+
+fn status(entry: &mut Entry, res: Result<(), file.Fail>) -> u32 {
+    match res {
+        Result.Ok(_) => {
+            return 0;
+        }
+        Result.Err(e) => {
+            entry.error = vec.Vec.from_slice(e.text.as_bytes());
+            return e.code;
+        }
+    }
+}
+
+fn clear_lent(entry: &mut Entry) {
+    entry.lent = vec.Vec::<u8>.new();
+    entry.lent_u32 = vec.Vec::<u32>.new();
+    entry.error = vec.Vec::<u8>.new();
+}
+
+// Runs `f` on the document outside the table lock, keeping the error text on failure.
+fn call(id: u32, f: fn(&mut doc.Doc) -> Result<(), file.Fail>) -> u32 {
+    let Option.Some(mut entry) = take_entry(id) else {
+        return ERR_HANDLE;
+    };
+    clear_lent(&mut entry);
+    let res = match &mut entry.doc {
+        Option.Some(d) => f(d),
+        Option.None => Result.Err(file.fail(file.ERR_STATE, "the document is not open")),
+    };
+    let code = status(&mut entry, res);
+    put_entry(id, entry);
+    return code;
+}
+
+// `call` for a worker.
+fn work(id: u32, f: fn(&mut worker.Worker) -> Result<(), file.Fail>) -> u32 {
+    let Option.Some(mut entry) = take_entry(id) else {
+        return ERR_HANDLE;
+    };
+    clear_lent(&mut entry);
+    let res = match &mut entry.worker {
+        Option.Some(w) => f(w),
+        Option.None => Result.Err(file.fail(file.ERR_STATE, "the worker is not open")),
+    };
+    let code = status(&mut entry, res);
+    put_entry(id, entry);
+    return code;
+}
+
+// `call` for document calls that return a byte buffer valid until the next call on this session.
+fn lend(id: u32, out_ptr: *mut *const u8, out_len: *mut u32, f: fn(&mut doc.Doc) -> Result<vec.Vec<u8>, file.Fail>) -> u32 {
+    put_ptr_u8(out_ptr, 0usize as *const u8);
+    put_u32(out_len, 0, 0);
+    let Option.Some(mut entry) = take_entry(id) else {
+        return ERR_HANDLE;
+    };
+    clear_lent(&mut entry);
+    let res = match &mut entry.doc {
+        Option.Some(d) => f(d),
+        Option.None => Result.Err(file.fail(file.ERR_STATE, "the document is not open")),
+    };
+    let code: u32;
+    match res {
+        Result.Ok(bytes) => {
+            if bytes.len() > 0xFFFF_FFFF {
+                entry.error = vec.Vec.from_slice(mem.str_bytes("the output is larger than 4 GiB - 1 bytes"));
+                code = file.ERR_LIMIT;
+            } else {
+                put_ptr_u8(out_ptr, if bytes.is_empty() then 0usize as *const u8 else mem.slice_ptr(bytes.as_slice()));
+                put_u32(out_len, 0, bytes.len() as% u32);
+                entry.lent = bytes;
+                code = 0u32;
+            }
+        }
+        Result.Err(e) => {
+            entry.error = vec.Vec.from_slice(e.text.as_bytes());
+            code = e.code;
+        }
+    }
+    put_entry(id, entry);
+    return code;
+}
+
+fn input(anchor: &u8, ptr: *const u8, len: usize) -> &[u8] from anchor {
+    let p = if len == 0 then mem.dangling::<u8>() as *const u8 else ptr;
+    return unsafe("the wrapper passes len readable bytes that stay unchanged during the call") mem.slice(anchor, p, len);
+}
+
+fn input_mut(anchor: &mut u8, ptr: *mut u8, len: usize) -> &mut [u8] from anchor {
+    let p = if len == 0 then mem.dangling::<u8>() else ptr;
+    return unsafe("the wrapper passes len bytes that nobody else uses during the call") mem.slice_mut(anchor, p, len);
+}
+
+fn put_u32(p: *mut u32, i: usize, v: u32) {
+    unsafe("the wrapper passes an aligned block long enough for the documented outputs") {
+        ((p as usize + i * 4) as *mut u32).write(v);
+    }
+}
+
+fn put_ptr_u8(p: *mut *const u8, v: *const u8) {
+    unsafe("the wrapper passes a valid out pointer") {
+        p.write(v);
+    }
+}
+
+fn put_ptr_u32(p: *mut *const u32, v: *const u32) {
+    unsafe("the wrapper passes a valid out pointer") {
+        p.write(v);
+    }
+}
+
+pub extern "C" fn cwe_error_ptr(id: u32) -> *const u8 {
+    if id == 0 {
+        return 0usize as *const u8;
+    }
+    let idx = (id - 1) as usize;
+    let mut g = TABLE.get_or_init(init_table).lock();
+    let t = g.get_mut();
+    if idx >= t.slots.len() {
+        return 0usize as *const u8;
+    }
+    return match &t.slots[idx] {
+        Option.Some(e) => if e.error.is_empty() then 0usize as *const u8 else mem.slice_ptr(e.error.as_slice()),
+        Option.None => 0usize as *const u8,
+    };
+}
+
+pub extern "C" fn cwe_error_len(id: u32) -> u32 {
+    if id == 0 {
+        return 0;
+    }
+    let idx = (id - 1) as usize;
+    let mut g = TABLE.get_or_init(init_table).lock();
+    let t = g.get_mut();
+    if idx >= t.slots.len() {
+        return 0;
+    }
+    return match &t.slots[idx] {
+        Option.Some(e) => e.error.len() as% u32,
+        Option.None => 0,
+    };
+}
+
+// `token` must differ from those of other documents whose parts might come here by mistake.
+pub extern "C" fn cwe_open(flags: u32, token: u32, out_id: *mut u32) -> u32 {
+    put_u32(out_id, 0, 0);
+    if (flags & ~(FLAG_RASTER | FLAG_PDFA | FLAG_WHOLE_CFF)) != 0 {
+        return file.ERR_UNSUPPORTED;
+    }
+    let entry = Entry.{
+        doc: Option.Some(doc.Doc.new((flags & FLAG_RASTER) != 0, (flags & FLAG_PDFA) != 0, (flags & FLAG_WHOLE_CFF) != 0, token)),
+        worker: Option.None,
+        lent: vec.Vec::<u8>.new(),
+        lent_u32: vec.Vec::<u32>.new(),
+        error: vec.Vec::<u8>.new(),
+    };
+    let id = alloc_entry(entry);
+    if id == 0 {
+        return ERR_MEMORY;
+    }
+    put_u32(out_id, 0, id);
+    return 0;
+}
+
+pub extern "C" fn cwe_close(id: u32) -> u32 {
+    return close_entry(id);
+}
+
+// Opens a worker instead, with the flags and the token of the document it works for.
+pub extern "C" fn cwe_worker_open(flags: u32, token: u32, out_id: *mut u32) -> u32 {
+    put_u32(out_id, 0, 0);
+    if (flags & ~(FLAG_RASTER | FLAG_PDFA | FLAG_WHOLE_CFF)) != 0 {
+        return file.ERR_UNSUPPORTED;
+    }
+    let entry = Entry.{
+        doc: Option.None,
+        worker: Option.Some(worker.Worker.new((flags & FLAG_RASTER) != 0, token)),
+        lent: vec.Vec::<u8>.new(),
+        lent_u32: vec.Vec::<u32>.new(),
+        error: vec.Vec::<u8>.new(),
+    };
+    let id = alloc_entry(entry);
+    if id == 0 {
+        return ERR_MEMORY;
+    }
+    put_u32(out_id, 0, id);
+    return 0;
+}
+
+pub extern "C" fn cwe_worker_close(id: u32) -> u32 {
+    return close_entry(id);
+}
+
+pub extern "C" fn cwe_info(id: u32, key: u32, ptr: *const u8, len: u32) -> u32 {
+    let a: u8 = 0;
+    let bytes = input(&a, ptr, len as usize);
+    return call(id, fn(d: &mut doc.Doc) -> Result<(), file.Fail> { return d.set_info(key, bytes); });
+}
+
+pub extern "C" fn cwe_bookmark(id: u32, title: *const u8, title_len: u32, dest: *const u8, dest_len: u32, level: u32) -> u32 {
+    let a: u8 = 0;
+    let t = input(&a, title, title_len as usize);
+    let n = input(&a, dest, dest_len as usize);
+    return call(id, fn(d: &mut doc.Doc) -> Result<(), file.Fail> { return d.add_bookmark(t, n, level); });
+}
+
+pub extern "C" fn cwe_font_add(id: u32, ptr: *const u8, len: u32, flags: u32, out_font: *mut u32) -> u32 {
+    put_u32(out_font, 0, 0);
+    let a: u8 = 0;
+    let bytes = input(&a, ptr, len as usize);
+    return call(id, fn(d: &mut doc.Doc) -> Result<(), file.Fail> {
+        if (flags & ~(FONT_LATE | FONT_COLOR)) != 0 {
+            return Result.Err(file.fail(file.ERR_UNSUPPORTED, "unknown font flags"));
+        }
+        put_u32(out_font, 0, d.add_font(bytes, (flags & FONT_LATE) != 0, (flags & FONT_COLOR) != 0)?);
+        return Result.Ok(());
+    });
+}
+
+pub extern "C" fn cwe_font_glyphs(id: u32, font: u32, out_ptr: *mut *const u32, out_len: *mut u32) -> u32 {
+    put_ptr_u32(out_ptr, 0usize as *const u32);
+    put_u32(out_len, 0, 0);
+    let Option.Some(mut entry) = take_entry(id) else {
+        return ERR_HANDLE;
+    };
+    clear_lent(&mut entry);
+    let res = match &mut entry.doc {
+        Option.Some(d) => d.font_glyphs(font),
+        Option.None => Result.Err(file.fail(file.ERR_STATE, "the document is not open")),
+    };
+    let code: u32;
+    match res {
+        Result.Ok(ids) => {
+            if ids.len() > 0xFFFF_FFFF {
+                entry.error = vec.Vec.from_slice(mem.str_bytes("the glyph list is too large"));
+                code = file.ERR_LIMIT;
+            } else {
+                put_ptr_u32(out_ptr, if ids.is_empty() then 0usize as *const u32 else mem.slice_ptr(ids.as_slice()));
+                put_u32(out_len, 0, ids.len() as% u32);
+                entry.lent_u32 = ids;
+                code = 0u32;
+            }
+        }
+        Result.Err(e) => {
+            entry.error = vec.Vec.from_slice(e.text.as_bytes());
+            code = e.code;
+        }
+    }
+    put_entry(id, entry);
+    return code;
+}
+
+pub extern "C" fn cwe_font_data(id: u32, font: u32, ptr: *const u8, len: u32, flags: u32) -> u32 {
+    let a: u8 = 0;
+    let bytes = input(&a, ptr, len as usize);
+    return call(id, fn(d: &mut doc.Doc) -> Result<(), file.Fail> {
+        if flags != 0 {
+            return Result.Err(file.fail(file.ERR_UNSUPPORTED, "unknown font flags"));
+        }
+        return d.font_data(font, bytes);
+    });
+}
+
+// Where the file of a font lies that is embedded whole unless the wrapper brings a subset.
+pub extern "C" fn cwe_font_whole(id: u32, font: u32, out_exists: *mut u32, out_ptr: *mut *const u8, out_len: *mut u32) -> u32 {
+    put_u32(out_exists, 0, 0);
+    put_ptr_u8(out_ptr, 0usize as *const u8);
+    put_u32(out_len, 0, 0);
+    return call(id, fn(d: &mut doc.Doc) -> Result<(), file.Fail> {
+        match d.font_whole(font) {
+            Option.Some(b) => {
+                if b.len() > 0xFFFF_FFFF {
+                    return Result.Err(file.fail(file.ERR_LIMIT, "the font file is too large"));
+                }
+                put_u32(out_exists, 0, 1);
+                put_ptr_u8(out_ptr, if b.len() == 0 then 0usize as *const u8 else mem.slice_ptr(b));
+                put_u32(out_len, 0, b.len() as% u32);
+            }
+            Option.None => {
+                put_u32(out_exists, 0, 0);
+            }
+        }
+        return Result.Ok(());
+    });
+}
+
+fn put_added(out: *mut u32, r: doc.Added) {
+    put_u32(out, 0, if r.referred then 1 else 0);
+    put_u32(out, 1, r.size.id);
+    put_u32(out, 2, r.size.w);
+    put_u32(out, 3, r.size.h);
+    put_u32(out, 4, r.orientation);
+}
+
+// Any image file, of `length` bytes. `len` may be less with the flag for `stream_refer`, see `Doc.add_image`. `max_pixels` 0: no limit. The wrapper checks flags
+// and quality. `out`: 1 if the bytes of the file belong behind the next output, id, width, height, orientation. Id 0: more of the file is needed.
+pub extern "C" fn cwe_image_add(id: u32, ptr: *const u8, len: u32, length: u32, max_pixels: u32, quality: u32, flags: u32, out: *mut u32) -> u32 {
+    let a: u8 = 0;
+    let bytes = input(&a, ptr, len as usize);
+    return call(id, fn(d: &mut doc.Doc) -> Result<(), file.Fail> {
+        put_u32(out, 1, 0);
+        match d.add_image(bytes, length as usize, max_pixels, quality, flags)? {
+            Option.Some(r) => {
+                put_added(out, r);
+            }
+            Option.None => {}
+        }
+        return Result.Ok(());
+    });
+}
+
+// Bytes of that file, one block after the other, for the identifier of PDF/A.
+pub extern "C" fn cwe_image_outside(id: u32, ptr: *const u8, len: u32) -> u32 {
+    let a: u8 = 0;
+    let bytes = input(&a, ptr, len as usize);
+    return call(id, fn(d: &mut doc.Doc) -> Result<(), file.Fail> {
+        d.hash_outside(bytes);
+        return Result.Ok(());
+    });
+}
+
+// Colors without gaps, then one byte of alpha for each pixel unless all are opaque. The colors are overwritten. `out` as for `cwe_image_add`. The size is one that
+// `cwe_image_fit` has given.
+pub extern "C" fn cwe_image_pixels(id: u32, ptr: *mut u8, width: u32, height: u32, opaque: u32, flags: u32, out: *mut u32) -> u32 {
+    let count_u64 = (width as u64) * (height as u64);
+    let bpp_u64: u64 = if opaque != 0 then 3 else 4;
+    if count_u64 == 0 || count_u64 > (0x7FFF_FFFFu64 / bpp_u64) {
+        return file.ERR_LIMIT;
+    }
+    let count = count_u64 as% usize;
+    let mut a: u8 = 0;
+    let b: u8 = 0;
+    let colors = input_mut(&mut a, ptr, count * 3);
+    let alpha = input(&b, (ptr as usize + count * 3) as *const u8, if opaque != 0 then 0usize else count);
+    return call(id, fn(d: &mut doc.Doc) -> Result<(), file.Fail> {
+        let s = d.add_planes(colors, alpha, width, height, (flags & doc.IMAGE_REPEAT) != 0)?;
+        put_added(out, doc.Added.{ size: s, orientation: 1, referred: false });
+        return Result.Ok(());
+    });
+}
+
+// The size that an image with so many pixels gets, at most 2^28.
+pub extern "C" fn cwe_image_fit(id: u32, width: u32, height: u32, max_pixels: u32, out_w: *mut u32, out_h: *mut u32) -> u32 {
+    return call(id, fn(d: &mut doc.Doc) -> Result<(), file.Fail> {
+        let (w, h) = d.image_fit(width, height, max_pixels)?;
+        put_u32(out_w, 0, w as% u32);
+        put_u32(out_h, 0, h as% u32);
+        return Result.Ok(());
+    });
+}
+
+fn check_image_flags(flags: u32) -> Result<(), file.Fail> {
+    return if flags > 1 then Result.Err(file.fail(file.ERR_UNSUPPORTED, "an unknown flag for an image")) else Result.Ok(());
+}
+
+// flags of these three calls: 1 repeats the pixels when a picture shows the image enlarged.
+pub extern "C" fn cwe_image_file(id: u32, ptr: *const u8, len: u32, flags: u32, out: *mut u32) -> u32 {
+    let a: u8 = 0;
+    let bytes = input(&a, ptr, len as usize);
+    return call(id, fn(d: &mut doc.Doc) -> Result<(), file.Fail> {
+        check_image_flags(flags)?;
+        let s = d.add_image_file(bytes, flags != 0)?;
+        put_u32(out, 0, s.id);
+        put_u32(out, 1, s.w);
+        put_u32(out, 2, s.h);
+        return Result.Ok(());
+    });
+}
+
+// Overwrites the temporary pixel buffer supplied by the wrapper.
+pub extern "C" fn cwe_image_rgba(id: u32, ptr: *mut u8, width: u32, height: u32, flags: u32, out_image: *mut u32) -> u32 {
+    let count_u64 = (width as u64) * (height as u64);
+    if count_u64 == 0 || count_u64 > (0x7FFF_FFFFu64 / 4) {
+        return file.ERR_LIMIT;
+    }
+    let mut a: u8 = 0;
+    let bytes = input_mut(&mut a, ptr, (count_u64 as% usize) * 4);
+    return call(id, fn(d: &mut doc.Doc) -> Result<(), file.Fail> {
+        check_image_flags(flags)?;
+        put_u32(out_image, 0, d.add_image_rgba(bytes, width, height, flags != 0)?.id);
+        return Result.Ok(());
+    });
+}
+
+pub extern "C" fn cwe_form_pdf(id: u32, ptr: *const u8, len: u32, page: u32, out: *mut u32) -> u32 {
+    let a: u8 = 0;
+    let bytes = input(&a, ptr, len as usize);
+    return call(id, fn(d: &mut doc.Doc) -> Result<(), file.Fail> {
+        let s = d.add_form(bytes, page)?;
+        put_u32(out, 0, s.id);
+        put_u32(out, 1, mem.f32_bits(s.w as~ f32));
+        put_u32(out, 2, mem.f32_bits(s.h as~ f32));
+        return Result.Ok(());
+    });
+}
+
+// `max_pixels` 0: no limit, `quality` 0: no JPEG. `out`: id, width, height, orientation.
+pub extern "C" fn cwe_image_decode(id: u32, ptr: *const u8, len: u32, max_pixels: u32, quality: u32, flags: u32, out: *mut u32) -> u32 {
+    let a: u8 = 0;
+    let bytes = input(&a, ptr, len as usize);
+    return call(id, fn(d: &mut doc.Doc) -> Result<(), file.Fail> {
+        check_image_flags(flags)?;
+        let (s, orientation) = d.add_image_decoded(bytes, max_pixels, quality, flags != 0)?;
+        put_u32(out, 0, s.id);
+        put_u32(out, 1, s.w);
+        put_u32(out, 2, s.h);
+        put_u32(out, 3, orientation);
+        return Result.Ok(());
+    });
+}
+
+pub extern "C" fn cwe_template_reserve(id: u32, out_template: *mut u32) -> u32 {
+    return call(id, fn(d: &mut doc.Doc) -> Result<(), file.Fail> {
+        put_u32(out_template, 0, d.reserve_template()?);
+        return Result.Ok(());
+    });
+}
+
+pub extern "C" fn cwe_template_fill(id: u32, template_id: u32, ptr: *const u8, len: u32) -> u32 {
+    let a: u8 = 0;
+    let bytes = input(&a, ptr, len as usize);
+    return call(id, fn(d: &mut doc.Doc) -> Result<(), file.Fail> {
+        if template_id == 0 {
+            return Result.Err(file.fail(file.ERR_ARGUMENT, "unknown template"));
+        }
+        return d.add(template_id, 0.0, 0.0, bytes);
+    });
+}
+
+pub extern "C" fn cwe_page(id: u32, width: f32, height: f32, ptr: *const u8, len: u32) -> u32 {
+    let a: u8 = 0;
+    let bytes = input(&a, ptr, len as usize);
+    return call(id, fn(d: &mut doc.Doc) -> Result<(), file.Fail> {
+        return d.add(0, width as f64, height as f64, bytes);
+    });
+}
+
+// ---- Parts made by a worker ----
+
+// Of the document: what a worker needs of a font, for `cwe_worker_font`.
+pub extern "C" fn cwe_font_face(id: u32, font: u32, out_ptr: *mut *const u8, out_len: *mut u32) -> u32 {
+    return lend(id, out_ptr, out_len, fn(d: &mut doc.Doc) -> Result<vec.Vec<u8>, file.Fail> { return d.font_face(font); });
+}
+
+// Of the document, for `cwe_worker_images`: facts about the images without the first `skip` bytes of them.
+pub extern "C" fn cwe_image_facts(id: u32, skip: u32, out_ptr: *mut *const u8, out_len: *mut u32, out_templates: *mut u32) -> u32 {
+    return lend(id, out_ptr, out_len, fn(d: &mut doc.Doc) -> Result<vec.Vec<u8>, file.Fail> {
+        put_u32(out_templates, 0, d.template_count());
+        return Result.Ok(d.image_facts(skip));
+    });
+}
+
+pub extern "C" fn cwe_part_add(id: u32, ptr: *const u8, len: u32) -> u32 {
+    let a: u8 = 0;
+    let bytes = input(&a, ptr, len as usize);
+    return call(id, fn(d: &mut doc.Doc) -> Result<(), file.Fail> { return d.add_part(bytes, false); });
+}
+
+pub extern "C" fn cwe_worker_font(id: u32, font: u32, ptr: *const u8, len: u32) -> u32 {
+    let a: u8 = 0;
+    let bytes = input(&a, ptr, len as usize);
+    return work(id, fn(w: &mut worker.Worker) -> Result<(), file.Fail> { return w.set_font(font, bytes); });
+}
+
+// More images, and how many templates there are now.
+pub extern "C" fn cwe_worker_images(id: u32, ptr: *const u8, len: u32, templates: u32) -> u32 {
+    let a: u8 = 0;
+    let bytes = input(&a, ptr, len as usize);
+    return work(id, fn(w: &mut worker.Worker) -> Result<(), file.Fail> { return w.add_images(bytes, templates); });
+}
+
+// A page, or a template when `template` is not 0. All fonts that the stream names must be there.
+pub extern "C" fn cwe_worker_make(id: u32, template: u32, width: f32, height: f32, ptr: *const u8, len: u32, out_ptr: *mut *const u8, out_len: *mut u32) -> u32 {
+    put_ptr_u8(out_ptr, 0usize as *const u8);
+    put_u32(out_len, 0, 0);
+    let a: u8 = 0;
+    let bytes = input(&a, ptr, len as usize);
+    let Option.Some(mut entry) = take_entry(id) else {
+        return ERR_HANDLE;
+    };
+    clear_lent(&mut entry);
+    let res = match &mut entry.worker {
+        Option.Some(w) => w.make(template, width as f64, height as f64, bytes),
+        Option.None => Result.Err(file.fail(file.ERR_STATE, "the worker is not open")),
+    };
+    let code: u32;
+    match res {
+        Result.Ok(made) => {
+            if made.len() > 0xFFFF_FFFF {
+                entry.error = vec.Vec.from_slice(mem.str_bytes("the worker part is too large"));
+                code = file.ERR_LIMIT;
+            } else {
+                put_ptr_u8(out_ptr, if made.is_empty() then 0usize as *const u8 else mem.slice_ptr(made.as_slice()));
+                put_u32(out_len, 0, made.len() as% u32);
+                entry.lent = made;
+                code = 0u32;
+            }
+        }
+        Result.Err(e) => {
+            entry.error = vec.Vec.from_slice(e.text.as_bytes());
+            code = e.code;
+        }
+    }
+    put_entry(id, entry);
+    return code;
+}
+
+// ---- The end ----
+
+// Whether `cwe_finish` would refuse the document as it is.
+pub extern "C" fn cwe_check_finish(id: u32) -> u32 {
+    return call(id, fn(d: &mut doc.Doc) -> Result<(), file.Fail> { return d.check_finish(); });
+}
+
+pub extern "C" fn cwe_finish(id: u32) -> u32 {
+    return call(id, fn(d: &mut doc.Doc) -> Result<(), file.Fail> { return d.finish(); });
+}
+
+pub extern "C" fn cwe_output(id: u32, out_ptr: *mut *const u8, out_len: *mut u32) -> u32 {
+    return lend(id, out_ptr, out_len, fn(d: &mut doc.Doc) -> Result<vec.Vec<u8>, file.Fail> { return Result.Ok(d.take()); });
+}
+
+pub extern "C" fn cwe_render(id: u32, page: u32, width: u32, height: u32, scale: f32, background: u32, out_ptr: *mut *const u8, out_len: *mut u32) -> u32 {
+    return lend(id, out_ptr, out_len, fn(d: &mut doc.Doc) -> Result<vec.Vec<u8>, file.Fail> {
+        return d.render(page, width, height, scale, background);
+    });
+}
+
+pub extern "C" fn cwe_render_png(id: u32, page: u32, width: u32, height: u32, scale: f32, background: u32, out_ptr: *mut *const u8, out_len: *mut u32) -> u32 {
+    return lend(id, out_ptr, out_len, fn(d: &mut doc.Doc) -> Result<vec.Vec<u8>, file.Fail> {
+        return d.render_png(page, width, height, scale, background);
+    });
+}

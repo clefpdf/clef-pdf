@@ -1,0 +1,101 @@
+//~ CHECK-ONLY
+
+import checksum;
+import deflate;
+import inflate;
+import std.debug;
+import std.mem;
+import std.vec;
+
+test fn adler32_empty() {
+    let empty: [u8; 0] = [];
+    debug.assert(checksum.adler32(&empty) == 1, "adler32 of empty slice is 1");
+}
+
+test fn adler32_wikipedia() {
+    let bytes = mem.str_bytes("Wikipedia");
+    debug.assert(checksum.adler32(bytes) == 0x11E60398, "adler32 of Wikipedia");
+    debug.assert(checksum.adler32_scalar(bytes) == 0x11E60398, "adler32_scalar of Wikipedia");
+}
+
+test fn lib_wrappers_roundtrip() {
+    let sample = mem.str_bytes("Hello clef-pdf flate codec! Hello clef-pdf flate codec!");
+    debug.assert(checksum.crc32(mem.str_bytes("123456789")) == 0xCBF43926, "crc32");
+    debug.assert(checksum.crc32_scalar(mem.str_bytes("123456789")) == 0xCBF43926, "crc32_scalar");
+
+    let raw = deflate.raw_deflate(sample);
+    let raw_out = inflate.raw_inflate(raw.as_slice()).unwrap();
+    debug.assert(raw_out.len() == sample.len(), "raw roundtrip len");
+    debug.assert(raw_out.as_slice().eq(sample), "raw roundtrip");
+
+    let comp = deflate.zlib_compress(sample);
+    let decomp = inflate.zlib_decompress(comp.as_slice()).unwrap();
+    debug.assert(decomp.as_slice().eq(sample), "zlib roundtrip");
+}
+
+test fn up_to_stops_at_the_limit() {
+    // A long run ends in 258-byte matches, incompressible data in stored blocks: every limit cuts exactly.
+    let mut src = vec.Vec.filled(3000, 7u8);
+    let mut x: u32 = 12345;
+    for _ in 0..70000usize {
+        x = x *% 1103515245 +% 12345;
+        src.push((x >> 16) as% u8);
+    }
+    let z = deflate.zlib_compress(src.as_slice());
+    let limits: [usize; 9] = [0, 1, 257, 258, 2999, 3001, 40000, 73000, 80000];
+    for n_ref in &limits {
+        let n = *n_ref;
+        let out = inflate.zlib_decompress_up_to(z.as_slice(), n).unwrap();
+        let want = if n < src.len() then n else src.len();
+        debug.assert(out.as_slice().eq(&src.as_slice()[0..want]), "prefix of the data");
+    }
+    let cut = inflate.zlib_decompress_up_to(&z.as_slice()[0..z.len() / 2], 73000).unwrap();
+    debug.assert(cut.len() > 3000 && cut.as_slice().eq(&src.as_slice()[0..cut.len()]), "cut stream");
+    debug.assert(inflate.zlib_decompress_up_to(&[1u8, 2, 3], 10).is_err(), "no zlib stream");
+}
+
+test fn cut_stored_block_keeps_its_bytes() {
+    // zlib header, one final stored block of 10 bytes, cut after 4.
+    let z: [u8; 11] = [0x78, 0x01, 0x01, 10, 0, 0xF5, 0xFF, 1, 2, 3, 4];
+    let want: [u8; 4] = [1, 2, 3, 4];
+    debug.assert(inflate.zlib_decompress_partial_with_limit(&z, 100).unwrap().as_slice().eq(&want), "partial");
+    debug.assert(inflate.zlib_decompress_up_to(&z, 100).unwrap().as_slice().eq(&want), "up to");
+    debug.assert(inflate.zlib_decompress(&z).is_err(), "strict");
+}
+
+test fn every_limit_and_cut_gives_a_prefix() {
+    // Short codes (two literals per lookup) with a run now and then (matches of every short distance).
+    let mut plain = vec.Vec::<u8>.with_capacity(40000);
+    let mut state: u32 = 0x0BAD_CAFE;
+    while plain.len() < 40000 {
+        state = state *% 1664525 +% 1013904223;
+        let r = state >> 20;
+        if r < 40 {
+            let back = 1 + ((state >> 8) & 31) as usize;
+            for _ in 0..(r as usize) * 8 {
+                let b = if plain.len() >= back then plain[plain.len() - back] else 7;
+                plain.push(b);
+            }
+        }
+        plain.push((r & (r >> 3) & 15) as% u8);
+    }
+    let z = deflate.zlib_compress(plain.as_slice());
+    let n = plain.len();
+    debug.assert(z.len() > 8192, "long enough for paired literals");
+    debug.assert(inflate.zlib_decompress(z.as_slice()).unwrap().as_slice().eq(plain.as_slice()), "whole stream");
+
+    let mut limit = n - 400;
+    while limit < n {
+        debug.assert(inflate.zlib_decompress_with_limit(z.as_slice(), limit).is_err(), "limit below the size");
+        limit = limit + 1;
+    }
+    debug.assert(inflate.zlib_decompress_with_limit(z.as_slice(), n).is_ok(), "limit at the size");
+
+    let mut had = n;
+    for cut in 5..200usize {
+        let out = inflate.zlib_decompress_partial_with_limit(&z[0..z.len() - cut], n).unwrap();
+        debug.assert(out.len() <= had && out.as_slice().eq(&plain[0..out.len()]), "cut stream gives a prefix");
+        had = out.len();
+    }
+    debug.assert(had > n / 2, "only the end is lost");
+}

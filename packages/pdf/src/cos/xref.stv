@@ -1,0 +1,1540 @@
+// PDF 1.7 header, startxref, classic xref tables, and 1.5+ cross-reference streams.
+
+import chars;
+import cos.lexer;
+import cos.parser;
+import cos.types;
+import error;
+import filter.pipeline;
+import filter.predictor;
+import flate.deflate;
+import std.debug;
+import std.idx;
+import std.map;
+import std.mem;
+import std.string;
+import std.vec;
+
+pub enum XrefEntry {
+    Free,
+    Uncompressed {
+        offset: usize,
+        gen: u16,
+    },
+    Compressed {
+        objstm_num: u32,
+        index: u32,
+    },
+}
+
+impl Copy for XrefEntry {}
+
+pub const DENSE_XREF_LIMIT: usize = 524_288;
+
+pub struct XrefTable {
+    dense_kinds: vec.Vec<u8>,
+    dense_field1: vec.Vec<usize>,
+    dense_field2: vec.Vec<u32>,
+    sparse: map.HashMap<u32, XrefEntry>,
+    dense_count: usize,
+    pub trailer_dict: vec.Vec<types.DictEntry>,
+    pub size: u32,
+    // Set when the table came from `rebuild_xref` (a full-file scan) instead of the file's own xref.
+    pub repaired: bool,
+    // Object streams and `/Type /Catalog` candidates found by the scan, in file order.
+    pub repair_objstms: vec.Vec<u32>,
+    pub repair_catalogs: vec.Vec<u32>,
+}
+
+impl XrefTable {
+    pub fn empty() -> XrefTable {
+        return XrefTable.{
+            dense_kinds: vec.Vec::<u8>.new(),
+            dense_field1: vec.Vec::<usize>.new(),
+            dense_field2: vec.Vec::<u32>.new(),
+            sparse: map.HashMap::<u32, XrefEntry>.new(),
+            dense_count: 0,
+            trailer_dict: vec.Vec::<types.DictEntry>.new(),
+            size: 0,
+            repaired: false,
+            repair_objstms: vec.Vec::<u32>.new(),
+            repair_catalogs: vec.Vec::<u32>.new(),
+        };
+    }
+
+    pub fn get(&self, num: u32) -> Option<XrefEntry> {
+        let idx = num as usize;
+        if idx < self.dense_kinds.len() {
+            let k = self.dense_kinds[idx];
+            if k == 0 {
+                return Option.None;
+            }
+            if k == 1 {
+                return Option.Some(XrefEntry.Free);
+            }
+            if k == 2 {
+                return Option.Some(XrefEntry.Uncompressed.{
+                    offset: self.dense_field1[idx],
+                    gen: self.dense_field2[idx] as% u16,
+                });
+            }
+            return Option.Some(XrefEntry.Compressed.{
+                objstm_num: self.dense_field1[idx] as% u32,
+                index: self.dense_field2[idx],
+            });
+        }
+        if self.sparse.is_empty() {
+            return Option.None;
+        }
+        return match self.sparse.get(&num) {
+            Option.Some(e) => Option.Some(*e),
+            Option.None => Option.None,
+        };
+    }
+
+    pub fn get_uncompressed_offset(&self, num: u32) -> Option<usize> {
+        let idx = num as usize;
+        if idx < self.dense_kinds.len() {
+            return if self.dense_kinds[idx] == 2
+                then Option.Some(self.dense_field1[idx])
+                else Option.None;
+        }
+        if self.sparse.is_empty() {
+            return Option.None;
+        }
+        return match self.sparse.get(&num) {
+            Option.Some(XrefEntry.Uncompressed.{ offset, gen: _ }) => Option.Some(*offset),
+            _ => Option.None,
+        };
+    }
+
+    pub fn contains(&self, num: u32) -> bool {
+        let idx = num as usize;
+        if idx < self.dense_kinds.len() {
+            return self.dense_kinds[idx] != 0;
+        }
+        if self.sparse.is_empty() {
+            return false;
+        }
+        return self.sparse.contains_key(&num);
+    }
+
+    pub fn len(&self) -> usize {
+        return self.dense_count + self.sparse.len();
+    }
+
+    pub fn is_empty(&self) -> bool {
+        return self.dense_count == 0 && self.sparse.is_empty();
+    }
+
+    pub fn ensure_dense_len(&mut self, needed: usize) {
+        let target = if needed <= DENSE_XREF_LIMIT then needed else DENSE_XREF_LIMIT;
+        let cur = self.dense_kinds.len();
+        if target <= cur {
+            return;
+        }
+        self.dense_kinds.resize(target, 0);
+        self.dense_field1.resize(target, 0);
+        self.dense_field2.resize(target, 0);
+    }
+
+    pub fn insert(&mut self, num: u32, entry: XrefEntry) {
+        let idx = num as usize;
+        if idx < DENSE_XREF_LIMIT {
+            if idx >= self.dense_kinds.len() {
+                self.ensure_dense_len(idx + 1);
+            }
+            if self.dense_kinds[idx] == 0 {
+                self.dense_count = self.dense_count + 1;
+            }
+            match entry {
+                XrefEntry.Free => {
+                    self.dense_kinds[idx] = 1;
+                    self.dense_field1[idx] = 0;
+                    self.dense_field2[idx] = 0;
+                }
+                XrefEntry.Uncompressed.{ offset, gen } => {
+                    self.dense_kinds[idx] = 2;
+                    self.dense_field1[idx] = offset;
+                    self.dense_field2[idx] = gen as u32;
+                }
+                XrefEntry.Compressed.{ objstm_num, index } => {
+                    self.dense_kinds[idx] = 3;
+                    self.dense_field1[idx] = objstm_num as usize;
+                    self.dense_field2[idx] = index;
+                }
+            }
+        } else {
+            let _ = self.sparse.insert(num, entry);
+        }
+    }
+
+    pub fn insert_if_absent(&mut self, num: u32, entry: XrefEntry) {
+        let idx = num as usize;
+        if idx < DENSE_XREF_LIMIT {
+            if idx < self.dense_kinds.len() && self.dense_kinds[idx] != 0 {
+                return;
+            }
+            self.insert(num, entry);
+        } else if !self.sparse.contains_key(&num) {
+            let _ = self.sparse.insert(num, entry);
+        }
+    }
+
+    pub fn remove(&mut self, num: u32) {
+        let idx = num as usize;
+        if idx < self.dense_kinds.len() {
+            if self.dense_kinds[idx] != 0 {
+                self.dense_kinds[idx] = 0;
+                self.dense_field1[idx] = 0;
+                self.dense_field2[idx] = 0;
+                self.dense_count = self.dense_count - 1;
+            }
+        } else if !self.sparse.is_empty() {
+            let _ = self.sparse.remove(&num);
+        }
+    }
+}
+
+// Trailing junk and NUL padding after `%%EOF` are common; look this far back for `startxref`.
+const STARTXREF_TAIL_WINDOW: usize = 65_536;
+// Mail and HTTP wrappers put junk before `%PDF`; tolerant readers look well past 1 KiB.
+const HEADER_SCAN_LIMIT: usize = 65_536;
+
+// Lenient header probe: `%PDF-x.y`, also `%PDFx.y` / `%PDF x.y`, anywhere in the first 64 KiB.
+// A `%PDF` marker without a readable version reports 1.7.
+pub fn find_header_lenient(src: &[u8]) -> Option<(u8, u8)> {
+    let limit = if src.len() < HEADER_SCAN_LIMIT then src.len() else HEADER_SCAN_LIMIT;
+    let pat = mem.str_bytes("%PDF");
+    let mut i: usize = 0;
+    while i + 4 <= limit {
+        let Option.Some(rel) = (&src[i..limit]).find_byte(chars.PERCENT) else {
+            return Option.None;
+        };
+        let p = i + rel;
+        if match_bytes_at(src, p, pat) {
+            let mut q = p + 4;
+            if q < src.len() && (src[q] == chars.MINUS || src[q] == chars.SPACE) {
+                q = q + 1;
+            }
+            if q + 3 <= src.len()
+                && chars.is_digit(src[q])
+                && src[q + 1] == chars.DOT
+                && chars.is_digit(src[q + 2]) {
+                return Option.Some((src[q] - chars.ZERO, src[q + 2] - chars.ZERO));
+            }
+            return Option.Some((1u8, 7u8));
+        }
+        i = p + 1;
+    }
+    return Option.None;
+}
+
+pub fn find_header_version(src: &[u8]) -> Result<(u8, u8), error.PdfError> {
+    let limit = if src.len() < 1024 then src.len() else 1024;
+    if limit < 8 {
+        return Result.Err(error.PdfError.InvalidHeader);
+    }
+    let mut i: usize = 0;
+    while i + 8 <= limit {
+        if src[i] == chars.PERCENT
+            && src[i + 1] == chars.UPPER_P
+            && src[i + 2] == chars.UPPER_D
+            && src[i + 3] == chars.UPPER_F
+            && src[i + 4] == chars.MINUS
+            && src[i + 6] == chars.DOT
+            && chars.is_digit(src[i + 5])
+            && chars.is_digit(src[i + 7]) {
+            return Result.Ok((src[i + 5] - chars.ZERO, src[i + 7] - chars.ZERO));
+        }
+        i = i + 1;
+    }
+    return Result.Err(error.PdfError.InvalidHeader);
+}
+
+fn match_bytes_at(src: &[u8], pos: usize, pat: &[u8]) -> bool {
+    return pos + pat.len() <= src.len() && (&src[pos..(pos + pat.len())]).eq(pat);
+}
+
+pub fn find_startxref(src: &[u8]) -> Result<usize, error.PdfError> {
+    let tail_window: usize = STARTXREF_TAIL_WINDOW;
+    let start_scan = if src.len() > tail_window then src.len() - tail_window else 0;
+    let pat = mem.str_bytes("startxref");
+    if src.len() < pat.len() {
+        return Result.Err(error.PdfError.InvalidXref);
+    }
+
+    let mut pos = src.len() - pat.len();
+    let mut found = false;
+    let mut found_pos: usize = 0;
+    loop {
+        if match_bytes_at(src, pos, pat) {
+            found = true;
+            found_pos = pos;
+            break;
+        }
+        if pos <= start_scan {
+            break;
+        }
+        pos = pos - 1;
+    }
+
+    if !found {
+        return Result.Err(error.PdfError.InvalidXref);
+    }
+
+    let mut p = found_pos + pat.len();
+    while p < src.len() && chars.is_whitespace(src[p]) {
+        p = p + 1;
+    }
+    if p >= src.len() || !chars.is_digit(src[p]) {
+        return Result.Err(error.PdfError.InvalidXref);
+    }
+
+    let mut val: u64 = 0;
+    while p < src.len() && chars.is_digit(src[p]) {
+        let d = (src[p] - chars.ZERO) as u64;
+        if val > 0x0FFF_FFFF_FFFF_FFFF {
+            return Result.Err(error.PdfError.InvalidXref);
+        }
+        val = val * 10 + d;
+        p = p + 1;
+    }
+    let Option.Some(off) = val as? usize else {
+        return Result.Err(error.PdfError.InvalidXref);
+    };
+    return Result.Ok(off);
+}
+
+pub fn find_last_startxref(bytes: &[u8]) -> Option<usize> {
+    return find_startxref(bytes).ok();
+}
+
+fn skip_ws(src: &[u8], pos_in: usize) -> usize {
+    let mut p = pos_in;
+    while p < src.len() && chars.is_whitespace(src[p]) {
+        p = p + 1;
+    }
+    return p;
+}
+
+fn parse_uint_at(src: &[u8], pos_in: usize) -> Result<(u64, usize), error.PdfError> {
+    let p0 = skip_ws(src, pos_in);
+    let mut p = p0;
+    if p >= src.len() || !chars.is_digit(src[p]) {
+        return Result.Err(error.PdfError.InvalidXref);
+    }
+    let mut val: u64 = 0;
+    while p < src.len() && chars.is_digit(src[p]) {
+        let d = (src[p] - chars.ZERO) as u64;
+        if val > 0x0FFF_FFFF_FFFF_FFFF {
+            return Result.Err(error.PdfError.InvalidXref);
+        }
+        val = val * 10 + d;
+        p = p + 1;
+    }
+    return Result.Ok((val, p));
+}
+
+fn record_max_next(max_next: &mut u32, num: u32) {
+    if num < 0xFFFF_FFFF && num + 1 > *max_next {
+        *max_next = num + 1;
+    }
+}
+
+fn try_parse_fixed_xref_entry(src: &[u8], p: usize) -> Option<(u64, u64, u8, usize)> {
+    if p + 18 > src.len() || src[p + 10] != chars.SPACE || src[p + 16] != chars.SPACE {
+        return Option.None;
+    }
+    let mut off: u64 = 0;
+    for i in 0..10usize {
+        let c = src[p + i];
+        if !chars.is_digit(c) {
+            return Option.None;
+        }
+        off = off * 10 + ((c - chars.ZERO) as u64);
+    }
+    let mut gen: u64 = 0;
+    for i in 11..16usize {
+        let c = src[p + i];
+        if !chars.is_digit(c) {
+            return Option.None;
+        }
+        gen = gen * 10 + ((c - chars.ZERO) as u64);
+    }
+    let kind_b = src[p + 17];
+    if kind_b != chars.LOWER_N && kind_b != chars.LOWER_F {
+        return Option.None;
+    }
+    if p + 20 <= src.len() {
+        let e0 = src[p + 18];
+        let e1 = src[p + 19];
+        if (e0 == chars.CR && e1 == chars.LF)
+            || (e0 == chars.SPACE && (e1 == chars.LF || e1 == chars.CR)) {
+            return Option.Some((off, gen, kind_b, p + 20));
+        }
+    }
+    return Option.Some((off, gen, kind_b, p + 18));
+}
+
+fn parse_classic_xref_and_trailer(
+    src: &[u8],
+    offset: usize,
+    store: &mut types.CosStore,
+    tbl: &mut XrefTable,
+    max_next: &mut u32,
+) -> Result<vec.Vec<types.DictEntry>, error.PdfError> {
+    let mut p = skip_ws(src, offset);
+    let xref_kw = mem.str_bytes("xref");
+    if !match_bytes_at(src, p, xref_kw) {
+        return Result.Err(error.PdfError.InvalidXref);
+    }
+    p = p + xref_kw.len();
+    p = skip_ws(src, p);
+
+    let trailer_kw = mem.str_bytes("trailer");
+    loop {
+        p = skip_ws(src, p);
+        if p >= src.len() {
+            return Result.Err(error.PdfError.UnexpectedEof);
+        }
+        if match_bytes_at(src, p, trailer_kw) {
+            let after_kw = p + trailer_kw.len();
+            if after_kw < src.len()
+                && (chars.is_whitespace(src[after_kw]) || src[after_kw] == chars.LT) {
+                p = after_kw;
+                break;
+            }
+        }
+        if !chars.is_digit(src[p]) {
+            return Result.Err(error.PdfError.InvalidXref);
+        }
+
+        let (start_u64, p1) = parse_uint_at(src, p)?;
+        let (count_u64, p2) = parse_uint_at(src, p1)?;
+        if start_u64 > 0xFFFF_FFFF || count_u64 > 0xFFFF_FFFF {
+            return Result.Err(error.PdfError.InvalidXref);
+        }
+        p = p2;
+        let start_num = start_u64 as% u32;
+        let Option.Some(count) = count_u64 as? usize else {
+            return Result.Err(error.PdfError.InvalidXref);
+        };
+        let Option.Some(start_idx) = start_u64 as? usize else {
+            return Result.Err(error.PdfError.InvalidXref);
+        };
+        let can_insert_direct = tbl.is_empty();
+        if (start_num as u64) + (count as u64) > 0x1_0000_0000 {
+            return Result.Err(error.PdfError.InvalidXref);
+        }
+        let is_sparse_high = start_idx > 4096 && count < start_idx / 8;
+        if !is_sparse_high
+            && count <= 2_000_000
+            && count <= (src.len() / 16) + 16
+            && start_idx <= DENSE_XREF_LIMIT
+            && count <= DENSE_XREF_LIMIT - start_idx {
+            tbl.ensure_dense_len(start_idx + count);
+        }
+
+        let mut idx_i: usize = 0;
+        if count > 0
+            && start_idx <= tbl.dense_kinds.len()
+            && count <= tbl.dense_kinds.len() - start_idx {
+            p = skip_ws(src, p);
+            let src_len = src.len();
+            let mut direct_added: usize = 0;
+            let zero_v = u8x16.splat(48);
+            let nine_v = u8x16.splat(9);
+            while idx_i < count && p + 20 <= src_len {
+                // `oooooooooo ggggg k<eol>`: lanes 0..=9 and 11..=15 digits, lane 10 a space,
+                // checked with one vector compare.
+                let dv = u8x16.load(src, p) -% zero_v;
+                let digit_bits = (dv <= nine_v).to_bits() as u32;
+                let e0 = src[p + 18];
+                let e1 = src[p + 19];
+                let kb = src[p + 17];
+                let eol_ok = ((e0 == 13) & (e1 == 10)) | ((e0 == 32) & ((e1 == 10) | (e1 == 13)));
+                let good = ((digit_bits & 0xFBFF) == 0xFBFF)
+                    & (src[p + 10] == 32)
+                    & (src[p + 16] == 32)
+                    & eol_ok
+                    & ((kb == 110) | (kb == 102));
+                if !good {
+                    break;
+                }
+
+                let d0 = src[p] -% 48;
+                let d1 = src[p + 1] -% 48;
+                let d2 = src[p + 2] -% 48;
+                let d3 = src[p + 3] -% 48;
+                let d4 = src[p + 4] -% 48;
+                let d5 = src[p + 5] -% 48;
+                let d6 = src[p + 6] -% 48;
+                let d7 = src[p + 7] -% 48;
+                let d8 = src[p + 8] -% 48;
+                let d9 = src[p + 9] -% 48;
+                let g0 = src[p + 11] -% 48;
+                let g1 = src[p + 12] -% 48;
+                let g2 = src[p + 13] -% 48;
+                let g3 = src[p + 14] -% 48;
+                let g4 = src[p + 15] -% 48;
+
+                let hi = (d0 as u32) * 10_000
+                    + (d1 as u32) * 1_000
+                    + (d2 as u32) * 100
+                    + (d3 as u32) * 10
+                    + (d4 as u32);
+                let lo = (d5 as u32) * 10_000
+                    + (d6 as u32) * 1_000
+                    + (d7 as u32) * 100
+                    + (d8 as u32) * 10
+                    + (d9 as u32);
+                let off_u64 = (hi as u64) * 100_000 + (lo as u64);
+                let gen_u32 = (g0 as u32) * 10_000
+                    + (g1 as u32) * 1_000
+                    + (g2 as u32) * 100
+                    + (g3 as u32) * 10
+                    + (g4 as u32);
+                let gen_clamped = (gen_u32 as| u16) as u32;
+
+                let idx = start_idx + idx_i;
+                let in_use = kb == 110;
+                let new_kind: u8 = in_use.select(2u8, 1u8);
+                let new_f1: usize = in_use.select(off_u64 as% usize, 0usize);
+                let new_f2: u32 = in_use.select(gen_clamped, 0u32);
+                if can_insert_direct {
+                    tbl.dense_kinds[idx] = new_kind;
+                    tbl.dense_field1[idx] = new_f1;
+                    tbl.dense_field2[idx] = new_f2;
+                } else if tbl.dense_kinds[idx] == 0 {
+                    direct_added = direct_added + 1;
+                    tbl.dense_kinds[idx] = new_kind;
+                    tbl.dense_field1[idx] = new_f1;
+                    tbl.dense_field2[idx] = new_f2;
+                }
+
+                p = p + 20;
+                idx_i = idx_i + 1;
+            }
+            if idx_i > 0 {
+                tbl.dense_count = tbl.dense_count + (if can_insert_direct then idx_i else direct_added);
+                record_max_next(max_next, start_num +% ((idx_i - 1) as% u32));
+            }
+        }
+
+        for rem_i in idx_i..count {
+            p = skip_ws(src, p);
+            let mut off_u64: u64 = 0;
+            let mut gen_u64: u64 = 0;
+            let mut kind_b: u8 = 0;
+            match try_parse_fixed_xref_entry(src, p) {
+                Option.Some((o, g, kb, np)) => {
+                    off_u64 = o;
+                    gen_u64 = g;
+                    kind_b = kb;
+                    p = np;
+                }
+                Option.None => {
+                    let (o, pa) = parse_uint_at(src, p)?;
+                    let (g, pb) = parse_uint_at(src, pa)?;
+                    let pc = skip_ws(src, pb);
+                    if pc >= src.len() {
+                        return Result.Err(error.PdfError.UnexpectedEof);
+                    }
+                    off_u64 = o;
+                    gen_u64 = g;
+                    kind_b = src[pc];
+                    p = pc + 1;
+                }
+            }
+            let obj_num = start_num +% (rem_i as% u32);
+            let mut entry = XrefEntry.Free;
+            if kind_b == chars.LOWER_N {
+                let Option.Some(off_usize) = off_u64 as? usize else {
+                    return Result.Err(error.PdfError.InvalidXref);
+                };
+                entry = XrefEntry.Uncompressed.{ offset: off_usize, gen: gen_u64 as| u16 };
+            } else if kind_b == chars.LOWER_F {
+                entry = XrefEntry.Free;
+            } else {
+                return Result.Err(error.PdfError.InvalidXref);
+            }
+            record_max_next(max_next, obj_num);
+            if can_insert_direct {
+                tbl.insert(obj_num, entry);
+            } else {
+                tbl.insert_if_absent(obj_num, entry);
+            }
+        }
+    }
+
+    let mut lex = lexer.at(src, p);
+    let trailer_id = parser.parse_object(&mut lex, store, 0)?;
+    return match store.get(trailer_id) {
+        types.CosObj.Dict(d) => Result.Ok(types.clone_dict_entries(d.as_slice())),
+        _ => Result.Err(error.PdfError.InvalidXref),
+    };
+}
+
+fn read_be_uint(data: &[u8], pos: usize, width: usize) -> u64 {
+    let mut v: u64 = 0;
+    for i in 0..width {
+        v = (v << 8) | (data[pos + i] as u64);
+    }
+    return v;
+}
+
+fn dict_int(store: &types.CosStore, dict: &[types.DictEntry], key: &str) -> Option<i64> {
+    let id = types.entries_get(dict, key)?;
+    return match store.get(id) {
+        types.CosObj.Int(n) => Option.Some(*n),
+        _ => Option.None,
+    };
+}
+
+fn dict_name_eq(store: &types.CosStore, dict: &[types.DictEntry], key: &str, expected: &str) -> bool {
+    let mut id = idx.Id::<types.ObjSlot>.none();
+    match types.entries_get(dict, key) {
+        Option.Some(v) => { id = v; }
+        Option.None => { return false; }
+    }
+    return match store.get(id) {
+        types.CosObj.Name(s) => s.as_str().eq(expected),
+        _ => false,
+    };
+}
+
+fn parse_xref_stream(
+    src: &[u8],
+    offset: usize,
+    store: &mut types.CosStore,
+    tbl: &mut XrefTable,
+    max_next: &mut u32,
+) -> Result<vec.Vec<types.DictEntry>, error.PdfError> {
+    let (_, obj_id) = parser.parse_indirect_object(src, offset, store)?;
+    let mut dict = vec.Vec::<types.DictEntry>.new();
+    let mut w0: usize = 0;
+    let mut w1: usize = 0;
+    let mut w2: usize = 0;
+    let mut row_len: usize = 0;
+    let mut ranges = vec.Vec::<(u32, usize)>.new();
+    let mut decoded = vec.Vec::<u8>.new();
+
+    match store.get(obj_id) {
+        types.CosObj.Stream(st) => {
+            let dict_sl = st.dict.as_slice();
+            if !dict_name_eq(store, dict_sl, "Type", "XRef") {
+                return Result.Err(error.PdfError.InvalidXref);
+            }
+
+            let size_i64 = dict_int(store, dict_sl, "Size").ok_or(error.PdfError.InvalidXref)?;
+            if size_i64 < 0 || size_i64 > 0xFFFF_FFFF {
+                return Result.Err(error.PdfError.InvalidXref);
+            }
+
+            match types.entries_get(dict_sl, "W") {
+                Option.Some(w_id) => {
+                    match store.get(w_id) {
+                        types.CosObj.Array(arr) => {
+                            if arr.len() != 3 {
+                                return Result.Err(error.PdfError.InvalidXref);
+                            }
+                            for wi in 0usize..3 {
+                                let mut wv: i64 = -1;
+                                match store.get(arr[wi]) {
+                                    types.CosObj.Int(n) => { wv = *n; }
+                                    _ => { return Result.Err(error.PdfError.InvalidXref); }
+                                }
+                                if wv < 0 || wv > 8 {
+                                    return Result.Err(error.PdfError.InvalidXref);
+                                }
+                                if wi == 0 {
+                                    w0 = wv as% usize;
+                                } else if wi == 1 {
+                                    w1 = wv as% usize;
+                                } else {
+                                    w2 = wv as% usize;
+                                }
+                            }
+                        }
+                        _ => {
+                            return Result.Err(error.PdfError.InvalidXref);
+                        }
+                    }
+                }
+                Option.None => {
+                    return Result.Err(error.PdfError.InvalidXref);
+                }
+            }
+
+            row_len = w0 + w1 + w2;
+            if row_len == 0 {
+                return Result.Err(error.PdfError.InvalidXref);
+            }
+
+            match types.entries_get(dict_sl, "Index") {
+                Option.Some(idx_id) => {
+                    match store.get(idx_id) {
+                        types.CosObj.Array(arr) => {
+                            if arr.len() % 2 != 0 {
+                                return Result.Err(error.PdfError.InvalidXref);
+                            }
+                            let mut k: usize = 0;
+                            while k < arr.len() {
+                                let mut s_v: i64 = -1;
+                                match store.get(arr[k]) {
+                                    types.CosObj.Int(n) => { s_v = *n; }
+                                    _ => { return Result.Err(error.PdfError.InvalidXref); }
+                                }
+                                let mut c_v: i64 = -1;
+                                match store.get(arr[k + 1]) {
+                                    types.CosObj.Int(n) => { c_v = *n; }
+                                    _ => { return Result.Err(error.PdfError.InvalidXref); }
+                                }
+                                if s_v < 0 || s_v > 0xFFFF_FFFF || c_v < 0 || c_v > 0xFFFF_FFFF {
+                                    return Result.Err(error.PdfError.InvalidXref);
+                                }
+                                let Option.Some(c_u) = c_v as? usize else {
+                                    return Result.Err(error.PdfError.InvalidXref);
+                                };
+                                ranges.push((s_v as% u32, c_u));
+                                k = k + 2;
+                            }
+                        }
+                        _ => {
+                            return Result.Err(error.PdfError.InvalidXref);
+                        }
+                    }
+                }
+                Option.None => {
+                    let Option.Some(sz_u) = size_i64 as? usize else {
+                        return Result.Err(error.PdfError.InvalidXref);
+                    };
+                    ranges.push((0, sz_u));
+                }
+            }
+
+            decoded = pipeline.decode_stream_filters(st.data.as_slice(), store, dict_sl)?;
+            dict = types.clone_dict_entries(dict_sl);
+        }
+        _ => {
+            return Result.Err(error.PdfError.InvalidXref);
+        }
+    }
+
+    let data = decoded.as_slice();
+    let max_rows = data.len() / row_len;
+    let mut total_count: usize = 0;
+    for range in &ranges {
+        let (_, rc) = *range;
+        if rc > max_rows - total_count {
+            return Result.Err(error.PdfError.InvalidXref);
+        }
+        total_count = total_count + rc;
+    }
+    let can_insert_direct = tbl.is_empty() && ranges.len() == 1;
+    let mut max_dense_need: usize = 0;
+    for range in &ranges {
+        let (sn, rc) = *range;
+        if (sn as u64) + (rc as u64) > 0x1_0000_0000 {
+            return Result.Err(error.PdfError.InvalidXref);
+        }
+        let sn_idx = sn as usize;
+        let is_sparse_high = sn_idx > 4096 && rc < sn_idx / 8;
+        if !is_sparse_high && sn_idx <= DENSE_XREF_LIMIT && rc <= DENSE_XREF_LIMIT - sn_idx {
+            let end_num = sn_idx + rc;
+            if end_num > max_dense_need {
+                max_dense_need = end_num;
+            }
+        }
+    }
+    if max_dense_need > 0 {
+        tbl.ensure_dense_len(max_dense_need);
+    }
+    let mut pos: usize = 0;
+
+    for range in &ranges {
+        let (start_num, count) = *range;
+        let start_idx = start_num as usize;
+        if count > 0
+            && start_idx <= tbl.dense_kinds.len()
+            && count <= tbl.dense_kinds.len() - start_idx {
+            if count > (data.len() - pos) / row_len {
+                return Result.Err(error.PdfError.InvalidXref);
+            }
+            let mut added: usize = 0;
+            let mut last_written_obj: u32 = 0;
+            let mut any_written = false;
+            for i in 0..count {
+                let f0 = if w0 == 0 then 1 else read_be_uint(data, pos, w0);
+                let f1 = if w1 == 0 then 0 else read_be_uint(data, pos + w0, w1);
+                let f2 = if w2 == 0 then 0 else read_be_uint(data, pos + w0 + w1, w2);
+                pos = pos + row_len;
+
+                let idx = start_idx + i;
+                if f0 == 0 {
+                    if can_insert_direct || tbl.dense_kinds[idx] == 0 {
+                        added = added + 1;
+                        tbl.dense_kinds[idx] = 1;
+                        tbl.dense_field1[idx] = 0;
+                        tbl.dense_field2[idx] = 0;
+                    }
+                    last_written_obj = start_num +% (i as% u32);
+                    any_written = true;
+                } else if f0 == 1 {
+                    if can_insert_direct || tbl.dense_kinds[idx] == 0 {
+                        added = added + 1;
+                        tbl.dense_kinds[idx] = 2;
+                        tbl.dense_field1[idx] = f1 as% usize;
+                        tbl.dense_field2[idx] = (f2 as| u16) as u32;
+                    }
+                    last_written_obj = start_num +% (i as% u32);
+                    any_written = true;
+                } else if f0 == 2 {
+                    let Option.Some(stm_num) = f1 as? u32 else {
+                        return Result.Err(error.PdfError.InvalidXref);
+                    };
+                    let Option.Some(stm_idx) = f2 as? u32 else {
+                        return Result.Err(error.PdfError.InvalidXref);
+                    };
+                    if can_insert_direct || tbl.dense_kinds[idx] == 0 {
+                        added = added + 1;
+                        tbl.dense_kinds[idx] = 3;
+                        tbl.dense_field1[idx] = stm_num as usize;
+                        tbl.dense_field2[idx] = stm_idx;
+                    }
+                    last_written_obj = start_num +% (i as% u32);
+                    any_written = true;
+                }
+            }
+            if added > 0 {
+                tbl.dense_count = tbl.dense_count + added;
+            }
+            if any_written {
+                record_max_next(max_next, last_written_obj);
+            }
+            continue;
+        }
+        for i in 0..count {
+            if pos + row_len > data.len() {
+                return Result.Err(error.PdfError.InvalidXref);
+            }
+            let f0 = if w0 == 0 then 1 else read_be_uint(data, pos, w0);
+            let f1 = if w1 == 0 then 0 else read_be_uint(data, pos + w0, w1);
+            let f2 = if w2 == 0 then 0 else read_be_uint(data, pos + w0 + w1, w2);
+            pos = pos + row_len;
+
+            let obj_num = start_num +% (i as% u32);
+            let mut entry = XrefEntry.Free;
+            let mut has_entry = false;
+            if f0 == 0 {
+                entry = XrefEntry.Free;
+                has_entry = true;
+            } else if f0 == 1 {
+                let Option.Some(off_usize) = f1 as? usize else {
+                    return Result.Err(error.PdfError.InvalidXref);
+                };
+                entry = XrefEntry.Uncompressed.{ offset: off_usize, gen: f2 as| u16 };
+                has_entry = true;
+            } else if f0 == 2 {
+                let Option.Some(stm_num) = f1 as? u32 else {
+                    return Result.Err(error.PdfError.InvalidXref);
+                };
+                let Option.Some(stm_idx) = f2 as? u32 else {
+                    return Result.Err(error.PdfError.InvalidXref);
+                };
+                entry = XrefEntry.Compressed.{ objstm_num: stm_num, index: stm_idx };
+                has_entry = true;
+            }
+            if has_entry {
+                record_max_next(max_next, obj_num);
+                if can_insert_direct {
+                    tbl.insert(obj_num, entry);
+                } else {
+                    tbl.insert_if_absent(obj_num, entry);
+                }
+            }
+        }
+    }
+
+    return Result.Ok(dict);
+}
+
+pub fn load_xref(src: &[u8], store: &mut types.CosStore) -> Result<XrefTable, error.PdfError> {
+    let first_offset = find_startxref(src)?;
+    let mut tbl = XrefTable.empty();
+    let mut max_next: u32 = 0;
+    let mut visited = vec.Vec::<usize>.new();
+    let mut main_trailer = vec.Vec::<types.DictEntry>.new();
+    let mut have_trailer = false;
+
+    let mut cur_offset = first_offset;
+    let mut steps: usize = 0;
+    loop {
+        if steps >= 64 {
+            return Result.Err(error.PdfError.InvalidXref);
+        }
+        steps = steps + 1;
+        if cur_offset >= src.len() || visited.as_slice().find(cur_offset).is_some() {
+            return Result.Err(error.PdfError.InvalidXref);
+        }
+        visited.push(cur_offset);
+
+        let p = skip_ws(src, cur_offset);
+        if p >= src.len() {
+            return Result.Err(error.PdfError.InvalidXref);
+        }
+
+        let mut trailer = vec.Vec::<types.DictEntry>.new();
+        if match_bytes_at(src, p, mem.str_bytes("xref")) {
+            let tr = parse_classic_xref_and_trailer(src, p, store, &mut tbl, &mut max_next)?;
+            match dict_int(store, tr.as_slice(), "XRefStm") {
+                Option.Some(stm_off_i64) => {
+                    if stm_off_i64 >= 0 {
+                        match stm_off_i64 as? usize {
+                            Option.Some(stm_off) => {
+                                if stm_off < src.len() && visited.as_slice().find(stm_off).is_none() {
+                                    visited.push(stm_off);
+                                    let _ = parse_xref_stream(src, stm_off, store, &mut tbl, &mut max_next)?;
+                                }
+                            }
+                            Option.None => {}
+                        }
+                    }
+                }
+                Option.None => {}
+            }
+            trailer = tr;
+        } else {
+            trailer = parse_xref_stream(src, p, store, &mut tbl, &mut max_next)?;
+        }
+
+        if !have_trailer {
+            main_trailer = types.clone_dict_entries(trailer.as_slice());
+            have_trailer = true;
+        }
+
+        match dict_int(store, trailer.as_slice(), "Prev") {
+            Option.Some(prev_i64) => {
+                if prev_i64 < 0 {
+                    return Result.Err(error.PdfError.InvalidXref);
+                }
+                let Option.Some(prev_u) = prev_i64 as? usize else {
+                    return Result.Err(error.PdfError.InvalidXref);
+                };
+                cur_offset = prev_u;
+            }
+            Option.None => {
+                break;
+            }
+        }
+    }
+
+    let trailer_size = match dict_int(store, main_trailer.as_slice(), "Size") {
+        Option.Some(s) => if s >= 0 && s <= 0xFFFF_FFFF then s as% u32 else 0,
+        Option.None => tbl.len() as% u32,
+    };
+    let size_val = if max_next > trailer_size then max_next else trailer_size;
+
+    tbl.trailer_dict = main_trailer;
+    tbl.size = size_val;
+    return Result.Ok(tbl);
+}
+
+// True when `off` holds `<num> <gen> obj` (leading whitespace allowed).
+fn obj_header_matches(src: &[u8], off: usize, num: u32) -> bool {
+    let n = src.len();
+    let mut p = skip_ws(src, off);
+    let d0 = p;
+    let mut v: u64 = 0;
+    while p < n && chars.is_digit(src[p]) {
+        if p - d0 >= 10 {
+            return false;
+        }
+        v = v * 10 + ((src[p] - chars.ZERO) as u64);
+        p = p + 1;
+    }
+    if p == d0 || v != (num as u64) {
+        return false;
+    }
+    let s1 = p;
+    p = skip_ws(src, p);
+    if p == s1 {
+        return false;
+    }
+    let g0 = p;
+    while p < n && chars.is_digit(src[p]) {
+        p = p + 1;
+    }
+    if p == g0 {
+        return false;
+    }
+    p = skip_ws(src, p);
+    return match_bytes_at(src, p, mem.str_bytes("obj")) && (p + 3 == n || chars.is_ws_or_delim(src[p + 3]));
+}
+
+// Most xref damage is systematic (CRLF rewrites, bytes inserted before the header, offsets off by
+// N), so an evenly spaced sample finds it; a lone bad entry is caught when the object is loaded.
+const OFFSET_SAMPLE_LIMIT: usize = 256;
+
+// Sanity check of the in-use uncompressed entries: does the offset hold `<num> <gen> obj`?
+// Checks at most `OFFSET_SAMPLE_LIMIT` dense entries (one per stride) plus every sparse entry.
+pub fn has_bad_offsets(src: &[u8], tbl: &XrefTable) -> bool {
+    let len = tbl.dense_kinds.len();
+    let stride = if len > OFFSET_SAMPLE_LIMIT then len / OFFSET_SAMPLE_LIMIT else 1;
+    let mut idx: usize = 0;
+    while idx < len {
+        let end = if len - idx > stride then idx + stride else len;
+        let mut j = idx;
+        while j < end {
+            if tbl.dense_kinds[j] == 2 {
+                if !obj_header_matches(src, tbl.dense_field1[j], j as% u32) {
+                    return true;
+                }
+                break;
+            }
+            j = j + 1;
+        }
+        idx = end;
+    }
+    let mut bad = false;
+    tbl.sparse.for_each(fn(k: &u32, e: &XrefEntry) {
+        match *e {
+            XrefEntry.Uncompressed.{ offset, gen: _ } => {
+                if !obj_header_matches(src, offset, *k) {
+                    bad = true;
+                }
+            }
+            _ => {}
+        }
+    });
+    return bad;
+}
+
+// Object numbers whose entry is `Compressed` (`compressed`) or `Uncompressed`, dense part ascending.
+fn entry_nums(tbl: &XrefTable, compressed: bool) -> vec.Vec<u32> {
+    let kind: u8 = if compressed then 3 else 2;
+    let mut out = vec.Vec::<u32>.new();
+    for idx in 0..tbl.dense_kinds.len() {
+        if tbl.dense_kinds[idx] == kind {
+            out.push(idx as% u32);
+        }
+    }
+    tbl.sparse.for_each(fn(k: &u32, e: &XrefEntry) {
+        match *e {
+            XrefEntry.Compressed.{ objstm_num: _, index: _ } => {
+                if compressed {
+                    out.push(*k);
+                }
+            }
+            XrefEntry.Uncompressed.{ offset: _, gen: _ } => {
+                if !compressed {
+                    out.push(*k);
+                }
+            }
+            XrefEntry.Free => {}
+        }
+    });
+    return out;
+}
+
+pub fn compressed_nums(tbl: &XrefTable) -> vec.Vec<u32> {
+    return entry_nums(tbl, true);
+}
+
+pub fn uncompressed_nums(tbl: &XrefTable) -> vec.Vec<u32> {
+    return entry_nums(tbl, false);
+}
+
+fn find_bytes_from(src: &[u8], pos0: usize, pat: &[u8]) -> Option<usize> {
+    if pos0 >= src.len() {
+        return Option.None;
+    }
+    let rel = (&src[pos0..src.len()]).find_slice(pat)?;
+    return Option.Some(pos0 + rel);
+}
+
+fn digits_value(src: &[u8], start: usize, end: usize) -> u64 {
+    let mut v: u64 = 0;
+    for i in start..end {
+        v = v * 10 + ((src[i] - chars.ZERO) as u64);
+    }
+    return v;
+}
+
+// `kw` is the position of an `obj` keyword. Walks back over `<num> <gen> ` and returns
+// (offset of `<num>`, num, gen) when the bytes form a plausible indirect object header.
+fn obj_start_before(src: &[u8], kw: usize) -> Option<(usize, u32, u16)> {
+    let mut p = kw;
+    while p > 0 && chars.is_whitespace(src[p - 1]) {
+        p = p - 1;
+    }
+    let g_end = p;
+    while p > 0 && chars.is_digit(src[p - 1]) && g_end - p < 5 {
+        p = p - 1;
+    }
+    if p == g_end || (p > 0 && chars.is_digit(src[p - 1])) {
+        return Option.None;
+    }
+    let g_start = p;
+    while p > 0 && chars.is_whitespace(src[p - 1]) {
+        p = p - 1;
+    }
+    if p == g_start {
+        return Option.None;
+    }
+    let n_end = p;
+    while p > 0 && chars.is_digit(src[p - 1]) && n_end - p < 10 {
+        p = p - 1;
+    }
+    if p == n_end {
+        return Option.None;
+    }
+    if p > 0 {
+        let b = src[p - 1];
+        if chars.is_digit(b) {
+            return Option.None;
+        }
+        // `endobj1 0 obj` and `endstream2 0 obj` (missing newline) are seen in the wild.
+        if !chars.is_ws_or_delim(b)
+            && !(p >= 6 && match_bytes_at(src, p - 6, mem.str_bytes("endobj")))
+            && !(p >= 9 && match_bytes_at(src, p - 9, mem.str_bytes("endstream"))) {
+            return Option.None;
+        }
+    }
+    let num = digits_value(src, p, n_end);
+    let gen = digits_value(src, g_start, g_end);
+    if num == 0 || num > 0xFFFF_FFFE || gen > 0xFFFF {
+        return Option.None;
+    }
+    return Option.Some((p, num as% u32, gen as% u16));
+}
+
+// Byte range after `obj` that belongs to this object's dictionary: up to `stream`, `endobj`,
+// or 4 KiB, whichever comes first.
+fn object_head_end(src: &[u8], pos0: usize) -> usize {
+    let cap = if src.len() - pos0 > 4096 then pos0 + 4096 else src.len();
+    let head = &src[pos0..cap];
+    let mut end = cap;
+    match find_bytes_from(head, 0, mem.str_bytes("endobj")) {
+        Option.Some(e) => {
+            if pos0 + e < end {
+                end = pos0 + e;
+            }
+        }
+        Option.None => {}
+    }
+    match find_bytes_from(head, 0, mem.str_bytes("stream")) {
+        Option.Some(e) => {
+            if pos0 + e < end {
+                end = pos0 + e;
+            }
+        }
+        Option.None => {}
+    }
+    return end;
+}
+
+fn contains_name(src: &[u8], start: usize, end: usize, name: &str) -> bool {
+    let pat = mem.str_bytes(name);
+    let Option.Some(p) = find_bytes_from(&src[start..end], 0, pat) else {
+        return false;
+    };
+    let after = start + p + pat.len();
+    return after >= end || chars.is_ws_or_delim(src[after]);
+}
+
+const TRAILER_KEYS: [&str; 4] = ["Root", "Info", "Encrypt", "ID"];
+
+// Copy the document-level trailer keys of `dict` over `into` (later trailers win).
+fn merge_trailer_keys(into: &mut vec.Vec<types.DictEntry>, dict: &[types.DictEntry]) {
+    for k in 0..TRAILER_KEYS.len() {
+        let key = TRAILER_KEYS[k];
+        match types.entries_get(dict, key) {
+            Option.Some(v) => { types.entries_set(into, key, v); }
+            Option.None => {}
+        }
+    }
+}
+
+// Rebuild the cross-reference table by scanning the whole file, the way tolerant readers repair
+// damaged PDFs: every `<num> <gen> obj` header becomes an uncompressed entry (a later definition of
+// the same number wins, matching incremental-update semantics), stream payloads are skipped up to
+// `endstream`, and `trailer` dictionaries plus `/Type /XRef` stream dictionaries supply
+// `/Root`, `/Info`, `/Encrypt` and `/ID`. Objects inside object streams are added later by the
+// document (see `PdfDocument.index_repaired_objstms`), because encrypted object streams must be
+// decrypted first. With `prior`, its trailer keys and compressed entries fill what the scan lacks.
+pub fn rebuild_xref(
+    src: &[u8],
+    store: &mut types.CosStore,
+    prior: Option<&XrefTable>,
+) -> Result<XrefTable, error.PdfError> {
+    let mut tbl = XrefTable.empty();
+    let mut max_next: u32 = 0;
+    let mut scanned_trailer = vec.Vec::<types.DictEntry>.new();
+    let mut xref_stms = vec.Vec::<u32>.new();
+    let mut found: usize = 0;
+    let n = src.len();
+    let obj_kw = mem.str_bytes("obj");
+    let stream_kw = mem.str_bytes("stream");
+    let endstream_kw = mem.str_bytes("endstream");
+    let trailer_kw = mem.str_bytes("trailer");
+    let mut i: usize = 0;
+    while i < n {
+        let c = src[i];
+        if c == 0x6F && match_bytes_at(src, i, obj_kw) && (i + 3 == n || chars.is_ws_or_delim(src[i + 3])) {
+            match obj_start_before(src, i) {
+                Option.Some((start, num, gen)) => {
+                    tbl.insert(num, XrefEntry.Uncompressed.{ offset: start, gen: gen });
+                    record_max_next(&mut max_next, num);
+                    found = found + 1;
+                    let head_end = object_head_end(src, i + 3);
+                    if contains_name(src, i + 3, head_end, "/ObjStm") {
+                        tbl.repair_objstms.push(num);
+                    } else if contains_name(src, i + 3, head_end, "/XRef") {
+                        xref_stms.push(num);
+                    } else if contains_name(src, i + 3, head_end, "/Catalog") {
+                        tbl.repair_catalogs.push(num);
+                    }
+                }
+                Option.None => {}
+            }
+            i = i + 3;
+            continue;
+        }
+        if c == 0x73
+            && match_bytes_at(src, i, stream_kw)
+            && i > 0
+            && (chars.is_whitespace(src[i - 1]) || src[i - 1] == chars.GT)
+            && i + 6 < n
+            && (src[i + 6] == chars.LF || src[i + 6] == chars.CR) {
+            // Skip the payload so `N G obj` look-alikes inside binary data are not indexed.
+            match find_bytes_from(src, i + 6, endstream_kw) {
+                Option.Some(e) => {
+                    i = e + endstream_kw.len();
+                    continue;
+                }
+                Option.None => {
+                    break;
+                }
+            }
+        }
+        if c == 0x74 && match_bytes_at(src, i, trailer_kw) {
+            let mut lex = lexer.at(src, i + trailer_kw.len());
+            match parser.parse_object(&mut lex, store, 0) {
+                Result.Ok(id) => {
+                    match store.get(id) {
+                        types.CosObj.Dict(d) => {
+                            let entries = types.clone_dict_entries(d.as_slice());
+                            merge_trailer_keys(&mut scanned_trailer, entries.as_slice());
+                        }
+                        _ => {}
+                    }
+                }
+                Result.Err(_) => {}
+            }
+            i = i + trailer_kw.len();
+            continue;
+        }
+        i = i + 1;
+    }
+    if found == 0 {
+        return Result.Err(error.PdfError.InvalidXref);
+    }
+
+    // Cross-reference stream dictionaries double as trailers. Apply them in file order, but only
+    // where no classic `trailer` set the key (hybrid files carry both).
+    let mut xs_trailer = vec.Vec::<types.DictEntry>.new();
+    for k in 0..xref_stms.len() {
+        let Option.Some(off) = tbl.get_uncompressed_offset(xref_stms[k]) else {
+            continue;
+        };
+        match parser.parse_indirect_object_ref_stream(src, off, store) {
+            Result.Ok((_, id)) => {
+                match store.get(id) {
+                    types.CosObj.Stream(st) => {
+                        if dict_name_eq(store, st.dict.as_slice(), "Type", "XRef") {
+                            let entries = types.clone_dict_entries(st.dict.as_slice());
+                            merge_trailer_keys(&mut xs_trailer, entries.as_slice());
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Result.Err(_) => {}
+        }
+    }
+    let mut trailer = xs_trailer;
+    merge_trailer_keys(&mut trailer, scanned_trailer.as_slice());
+
+    match prior {
+        Option.Some(p) => {
+            // The file's own entries stay authoritative wherever their offset checks out (the scan
+            // can be fooled by a mislabeled or duplicated `N G obj`); a bad entry the scan has no
+            // replacement for is kept as a best effort.
+            let unc = entry_nums(p, false);
+            for k in 0..unc.len() {
+                let num = unc[k];
+                let Option.Some(off) = p.get_uncompressed_offset(num) else {
+                    continue;
+                };
+                if obj_header_matches(src, off, num) || !tbl.contains(num) {
+                    match p.get(num) {
+                        Option.Some(e) => { tbl.insert(num, e); }
+                        Option.None => {}
+                    }
+                    record_max_next(&mut max_next, num);
+                }
+            }
+            merge_trailer_keys(&mut trailer, p.trailer_dict.as_slice());
+            let comp = compressed_nums(p);
+            for k in 0..comp.len() {
+                let num = comp[k];
+                match p.get(num) {
+                    Option.Some(e) => {
+                        tbl.insert_if_absent(num, e);
+                        record_max_next(&mut max_next, num);
+                    }
+                    Option.None => {}
+                }
+            }
+            if p.size > max_next {
+                max_next = p.size;
+            }
+        }
+        Option.None => {}
+    }
+
+    tbl.trailer_dict = trailer;
+    tbl.size = max_next;
+    tbl.repaired = true;
+    return Result.Ok(tbl);
+}
+
+test fn xref_classic_and_prev_update() {
+    let part1 = "%PDF-1.7\n1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n2 0 obj\n<< /Type /Pages /Count 0 /Kids [] >>\nendobj\n";
+    let off1: usize = 9;
+    let off2: usize = 58;
+    let mut doc = vec.Vec::<u8>.new();
+    doc.extend_from_slice(mem.str_bytes(part1));
+    let xref1_off = doc.len();
+    doc.extend_from_slice(mem.str_bytes("xref\n0 3\n0000000000 65535 f \n0000000009 00000 n \n0000000058 00000 n \n"));
+    doc.extend_from_slice(mem.str_bytes("trailer\n<< /Size 3 /Root 1 0 R >>\n"));
+
+    // Incremental update overriding object 2.
+    let off2_new = doc.len();
+    doc.extend_from_slice(mem.str_bytes("2 0 obj\n<< /Type /Pages /Count 1 /Kids [] >>\nendobj\n"));
+    let xref2_off = doc.len();
+    doc.extend_from_slice(mem.str_bytes("xref\n2 1\n"));
+    // Write 10-digit offset for off2_new.
+    let mut digits = [0x30u8; 10];
+    let mut v = off2_new;
+    let mut k: usize = 10;
+    while k > 0 {
+        k = k - 1;
+        digits[k] = 0x30 + ((v % 10) as% u8);
+        v = v / 10;
+    }
+    doc.extend_from_slice(&digits);
+    doc.extend_from_slice(mem.str_bytes(" 00000 n \n"));
+    doc.extend_from_slice(mem.str_bytes("trailer\n<< /Size 3 /Root 1 0 R /Prev "));
+    // append xref1_off decimal
+    let mut tmp = vec.Vec::<u8>.new();
+    let mut xv = xref1_off;
+    while xv > 0 {
+        tmp.push(0x30 + ((xv % 10) as% u8));
+        xv = xv / 10;
+    }
+    let mut ti = tmp.len();
+    while ti > 0 {
+        ti = ti - 1;
+        doc.push(tmp[ti]);
+    }
+    doc.extend_from_slice(mem.str_bytes(" >>\nstartxref\n"));
+    let mut tmp2 = vec.Vec::<u8>.new();
+    let mut xv2 = xref2_off;
+    while xv2 > 0 {
+        tmp2.push(0x30 + ((xv2 % 10) as% u8));
+        xv2 = xv2 / 10;
+    }
+    let mut ti2 = tmp2.len();
+    while ti2 > 0 {
+        ti2 = ti2 - 1;
+        doc.push(tmp2[ti2]);
+    }
+    doc.extend_from_slice(mem.str_bytes("\n%%EOF\n"));
+
+    let mut store = types.CosStore.new();
+    let tbl = load_xref(doc.as_slice(), &mut store).unwrap();
+    match tbl.get(1).unwrap() {
+        XrefEntry.Uncompressed.{ offset, gen } => {
+            debug.assert(offset == off1 && gen == 0, "obj 1 from prev");
+        }
+        _ => { debug.assert(false, "expected uncompressed obj 1"); }
+    }
+    match tbl.get(2).unwrap() {
+        XrefEntry.Uncompressed.{ offset, gen } => {
+            debug.assert(offset == off2_new && offset != off2 && gen == 0, "obj 2 overridden by newer xref");
+        }
+        _ => { debug.assert(false, "expected uncompressed obj 2"); }
+    }
+}
+
+test fn xref_stream_flate_predictor12() {
+    // 3 entries (objs 0, 1, 2): [0 0 65535], [1 15 0], [2 3 0]
+    let rows: [u8; 15] = [
+        0x00, 0x00, 0x00, 0xFF, 0xFF,
+        0x01, 0x00, 0x0F, 0x00, 0x00,
+        0x02, 0x00, 0x03, 0x00, 0x00,
+    ];
+    let predicted = predictor.predict_png_up(&rows, 5);
+    let compressed = deflate.zlib_compress(predicted.as_slice());
+
+    let mut pdf = vec.Vec::<u8>.new();
+    pdf.extend_from_slice(mem.str_bytes("%PDF-1.5\n"));
+    let xref_off = pdf.len();
+    pdf.extend_from_slice(mem.str_bytes("10 0 obj\n<< /Type /XRef /Size 3 /W [1 2 2] /Filter /FlateDecode /DecodeParms << /Predictor 12 /Columns 5 >> /Root 1 0 R /Length "));
+    let mut len_digits = vec.Vec::<u8>.new();
+    let mut lv = compressed.len();
+    while lv > 0 {
+        len_digits.push(0x30 + ((lv % 10) as% u8));
+        lv = lv / 10;
+    }
+    let mut li = len_digits.len();
+    while li > 0 {
+        li = li - 1;
+        pdf.push(len_digits[li]);
+    }
+    pdf.extend_from_slice(mem.str_bytes(" >>\nstream\n"));
+    pdf.extend_from_slice(compressed.as_slice());
+    pdf.extend_from_slice(mem.str_bytes("\nendstream\nendobj\nstartxref\n"));
+    let mut off_digits = vec.Vec::<u8>.new();
+    let mut ov = xref_off;
+    while ov > 0 {
+        off_digits.push(0x30 + ((ov % 10) as% u8));
+        ov = ov / 10;
+    }
+    let mut oi = off_digits.len();
+    while oi > 0 {
+        oi = oi - 1;
+        pdf.push(off_digits[oi]);
+    }
+    pdf.extend_from_slice(mem.str_bytes("\n%%EOF\n"));
+
+    let mut store = types.CosStore.new();
+    let tbl = load_xref(pdf.as_slice(), &mut store).unwrap();
+    debug.assert(tbl.size == 3, "xref stream size");
+    match tbl.get(0).unwrap() {
+        XrefEntry.Free => {}
+        _ => { debug.assert(false, "entry 0 free"); }
+    }
+    match tbl.get(1).unwrap() {
+        XrefEntry.Uncompressed.{ offset, gen } => {
+            debug.assert(offset == 15 && gen == 0, "entry 1 uncompressed");
+        }
+        _ => { debug.assert(false, "entry 1 uncompressed"); }
+    }
+    match tbl.get(2).unwrap() {
+        XrefEntry.Compressed.{ objstm_num, index } => {
+            debug.assert(objstm_num == 3 && index == 0, "entry 2 compressed");
+        }
+        _ => { debug.assert(false, "entry 2 compressed"); }
+    }
+}
+
+test fn xref_dense_and_sparse_roundtrip() {
+    let mut tbl = XrefTable.empty();
+    debug.assert(tbl.is_empty() && tbl.len() == 0, "starts empty");
+
+    tbl.insert(1, XrefEntry.Uncompressed.{ offset: 120, gen: 0 });
+    tbl.insert(2, XrefEntry.Compressed.{ objstm_num: 9, index: 4 });
+    tbl.insert_if_absent(1, XrefEntry.Uncompressed.{ offset: 999, gen: 0 });
+    debug.assert(tbl.len() == 2 && tbl.contains(1) && tbl.contains(2), "dense count and contains");
+    debug.assert(tbl.get_uncompressed_offset(1).unwrap() == 120, "insert_if_absent keeps original");
+    debug.assert(tbl.get_uncompressed_offset(2).is_none(), "compressed has no uncompressed offset");
+
+    let sparse_num = (DENSE_XREF_LIMIT as% u32) + 42;
+    tbl.insert(sparse_num, XrefEntry.Uncompressed.{ offset: 4096, gen: 1 });
+    tbl.insert_if_absent(sparse_num, XrefEntry.Free);
+    debug.assert(tbl.len() == 3 && tbl.get_uncompressed_offset(sparse_num).unwrap() == 4096, "sparse lookup");
+
+    tbl.remove(1);
+    tbl.remove(sparse_num);
+    debug.assert(tbl.len() == 1 && !tbl.contains(1) && !tbl.contains(sparse_num), "remove clears dense and sparse");
+}
+
+test fn xref_classic_bulk_eols_and_fallback_handoff() {
+    let mut doc = vec.Vec::<u8>.new();
+    let base_xref_off = doc.len();
+    // Base xref section: 4 entries (0..4) using \r\n, space+\n, space+\r, then 19-byte LF-only fallback row!
+    doc.extend_from_slice(mem.str_bytes("xref\n0 4\n"));
+    doc.extend_from_slice(mem.str_bytes("0000000000 65535 f\r\n"));
+    doc.extend_from_slice(mem.str_bytes("0000000100 00000 n \n"));
+    doc.extend_from_slice(mem.str_bytes("0000000250 00002 n \r"));
+    doc.extend_from_slice(mem.str_bytes("0000000400 00000 n\n"));
+    doc.extend_from_slice(mem.str_bytes("trailer\n<< /Size 4 >>\n"));
+
+    // Incremental update overriding obj 2 and adding obj 4 (so !can_insert_direct exercises both override preservation and base backfill).
+    let inc_xref_off = doc.len();
+    doc.extend_from_slice(mem.str_bytes("xref\n2 1\n0000000900 00003 n \n4 1\n0000001100 00000 n\r\ntrailer\n<< /Size 5 /Prev "));
+    let mut pv = base_xref_off;
+    if pv == 0 {
+        doc.push(chars.ZERO);
+    } else {
+        let mut digits = vec.Vec::<u8>.new();
+        while pv > 0 {
+            digits.push(chars.ZERO + ((pv % 10) as% u8));
+            pv = pv / 10;
+        }
+        let mut di = digits.len();
+        while di > 0 {
+            di = di - 1;
+            doc.push(digits[di]);
+        }
+    }
+    doc.extend_from_slice(mem.str_bytes(" >>\nstartxref\n"));
+    let mut ov = inc_xref_off;
+    let mut off_digits = vec.Vec::<u8>.new();
+    while ov > 0 {
+        off_digits.push(chars.ZERO + ((ov % 10) as% u8));
+        ov = ov / 10;
+    }
+    let mut oi = off_digits.len();
+    while oi > 0 {
+        oi = oi - 1;
+        doc.push(off_digits[oi]);
+    }
+    doc.extend_from_slice(mem.str_bytes("\n%%EOF\n"));
+
+    let mut store = types.CosStore.new();
+    let tbl = load_xref(doc.as_slice(), &mut store).unwrap();
+    debug.assert(tbl.len() == 5 && tbl.size == 5, "exact entry count and size");
+    match tbl.get(0).unwrap() {
+        XrefEntry.Free => {}
+        _ => { debug.assert(false, "obj 0 free"); }
+    }
+    match tbl.get(1).unwrap() {
+        XrefEntry.Uncompressed.{ offset, gen } => {
+            debug.assert(offset == 100 && gen == 0, "obj 1 from base");
+        }
+        _ => { debug.assert(false, "obj 1 uncompressed"); }
+    }
+    match tbl.get(2).unwrap() {
+        XrefEntry.Uncompressed.{ offset, gen } => {
+            debug.assert(offset == 900 && gen == 3, "obj 2 newer override kept");
+        }
+        _ => { debug.assert(false, "obj 2 uncompressed"); }
+    }
+    match tbl.get(3).unwrap() {
+        XrefEntry.Uncompressed.{ offset, gen } => {
+            debug.assert(offset == 400 && gen == 0, "obj 3 19-byte fallback row parsed");
+        }
+        _ => { debug.assert(false, "obj 3 uncompressed"); }
+    }
+    match tbl.get(4).unwrap() {
+        XrefEntry.Uncompressed.{ offset, gen } => {
+            debug.assert(offset == 1100 && gen == 0, "obj 4 from update");
+        }
+        _ => { debug.assert(false, "obj 4 uncompressed"); }
+    }
+}

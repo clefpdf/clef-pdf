@@ -1,0 +1,533 @@
+abstract class ColorGlyphVisitor
+    abstract void BeginLayer(float opacity, PdfBlendMode blend, PdfRect? bounds, bool isolated)
+    abstract void BeginMask(PdfMaskKind kind)
+    abstract void ClipPath(PdfPath path, PdfFillRule rule)
+    abstract void DrawPicture(ReadOnlySpan<byte> file, in PdfRect box, float opacity)
+    abstract void EndLayer()
+    abstract void FillPath(PdfPath path, in PdfFill fill, PdfFillRule rule)
+    abstract void Restore()
+    abstract void Save()
+    new()
+readonly struct FontAxis
+    float Default { get; }
+    float Maximum { get; }
+    float Minimum { get; }
+    override string ToString()
+    string Name { get; }
+    string Tag { get; }
+readonly struct FontAxisValue
+    new(string tag, float value)
+readonly struct FontFeature
+    new(string tag, int value = 1, int start = 0, int end = -1)
+sealed class InstalledFontFace
+    IReadOnlyList<string> FamilyNames { get; }
+    PdfFont Open(int shapingScale = 0)
+    PdfFontSlant Slant { get; }
+    bool HasGlyph(int codepoint)
+    int FaceIndex { get; }
+    int Weight { get; }
+    int Width { get; }
+    override string ToString()
+    string FamilyName { get; }
+    string Path { get; }
+    string PostScriptName { get; }
+    string StyleName { get; }
+sealed class InstalledFonts
+    IReadOnlyList<InstalledFontFace> Faces { get; }
+    IReadOnlyList<InstalledFontFace> FindAll(string family, int weight = 400, int width = 5, PdfFontSlant slant = Upright)
+    IReadOnlyList<string> Families { get; }
+    InstalledFontFace Find(string family, int weight = 400, int width = 5, PdfFontSlant slant = Upright)
+    InstalledFontFace FindFor(int codepoint, int weight = 400, int width = 5, PdfFontSlant slant = Upright)
+    static IReadOnlyList<string> GetFolders()
+    static InstalledFonts Load()
+    static InstalledFonts Load(IEnumerable<string> paths)
+readonly struct LineBreak
+    bool HasHyphen { get; }
+    bool IsForced { get; }
+    float Width { get; }
+    int End { get; }
+    int Next { get; }
+    int Start { get; }
+sealed class PackageWriter : IDisposable
+    new(Stream output)
+    void AddPart(string name, ReadOnlySpan<byte> data, bool compress = true)
+    void AddPart(string name, ReadOnlySpan<char> text)
+    void Dispose()
+    void Finish()
+sealed class PageRenderer : IDisposable
+    PdfBlock CreateBlock()
+    PdfImage AddImage(ReadOnlySpan<byte> file, in PdfImageOptions options = default)
+    PdfImage AddImage(ReadOnlySpan<byte> rgba, int width, int height, int stride = 0, in PdfImageOptions options = default)
+    PdfPage BeginPage(float width, float height)
+    PdfTemplate CreateTemplate()
+    new()
+    void Dispose()
+    void RemoveImage(PdfImage image)
+    void Render(PdfPage page, Span<byte> rgba, int width, int height, float scale, PdfColor background = default, int stride = 0)
+    void RenderPng(PdfPage page, Stream output, float scale, PdfColor background = default)
+    void RenderPng(PdfPage page, Stream output, int width, int height, float scale, PdfColor background = default)
+enum PdfBlendMode
+    Normal = 0
+    Multiply = 1
+    Screen = 2
+    Overlay = 3
+    Darken = 4
+    Lighten = 5
+    ColorDodge = 6
+    ColorBurn = 7
+    HardLight = 8
+    SoftLight = 9
+    Difference = 10
+    Exclusion = 11
+    Hue = 12
+    Saturation = 13
+    Color = 14
+    Luminosity = 15
+sealed class PdfBlock : PdfCanvas, IDisposable
+    void Clear()
+    void Dispose()
+abstract class PdfCanvas
+    Matrix3x2 CurrentTransform { get; set; }
+    PdfMark Mark()
+    Span<PdfGlyph> AddGlyphs(PdfFont font, float size, float x, float y, int count, ReadOnlySpan<char> text, in PdfTextStyle style)
+    bool IsEmpty { get; }
+    int Save()
+    void AddDestination(ReadOnlySpan<char> name, float x, float y)
+    void BeginLayer(float opacity = 1, PdfBlendMode blend = Normal, PdfRect? bounds = default, bool isolated = true)
+    void BeginMask(PdfMaskKind kind = Alpha)
+    void ClipPath(PdfPath path, PdfFillRule rule = NonZero)
+    void ClipRectangle(in PdfRect rectangle)
+    void DrawBlock(PdfBlock block, float x, float y)
+    void DrawBlock(PdfBlock block, in Matrix3x2 matrix)
+    void DrawGlyphs(PdfFont font, float size, float x, float y, ReadOnlySpan<PdfGlyph> glyphs, ReadOnlySpan<char> text, in PdfTextStyle style)
+    void DrawGlyphs(in ShapedText text, in LineBreak line, float size, float x, float y, PdfColor color)
+    void DrawGlyphs(in ShapedText text, in LineBreak line, float size, float x, float y, in PdfTextStyle style)
+    void DrawGlyphs(in ShapedText text, int start, int end, float size, float x, float y, PdfColor color)
+    void DrawGlyphs(in ShapedText text, int start, int end, float size, float x, float y, in PdfTextStyle style)
+    void DrawImage(PdfImage image, float x, float y, float width, float height, float opacity = 1, PdfBlendMode blend = Normal)
+    void DrawImageUpright(PdfImage image, float x, float y, float width, float height, float opacity = 1, PdfBlendMode blend = Normal)
+    void DrawJustified(in ShapedText text, in LineBreak line, float size, float x, float y, float width, in PdfTextStyle style)
+    void DrawLine(float x1, float y1, float x2, float y2, in PdfStroke stroke)
+    void DrawPath(PdfPath path, in PdfFill fill, in PdfStroke stroke, PdfFillRule rule = NonZero)
+    void DrawTemplate(PdfTemplate template, float x, float y)
+    void DrawTemplate(PdfTemplate template, in Matrix3x2 matrix)
+    void DrawText(PdfFont font, float size, float x, float y, ReadOnlySpan<char> text, PdfColor color)
+    void EndLayer()
+    void FillPath(PdfPath path, in PdfFill fill, PdfFillRule rule = NonZero)
+    void FillRectangle(float x, float y, float width, float height, PdfColor color)
+    void FillRectangle(in PdfRect rectangle, PdfColor color)
+    void InsertBlock(PdfMark mark, PdfBlock block, float x, float y)
+    void LinkToDestination(in PdfRect area, ReadOnlySpan<char> name)
+    void LinkToUri(in PdfRect area, ReadOnlySpan<char> uri)
+    void Restore()
+    void RestoreTo(int depth)
+    void RollBack(PdfMark mark)
+    void StrokePath(PdfPath path, in PdfStroke stroke)
+    void Transform(in Matrix3x2 matrix)
+    void Translate(float x, float y)
+readonly struct PdfColor : IEquatable<PdfColor>
+    PdfColor WithOpacity(float opacity)
+    bool Equals(PdfColor other)
+    byte A { get; }
+    byte B { get; }
+    byte G { get; }
+    byte R { get; }
+    override bool Equals(object obj)
+    override int GetHashCode()
+    override string ToString()
+    static PdfColor Black { get; }
+    static PdfColor FromRgb(byte r, byte g, byte b)
+    static PdfColor FromRgba(byte r, byte g, byte b, byte a)
+    static PdfColor Parse(ReadOnlySpan<char> hex)
+    static PdfColor Transparent { get; }
+    static PdfColor White { get; }
+    static bool TryParse(ReadOnlySpan<char> hex, out PdfColor color)
+    static bool op_Equality(PdfColor left, PdfColor right)
+    static bool op_Inequality(PdfColor left, PdfColor right)
+enum PdfEmbeddingRights
+    Installable = 0
+    Restricted = 2
+    PreviewAndPrint = 4
+    Editable = 8
+    NoSubsetting = 256
+    BitmapsOnly = 512
+enum PdfError
+    Internal = 0
+    InvalidData = 1
+    OutOfMemory = 2
+    TooLarge = 3
+    NotSupported = 4
+    PlatformNotSupported = 5
+sealed class PdfException : Exception, ISerializable
+    PdfError Error { get; }
+    new(PdfError error, string message, Exception innerException = default)
+readonly struct PdfFill
+    PdfBlendMode Blend { get; }
+    PdfColor Color { get; }
+    PdfGradient Gradient { get; }
+    new(PdfColor color, PdfBlendMode blend = Normal)
+    new(PdfGradient gradient, float opacity = 1, PdfBlendMode blend = Normal)
+    static PdfFill op_Implicit(PdfColor color)
+    static PdfFill op_Implicit(PdfGradient gradient)
+enum PdfFillRule
+    NonZero = 0
+    EvenOdd = 1
+sealed class PdfFlow
+    PdfPage Page { get; }
+    bool Need(float height)
+    float Remaining { get; }
+    float RoomOnNewPage { get; }
+    float Width { get; }
+    float X { get; }
+    float Y { get; set; }
+    int PageNumber { get; }
+    new(PdfWriter writer, PdfFlowOptions options = default)
+    void DrawParagraph(TextShaper shaper, PdfFont font, float size, ReadOnlySpan<char> text, PdfColor color, float lineHeight = 0)
+    void DrawParagraph(TextShaper shaper, PdfFont font, float size, ReadOnlySpan<char> text, in PdfParagraphStyle style)
+    void Finish()
+    void NewPage()
+    void Place(PdfBlock block, float height)
+    void RepeatHeader(PdfBlock block, float height = 0)
+sealed class PdfFlowOptions
+    Action<PdfPage, int> OnPageEnd { get; set; }
+    Action<PdfPage, int> OnPageStart { get; set; }
+    float Margin { set; }
+    float MarginBottom { get; set; }
+    float MarginLeft { get; set; }
+    float MarginRight { get; set; }
+    float MarginTop { get; set; }
+    float PageHeight { get; set; }
+    float PageWidth { get; set; }
+    new()
+sealed class PdfFont : IDisposable
+    IReadOnlyList<FontAxis> Axes { get; }
+    IReadOnlyList<string> FamilyNames { get; }
+    PdfEmbeddingRights? EmbeddingRights { get; }
+    PdfFont CreateInstance(ReadOnlySpan<FontAxisValue> values, int shapingScale = 0)
+    PdfFont OpenFace(int faceIndex, int shapingScale = 0)
+    PdfFontMetrics Metrics { get; }
+    PdfFontSlant Slant { get; }
+    PdfLineMetrics GetMetrics(float size)
+    bool CanEmbed { get; }
+    bool HasAllTables { get; }
+    bool HasColorGlyph(uint glyph)
+    bool HasColorGlyphs { get; }
+    bool IsIncomplete { get; }
+    byte[] CreateSubset(ReadOnlySpan<uint> glyphs, bool keepTables = false)
+    byte[] ToArray()
+    float GetAdvance(uint glyph)
+    int GlyphCount { get; }
+    int ShapingScale { get; }
+    int UnitsPerEm { get; }
+    int Weight { get; }
+    int Width { get; }
+    override string ToString()
+    static PdfFont Open(ReadOnlySpan<byte> file, int faceIndex = 0, int shapingScale = 0)
+    static PdfFont[] OpenAll(ReadOnlySpan<byte> file, int shapingScale = 0)
+    static int CountFaces(ReadOnlySpan<byte> file)
+    string FamilyName { get; }
+    string PostScriptName { get; }
+    string StyleName { get; }
+    uint GetGlyph(int codepoint)
+    void Dispose()
+    void GetGlyphs(ReadOnlySpan<int> codepoints, Span<uint> glyphs)
+    void GetOutline(uint glyph, PdfPath path)
+    void VisitColorGlyph(uint glyph, PdfColor color, ColorGlyphVisitor visitor)
+readonly struct PdfFontMetrics
+    PdfRect Bounds { get; init; }
+    bool HasStrikeout { get; init; }
+    bool HasUnderline { get; init; }
+    bool IsMonospaced { get; init; }
+    bool PrefersTypographic { get; init; }
+    float Ascent { get; init; }
+    float AverageWidth { get; init; }
+    float CapHeight { get; init; }
+    float Descent { get; init; }
+    float ItalicAngle { get; init; }
+    float LineGap { get; init; }
+    float LineHeight { get; }
+    float StrikeoutPosition { get; init; }
+    float StrikeoutThickness { get; init; }
+    float TypographicAscent { get; init; }
+    float TypographicDescent { get; init; }
+    float TypographicLineGap { get; init; }
+    float UnderlinePosition { get; init; }
+    float UnderlineThickness { get; init; }
+    float WindowsAscent { get; init; }
+    float WindowsDescent { get; init; }
+    float XHeight { get; init; }
+enum PdfFontSlant
+    Upright = 0
+    Italic = 1
+    Oblique = 2
+readonly struct PdfGlyph
+    float X { get; }
+    float Y { get; }
+    int Cluster { get; }
+    new(uint id, float x, float y, int cluster)
+    uint Id { get; }
+sealed class PdfGradient
+    Matrix3x2 Transform { get; }
+    PdfGradientExtend Extend { get; }
+    PdfGradientKind Kind { get; }
+    ReadOnlySpan<PdfGradientStop> Stops { get; }
+    Vector2 End { get; }
+    Vector2 Start { get; }
+    float EndAngle { get; }
+    float EndRadius { get; }
+    float StartAngle { get; }
+    float StartRadius { get; }
+    static PdfGradient Linear(Vector2 start, Vector2 end, PdfColor from, PdfColor to)
+    static PdfGradient Linear(Vector2 start, Vector2 end, ReadOnlySpan<PdfGradientStop> stops, PdfGradientExtend extend = Both, Matrix3x2? transform = default)
+    static PdfGradient Radial(Vector2 center, float radius, ReadOnlySpan<PdfGradientStop> stops, PdfGradientExtend extend = Both, Matrix3x2? transform = default)
+    static PdfGradient Radial(Vector2 startCenter, float startRadius, Vector2 endCenter, float endRadius, ReadOnlySpan<PdfGradientStop> stops, PdfGradientExtend extend = Both, Matrix3x2? transform = default)
+    static PdfGradient Sweep(Vector2 center, float startAngle, float endAngle, ReadOnlySpan<PdfGradientStop> stops, PdfGradientExtend extend = Both, Matrix3x2? transform = default)
+enum PdfGradientExtend
+    None = 0
+    Start = 1
+    End = 2
+    Both = 3
+enum PdfGradientKind
+    Linear = 1
+    Radial = 2
+    Sweep = 3
+readonly struct PdfGradientStop
+    PdfColor Color { get; }
+    float Offset { get; }
+    new(float offset, PdfColor color)
+sealed class PdfImage
+    float DisplayHeight { get; }
+    float DisplayWidth { get; }
+    float Height { get; }
+    float Width { get; }
+    int Orientation { get; }
+    int PixelHeight { get; }
+    int PixelWidth { get; }
+enum PdfImageFormat
+    Jpeg = 0
+    Png = 1
+    Gif = 2
+    Bmp = 3
+    Ico = 4
+    WebP = 5
+    Wbmp = 6
+readonly struct PdfImageInfo
+    PdfImageFormat Format { get; }
+    bool CanEmbed { get; }
+    bool HasAlpha { get; }
+    int Channels { get; }
+    int Orientation { get; }
+    int PixelHeight { get; }
+    int PixelWidth { get; }
+    static bool TryRead(ReadOnlySpan<byte> file, out PdfImageInfo info)
+readonly struct PdfImageOptions
+    PdfImageScaling Scaling { get; init; }
+    bool Reencode { get; init; }
+    int JpegQuality { get; init; }
+    int MaxPixels { get; init; }
+enum PdfImageScaling
+    Smooth = 0
+    Repeat = 1
+static class PdfLibrary
+    static void Load()
+enum PdfLineCap
+    Butt = 0
+    Round = 1
+    Square = 2
+enum PdfLineJoin
+    Miter = 0
+    Round = 1
+    Bevel = 2
+readonly struct PdfLineMetrics
+    bool HasUnderline { get; }
+    float Ascent { get; }
+    float AverageWidth { get; }
+    float Bottom { get; }
+    float CapHeight { get; }
+    float Descent { get; }
+    float Left { get; }
+    float LineGap { get; }
+    float Right { get; }
+    float Top { get; }
+    float UnderlinePosition { get; }
+    float UnderlineThickness { get; }
+    float XHeight { get; }
+readonly struct PdfMark
+enum PdfMaskKind
+    Alpha = 0
+    Luminosity = 1
+sealed class PdfPage : PdfCanvas
+    float Height { get; set; }
+    float Width { get; set; }
+    void Discard()
+    void Finish()
+readonly struct PdfParagraphStyle
+    PdfTextAlignment Alignment { get; init; }
+    PdfTextStyle Text { get; init; }
+    ShapingOptions Shaping { get; init; }
+    float LineHeight { get; init; }
+    new(PdfTextStyle text)
+sealed class PdfPath
+    PdfPath AddEllipse(float x, float y, float width, float height)
+    PdfPath AddPath(PdfPath path)
+    PdfPath AddRectangle(float x, float y, float width, float height)
+    PdfPath AddRoundedRectangle(float x, float y, float width, float height, float radius)
+    PdfPath Arc(Vector2 center, float radiusX, float radiusY, float startAngle, float sweepAngle)
+    PdfPath Clear()
+    PdfPath Close()
+    PdfPath CurveTo(float x1, float y1, float x2, float y2, float x, float y)
+    PdfPath LineTo(float x, float y)
+    PdfPath MoveTo(float x, float y)
+    PdfPath QuadTo(float x1, float y1, float x, float y)
+    PdfPath Transform(in Matrix3x2 matrix)
+    PdfRect Bounds { get; }
+    ReadOnlySpan<PdfPathVerb> Verbs { get; }
+    ReadOnlySpan<Vector2> Points { get; }
+    Vector2 CurrentPoint { get; }
+    bool IsEmpty { get; }
+    new()
+enum PdfPathVerb
+    Move = 0
+    Line = 1
+    Cubic = 2
+    Close = 3
+enum PdfPixelFormat
+    Rgba = 0
+    Bgra = 1
+    Premultiplied = 2
+    Opaque = 4
+    FillTransparent = 8
+static class PdfPixels
+    static bool IsOpaque(ReadOnlySpan<byte> rgba)
+    static byte[] Decode(ReadOnlySpan<byte> file, out int width, out int height, bool asStored = false)
+    static byte[] EncodeJpeg(ReadOnlySpan<byte> rgba, int width, int height, int quality, int stride = 0)
+    static byte[] EncodePng(ReadOnlySpan<byte> rgba, int width, int height, int stride = 0)
+    static byte[] StripMetadata(ReadOnlySpan<byte> file)
+    static void Blur(ReadOnlySpan<byte> rgba, int width, int height, Double sigmaX, Double sigmaY, Span<byte> result)
+    static void Convert(ReadOnlySpan<byte> pixels, PdfPixelFormat from, int width, int height, PdfPixelFormat to, Span<byte> result, int stride = 0)
+    static void Cover(Span<byte> pixels, uint pixel, ReadOnlySpan<byte> mask = default)
+    static void Decode(ReadOnlySpan<byte> file, Span<byte> rgba, out int width, out int height, bool asStored = false)
+    static void Gradient(PdfGradient gradient, PdfTileMode mode, in Matrix3x2 matrix, Span<byte> result, int width, int height)
+    static void KeepChanges(ReadOnlySpan<byte> before, Span<byte> after, PdfColor background)
+    static void LightToAlpha(Span<byte> rgba)
+    static void Resize(ReadOnlySpan<byte> rgba, int width, int height, Span<byte> result, int newWidth, int newHeight, PdfResizeFilter filter = Cubic)
+    static void Shadow(ReadOnlySpan<byte> rgba, int width, int height, Double sigmaX, Double sigmaY, PdfColor color, Span<byte> result, PdfShadowStyle style = Normal)
+    static void Tile(ReadOnlySpan<byte> rgba, int width, int height, PdfTileMode modeX, PdfTileMode modeY, long left, long top, int step, Span<byte> result, int newWidth, int newHeight)
+readonly struct PdfRect : IEquatable<PdfRect>
+    bool Equals(PdfRect other)
+    float Bottom { get; }
+    float Height { get; }
+    float Right { get; }
+    float Width { get; }
+    float X { get; }
+    float Y { get; }
+    new(float x, float y, float width, float height)
+    override bool Equals(object obj)
+    override int GetHashCode()
+    override string ToString()
+    static bool op_Equality(PdfRect left, PdfRect right)
+    static bool op_Inequality(PdfRect left, PdfRect right)
+enum PdfResizeFilter
+    Nearest = 0
+    Linear = 1
+    Cubic = 2
+enum PdfShadowStyle
+    Normal = 0
+    Solid = 1
+    Outer = 2
+    Inner = 3
+readonly struct PdfStroke
+    PdfFill Fill { get; }
+    PdfLineCap Cap { get; init; }
+    PdfLineJoin Join { get; init; }
+    ReadOnlyMemory<float> Dashes { get; init; }
+    float DashOffset { get; init; }
+    float MiterLimit { get; init; }
+    float Width { get; }
+    new(PdfFill fill, float width)
+sealed class PdfTemplate
+    PdfCanvas Content { get; }
+    void Finish()
+    void Finish(PdfBlock block)
+enum PdfTextAlignment
+    Start = 0
+    Left = 1
+    Center = 2
+    Right = 3
+    Justify = 4
+readonly struct PdfTextStyle
+    PdfFill Fill { get; init; }
+    PdfStroke Outline { get; init; }
+    float BoldWidth { get; init; }
+    float ScaleX { get; init; }
+    float Skew { get; init; }
+    new(PdfFill fill)
+    static PdfTextStyle op_Implicit(PdfColor color)
+enum PdfTileMode
+    Clamp = 0
+    Repeat = 1
+    Mirror = 2
+    None = 3
+sealed class PdfWriter : IAsyncDisposable, IDisposable
+    PdfBlock CreateBlock()
+    PdfImage AddImage(ReadOnlySpan<byte> file, in PdfImageOptions options = default)
+    PdfImage AddImage(ReadOnlySpan<byte> rgba, int width, int height, int stride = 0, in PdfImageOptions options = default)
+    PdfImage AddPdfPage(ReadOnlySpan<byte> pdf, int page = 0)
+    PdfPage BeginPage(float width, float height)
+    PdfTemplate CreateTemplate()
+    Task FinishAsync(CancellationToken cancellation = default)
+    Task FlushAsync(CancellationToken cancellation = default)
+    ValueTask DisposeAsync()
+    int PageCount { get; }
+    new(IBufferWriter<byte> output, PdfWriterOptions options = default)
+    new(Stream output, PdfWriterOptions options = default, bool leaveOpen = true)
+    void AddBookmark(string title, string destination, int level = 0)
+    void Dispose()
+    void Finish()
+    void Flush()
+    void SetInformation(PdfWriterOptions options)
+sealed class PdfWriterOptions
+    DateTimeOffset? Created { get; set; }
+    DateTimeOffset? Modified { get; set; }
+    bool AutoFlush { get; set; }
+    bool PdfA { get; set; }
+    int MaxParallelism { get; set; }
+    int MaxWaitingPages { get; set; }
+    new()
+    string Author { get; set; }
+    string Creator { get; set; }
+    string Keywords { get; set; }
+    string Language { get; set; }
+    string Producer { get; set; }
+    string Subject { get; set; }
+    string Title { get; set; }
+readonly struct ShapedGlyph
+    int Cluster { get; }
+    int XAdvance { get; }
+    int XOffset { get; }
+    int YAdvance { get; }
+    int YOffset { get; }
+    uint Id { get; }
+readonly ref struct ShapedText
+    LineBreak FitLine(int start, float size, float width, bool anywhere = true)
+    PdfFont Font { get; }
+    ReadOnlySpan<ShapedGlyph> Glyphs { get; }
+    ReadOnlySpan<char> Text { get; }
+    bool IsRightToLeft { get; }
+    float GetWidth(float size)
+    float GetWidth(float size, int start, int end)
+    int Count { get; }
+readonly struct ShapingOptions
+    ReadOnlyMemory<FontFeature> Features { get; init; }
+    TextDirection Direction { get; init; }
+    bool IsSingleRun { get; init; }
+    string Language { get; init; }
+    string Script { get; init; }
+enum TextDirection
+    Auto = 0
+    LeftToRight = 1
+    RightToLeft = 2
+sealed class TextShaper : IDisposable
+    ShapedText Shape(PdfFont font, ReadOnlySpan<char> text, in ShapingOptions options = default)
+    new()
+    void Dispose()

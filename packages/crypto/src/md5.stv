@@ -1,0 +1,523 @@
+import pad;
+import std.debug;
+import std.mem;
+
+static MD5_IV: [u32; 4] = [0x67452301, 0xEFCDAB89, 0x98BADCFE, 0x10325476];
+
+// One MD5 compression (RFC 1321 rounds 1-4), fully unrolled with the round constants inline so the
+// state stays in locals.
+fn md5_compress_words(state: &mut [u32; 4], m: &[u32; 16]) {
+    let mut a = state[0];
+    let mut b = state[1];
+    let mut c = state[2];
+    let mut d = state[3];
+    let mut t: u32 = 0;
+    t = a +% (d ^ (b & (c ^ d))) +% 0xD76AA478 +% m[0];
+    a = b +% t.rotl(7);
+    t = d +% (c ^ (a & (b ^ c))) +% 0xE8C7B756 +% m[1];
+    d = a +% t.rotl(12);
+    t = c +% (b ^ (d & (a ^ b))) +% 0x242070DB +% m[2];
+    c = d +% t.rotl(17);
+    t = b +% (a ^ (c & (d ^ a))) +% 0xC1BDCEEE +% m[3];
+    b = c +% t.rotl(22);
+    t = a +% (d ^ (b & (c ^ d))) +% 0xF57C0FAF +% m[4];
+    a = b +% t.rotl(7);
+    t = d +% (c ^ (a & (b ^ c))) +% 0x4787C62A +% m[5];
+    d = a +% t.rotl(12);
+    t = c +% (b ^ (d & (a ^ b))) +% 0xA8304613 +% m[6];
+    c = d +% t.rotl(17);
+    t = b +% (a ^ (c & (d ^ a))) +% 0xFD469501 +% m[7];
+    b = c +% t.rotl(22);
+    t = a +% (d ^ (b & (c ^ d))) +% 0x698098D8 +% m[8];
+    a = b +% t.rotl(7);
+    t = d +% (c ^ (a & (b ^ c))) +% 0x8B44F7AF +% m[9];
+    d = a +% t.rotl(12);
+    t = c +% (b ^ (d & (a ^ b))) +% 0xFFFF5BB1 +% m[10];
+    c = d +% t.rotl(17);
+    t = b +% (a ^ (c & (d ^ a))) +% 0x895CD7BE +% m[11];
+    b = c +% t.rotl(22);
+    t = a +% (d ^ (b & (c ^ d))) +% 0x6B901122 +% m[12];
+    a = b +% t.rotl(7);
+    t = d +% (c ^ (a & (b ^ c))) +% 0xFD987193 +% m[13];
+    d = a +% t.rotl(12);
+    t = c +% (b ^ (d & (a ^ b))) +% 0xA679438E +% m[14];
+    c = d +% t.rotl(17);
+    t = b +% (a ^ (c & (d ^ a))) +% 0x49B40821 +% m[15];
+    b = c +% t.rotl(22);
+    t = a +% (c ^ (d & (b ^ c))) +% 0xF61E2562 +% m[1];
+    a = b +% t.rotl(5);
+    t = d +% (b ^ (c & (a ^ b))) +% 0xC040B340 +% m[6];
+    d = a +% t.rotl(9);
+    t = c +% (a ^ (b & (d ^ a))) +% 0x265E5A51 +% m[11];
+    c = d +% t.rotl(14);
+    t = b +% (d ^ (a & (c ^ d))) +% 0xE9B6C7AA +% m[0];
+    b = c +% t.rotl(20);
+    t = a +% (c ^ (d & (b ^ c))) +% 0xD62F105D +% m[5];
+    a = b +% t.rotl(5);
+    t = d +% (b ^ (c & (a ^ b))) +% 0x02441453 +% m[10];
+    d = a +% t.rotl(9);
+    t = c +% (a ^ (b & (d ^ a))) +% 0xD8A1E681 +% m[15];
+    c = d +% t.rotl(14);
+    t = b +% (d ^ (a & (c ^ d))) +% 0xE7D3FBC8 +% m[4];
+    b = c +% t.rotl(20);
+    t = a +% (c ^ (d & (b ^ c))) +% 0x21E1CDE6 +% m[9];
+    a = b +% t.rotl(5);
+    t = d +% (b ^ (c & (a ^ b))) +% 0xC33707D6 +% m[14];
+    d = a +% t.rotl(9);
+    t = c +% (a ^ (b & (d ^ a))) +% 0xF4D50D87 +% m[3];
+    c = d +% t.rotl(14);
+    t = b +% (d ^ (a & (c ^ d))) +% 0x455A14ED +% m[8];
+    b = c +% t.rotl(20);
+    t = a +% (c ^ (d & (b ^ c))) +% 0xA9E3E905 +% m[13];
+    a = b +% t.rotl(5);
+    t = d +% (b ^ (c & (a ^ b))) +% 0xFCEFA3F8 +% m[2];
+    d = a +% t.rotl(9);
+    t = c +% (a ^ (b & (d ^ a))) +% 0x676F02D9 +% m[7];
+    c = d +% t.rotl(14);
+    t = b +% (d ^ (a & (c ^ d))) +% 0x8D2A4C8A +% m[12];
+    b = c +% t.rotl(20);
+    t = a +% (b ^ c ^ d) +% 0xFFFA3942 +% m[5];
+    a = b +% t.rotl(4);
+    t = d +% (a ^ b ^ c) +% 0x8771F681 +% m[8];
+    d = a +% t.rotl(11);
+    t = c +% (d ^ a ^ b) +% 0x6D9D6122 +% m[11];
+    c = d +% t.rotl(16);
+    t = b +% (c ^ d ^ a) +% 0xFDE5380C +% m[14];
+    b = c +% t.rotl(23);
+    t = a +% (b ^ c ^ d) +% 0xA4BEEA44 +% m[1];
+    a = b +% t.rotl(4);
+    t = d +% (a ^ b ^ c) +% 0x4BDECFA9 +% m[4];
+    d = a +% t.rotl(11);
+    t = c +% (d ^ a ^ b) +% 0xF6BB4B60 +% m[7];
+    c = d +% t.rotl(16);
+    t = b +% (c ^ d ^ a) +% 0xBEBFBC70 +% m[10];
+    b = c +% t.rotl(23);
+    t = a +% (b ^ c ^ d) +% 0x289B7EC6 +% m[13];
+    a = b +% t.rotl(4);
+    t = d +% (a ^ b ^ c) +% 0xEAA127FA +% m[0];
+    d = a +% t.rotl(11);
+    t = c +% (d ^ a ^ b) +% 0xD4EF3085 +% m[3];
+    c = d +% t.rotl(16);
+    t = b +% (c ^ d ^ a) +% 0x04881D05 +% m[6];
+    b = c +% t.rotl(23);
+    t = a +% (b ^ c ^ d) +% 0xD9D4D039 +% m[9];
+    a = b +% t.rotl(4);
+    t = d +% (a ^ b ^ c) +% 0xE6DB99E5 +% m[12];
+    d = a +% t.rotl(11);
+    t = c +% (d ^ a ^ b) +% 0x1FA27CF8 +% m[15];
+    c = d +% t.rotl(16);
+    t = b +% (c ^ d ^ a) +% 0xC4AC5665 +% m[2];
+    b = c +% t.rotl(23);
+    t = a +% (c ^ (b | (~d))) +% 0xF4292244 +% m[0];
+    a = b +% t.rotl(6);
+    t = d +% (b ^ (a | (~c))) +% 0x432AFF97 +% m[7];
+    d = a +% t.rotl(10);
+    t = c +% (a ^ (d | (~b))) +% 0xAB9423A7 +% m[14];
+    c = d +% t.rotl(15);
+    t = b +% (d ^ (c | (~a))) +% 0xFC93A039 +% m[5];
+    b = c +% t.rotl(21);
+    t = a +% (c ^ (b | (~d))) +% 0x655B59C3 +% m[12];
+    a = b +% t.rotl(6);
+    t = d +% (b ^ (a | (~c))) +% 0x8F0CCC92 +% m[3];
+    d = a +% t.rotl(10);
+    t = c +% (a ^ (d | (~b))) +% 0xFFEFF47D +% m[10];
+    c = d +% t.rotl(15);
+    t = b +% (d ^ (c | (~a))) +% 0x85845DD1 +% m[1];
+    b = c +% t.rotl(21);
+    t = a +% (c ^ (b | (~d))) +% 0x6FA87E4F +% m[8];
+    a = b +% t.rotl(6);
+    t = d +% (b ^ (a | (~c))) +% 0xFE2CE6E0 +% m[15];
+    d = a +% t.rotl(10);
+    t = c +% (a ^ (d | (~b))) +% 0xA3014314 +% m[6];
+    c = d +% t.rotl(15);
+    t = b +% (d ^ (c | (~a))) +% 0x4E0811A1 +% m[13];
+    b = c +% t.rotl(21);
+    t = a +% (c ^ (b | (~d))) +% 0xF7537E82 +% m[4];
+    a = b +% t.rotl(6);
+    t = d +% (b ^ (a | (~c))) +% 0xBD3AF235 +% m[11];
+    d = a +% t.rotl(10);
+    t = c +% (a ^ (d | (~b))) +% 0x2AD7D2BB +% m[2];
+    c = d +% t.rotl(15);
+    t = b +% (d ^ (c | (~a))) +% 0xEB86D391 +% m[9];
+    b = c +% t.rotl(21);
+    state[0] = state[0] +% a;
+    state[1] = state[1] +% b;
+    state[2] = state[2] +% c;
+    state[3] = state[3] +% d;
+}
+
+// `md5_compress_words` from the IV on a message of under 16 bytes: words 0..4 hold the padded
+// message, word 14 the bit length, and the zero words drop out of the round sums.
+fn md5_compress_iv_short(state: &mut [u32; 4], m: u32x4, bits: u32) {
+    let m0 = m.extract::<0>();
+    let m1 = m.extract::<1>();
+    let m2 = m.extract::<2>();
+    let m3 = m.extract::<3>();
+    let mut a = MD5_IV[0];
+    let mut b = MD5_IV[1];
+    let mut c = MD5_IV[2];
+    let mut d = MD5_IV[3];
+    let mut t: u32 = 0;
+    t = a +% (d ^ (b & (c ^ d))) +% 0xD76AA478 +% m0;
+    a = b +% t.rotl(7);
+    t = d +% (c ^ (a & (b ^ c))) +% 0xE8C7B756 +% m1;
+    d = a +% t.rotl(12);
+    t = c +% (b ^ (d & (a ^ b))) +% 0x242070DB +% m2;
+    c = d +% t.rotl(17);
+    t = b +% (a ^ (c & (d ^ a))) +% 0xC1BDCEEE +% m3;
+    b = c +% t.rotl(22);
+    t = a +% (d ^ (b & (c ^ d))) +% 0xF57C0FAF;
+    a = b +% t.rotl(7);
+    t = d +% (c ^ (a & (b ^ c))) +% 0x4787C62A;
+    d = a +% t.rotl(12);
+    t = c +% (b ^ (d & (a ^ b))) +% 0xA8304613;
+    c = d +% t.rotl(17);
+    t = b +% (a ^ (c & (d ^ a))) +% 0xFD469501;
+    b = c +% t.rotl(22);
+    t = a +% (d ^ (b & (c ^ d))) +% 0x698098D8;
+    a = b +% t.rotl(7);
+    t = d +% (c ^ (a & (b ^ c))) +% 0x8B44F7AF;
+    d = a +% t.rotl(12);
+    t = c +% (b ^ (d & (a ^ b))) +% 0xFFFF5BB1;
+    c = d +% t.rotl(17);
+    t = b +% (a ^ (c & (d ^ a))) +% 0x895CD7BE;
+    b = c +% t.rotl(22);
+    t = a +% (d ^ (b & (c ^ d))) +% 0x6B901122;
+    a = b +% t.rotl(7);
+    t = d +% (c ^ (a & (b ^ c))) +% 0xFD987193;
+    d = a +% t.rotl(12);
+    t = c +% (b ^ (d & (a ^ b))) +% 0xA679438E +% bits;
+    c = d +% t.rotl(17);
+    t = b +% (a ^ (c & (d ^ a))) +% 0x49B40821;
+    b = c +% t.rotl(22);
+    t = a +% (c ^ (d & (b ^ c))) +% 0xF61E2562 +% m1;
+    a = b +% t.rotl(5);
+    t = d +% (b ^ (c & (a ^ b))) +% 0xC040B340;
+    d = a +% t.rotl(9);
+    t = c +% (a ^ (b & (d ^ a))) +% 0x265E5A51;
+    c = d +% t.rotl(14);
+    t = b +% (d ^ (a & (c ^ d))) +% 0xE9B6C7AA +% m0;
+    b = c +% t.rotl(20);
+    t = a +% (c ^ (d & (b ^ c))) +% 0xD62F105D;
+    a = b +% t.rotl(5);
+    t = d +% (b ^ (c & (a ^ b))) +% 0x02441453;
+    d = a +% t.rotl(9);
+    t = c +% (a ^ (b & (d ^ a))) +% 0xD8A1E681;
+    c = d +% t.rotl(14);
+    t = b +% (d ^ (a & (c ^ d))) +% 0xE7D3FBC8;
+    b = c +% t.rotl(20);
+    t = a +% (c ^ (d & (b ^ c))) +% 0x21E1CDE6;
+    a = b +% t.rotl(5);
+    t = d +% (b ^ (c & (a ^ b))) +% 0xC33707D6 +% bits;
+    d = a +% t.rotl(9);
+    t = c +% (a ^ (b & (d ^ a))) +% 0xF4D50D87 +% m3;
+    c = d +% t.rotl(14);
+    t = b +% (d ^ (a & (c ^ d))) +% 0x455A14ED;
+    b = c +% t.rotl(20);
+    t = a +% (c ^ (d & (b ^ c))) +% 0xA9E3E905;
+    a = b +% t.rotl(5);
+    t = d +% (b ^ (c & (a ^ b))) +% 0xFCEFA3F8 +% m2;
+    d = a +% t.rotl(9);
+    t = c +% (a ^ (b & (d ^ a))) +% 0x676F02D9;
+    c = d +% t.rotl(14);
+    t = b +% (d ^ (a & (c ^ d))) +% 0x8D2A4C8A;
+    b = c +% t.rotl(20);
+    t = a +% (b ^ c ^ d) +% 0xFFFA3942;
+    a = b +% t.rotl(4);
+    t = d +% (a ^ b ^ c) +% 0x8771F681;
+    d = a +% t.rotl(11);
+    t = c +% (d ^ a ^ b) +% 0x6D9D6122;
+    c = d +% t.rotl(16);
+    t = b +% (c ^ d ^ a) +% 0xFDE5380C +% bits;
+    b = c +% t.rotl(23);
+    t = a +% (b ^ c ^ d) +% 0xA4BEEA44 +% m1;
+    a = b +% t.rotl(4);
+    t = d +% (a ^ b ^ c) +% 0x4BDECFA9;
+    d = a +% t.rotl(11);
+    t = c +% (d ^ a ^ b) +% 0xF6BB4B60;
+    c = d +% t.rotl(16);
+    t = b +% (c ^ d ^ a) +% 0xBEBFBC70;
+    b = c +% t.rotl(23);
+    t = a +% (b ^ c ^ d) +% 0x289B7EC6;
+    a = b +% t.rotl(4);
+    t = d +% (a ^ b ^ c) +% 0xEAA127FA +% m0;
+    d = a +% t.rotl(11);
+    t = c +% (d ^ a ^ b) +% 0xD4EF3085 +% m3;
+    c = d +% t.rotl(16);
+    t = b +% (c ^ d ^ a) +% 0x04881D05;
+    b = c +% t.rotl(23);
+    t = a +% (b ^ c ^ d) +% 0xD9D4D039;
+    a = b +% t.rotl(4);
+    t = d +% (a ^ b ^ c) +% 0xE6DB99E5;
+    d = a +% t.rotl(11);
+    t = c +% (d ^ a ^ b) +% 0x1FA27CF8;
+    c = d +% t.rotl(16);
+    t = b +% (c ^ d ^ a) +% 0xC4AC5665 +% m2;
+    b = c +% t.rotl(23);
+    t = a +% (c ^ (b | (~d))) +% 0xF4292244 +% m0;
+    a = b +% t.rotl(6);
+    t = d +% (b ^ (a | (~c))) +% 0x432AFF97;
+    d = a +% t.rotl(10);
+    t = c +% (a ^ (d | (~b))) +% 0xAB9423A7 +% bits;
+    c = d +% t.rotl(15);
+    t = b +% (d ^ (c | (~a))) +% 0xFC93A039;
+    b = c +% t.rotl(21);
+    t = a +% (c ^ (b | (~d))) +% 0x655B59C3;
+    a = b +% t.rotl(6);
+    t = d +% (b ^ (a | (~c))) +% 0x8F0CCC92 +% m3;
+    d = a +% t.rotl(10);
+    t = c +% (a ^ (d | (~b))) +% 0xFFEFF47D;
+    c = d +% t.rotl(15);
+    t = b +% (d ^ (c | (~a))) +% 0x85845DD1 +% m1;
+    b = c +% t.rotl(21);
+    t = a +% (c ^ (b | (~d))) +% 0x6FA87E4F;
+    a = b +% t.rotl(6);
+    t = d +% (b ^ (a | (~c))) +% 0xFE2CE6E0;
+    d = a +% t.rotl(10);
+    t = c +% (a ^ (d | (~b))) +% 0xA3014314;
+    c = d +% t.rotl(15);
+    t = b +% (d ^ (c | (~a))) +% 0x4E0811A1;
+    b = c +% t.rotl(21);
+    t = a +% (c ^ (b | (~d))) +% 0xF7537E82;
+    a = b +% t.rotl(6);
+    t = d +% (b ^ (a | (~c))) +% 0xBD3AF235;
+    d = a +% t.rotl(10);
+    t = c +% (a ^ (d | (~b))) +% 0x2AD7D2BB +% m2;
+    c = d +% t.rotl(15);
+    t = b +% (d ^ (c | (~a))) +% 0xEB86D391;
+    b = c +% t.rotl(21);
+    state[0] = MD5_IV[0] +% a;
+    state[1] = MD5_IV[1] +% b;
+    state[2] = MD5_IV[2] +% c;
+    state[3] = MD5_IV[3] +% d;
+}
+
+/// Compresses the 64-byte blocks of `data[off..end]` (`end - off` a multiple of 64).
+fn md5_blocks(state: &mut [u32; 4], data: &[u8], off: usize, end: usize) {
+    let mut m: [u32; 16] = [0; 16];
+    let mut pos = off;
+    while pos + 64 <= end {
+        u8x16.load(data, pos).bitcast::<u32x4>().store(&mut m, 0);
+        u8x16.load(data, pos + 16).bitcast::<u32x4>().store(&mut m, 4);
+        u8x16.load(data, pos + 32).bitcast::<u32x4>().store(&mut m, 8);
+        u8x16.load(data, pos + 48).bitcast::<u32x4>().store(&mut m, 12);
+        md5_compress_words(state, &m);
+        pos = pos + 64;
+    }
+}
+
+/// Pads the final `rest` bytes (fewer than 64) of a `total_bytes`-long message and compresses them.
+fn md5_finish(state: &mut [u32; 4], rest: &[u8], total_bytes: u64) {
+    let empty: [u8; 0] = [];
+    let mut m: [u32; 16] = [0; 16];
+    pad.concat_pad16(rest, &empty, 0).bitcast::<u32x4>().store(&mut m, 0);
+    pad.concat_pad16(rest, &empty, 16).bitcast::<u32x4>().store(&mut m, 4);
+    pad.concat_pad16(rest, &empty, 32).bitcast::<u32x4>().store(&mut m, 8);
+    pad.concat_pad16(rest, &empty, 48).bitcast::<u32x4>().store(&mut m, 12);
+    let bit_len = total_bytes *% 8;
+    if rest.len() >= 56 {
+        md5_compress_words(state, &m);
+        m = [0; 16];
+    }
+    m[14] = bit_len as% u32;
+    m[15] = (bit_len >> 32) as% u32;
+    md5_compress_words(state, &m);
+}
+
+fn md5_digest_bytes(state: &[u32; 4]) -> [u8; 16] {
+    let mut out: [u8; 16] = [0; 16];
+    u32x4.load(state, 0).bitcast::<u8x16>().store(&mut out, 0);
+    return out;
+}
+
+/// MD5 of the concatenation `a ++ b` for short messages (`a.len() + b.len() <= 55`, `b.len() <= 16`):
+/// one compression, no allocation, no copies of `a` or `b`.
+pub fn md5_concat_short(a: &[u8], b: &[u8]) -> [u8; 16]
+    requires(a.len() + b.len() <= 55 && b.len() <= 16) {
+    let total = a.len() + b.len();
+    let mut state: [u32; 4] = MD5_IV;
+    if total < 16 {
+        md5_compress_iv_short(&mut state, pad.concat_pad16(a, b, 0).bitcast::<u32x4>(), (total as% u32) << 3);
+        return md5_digest_bytes(&state);
+    }
+    let mut m: [u32; 16] = [0; 16];
+    pad.concat_pad16(a, b, 0).bitcast::<u32x4>().store(&mut m, 0);
+    pad.concat_pad16(a, b, 16).bitcast::<u32x4>().store(&mut m, 4);
+    // Blocks past the 0x80 marker (at byte `total`) stay zero.
+    if total >= 32 {
+        pad.concat_pad16(a, b, 32).bitcast::<u32x4>().store(&mut m, 8);
+        if total >= 48 {
+            pad.concat_pad16(a, b, 48).bitcast::<u32x4>().store(&mut m, 12);
+        }
+    }
+    m[14] = (total as% u32) << 3;
+    md5_compress_words(&mut state, &m);
+    return md5_digest_bytes(&state);
+}
+
+/// Streaming MD5 hasher (RFC 1321).
+pub struct Md5 {
+    state: [u32; 4],
+    buf: [u8; 64],
+    buf_len: usize,
+    total_bytes: u64,
+}
+
+impl Md5 {
+    pub fn new() -> Md5 {
+        return Md5.{
+            state: MD5_IV,
+            buf: [0; 64],
+            buf_len: 0,
+            total_bytes: 0,
+        };
+    }
+
+    pub fn update(&mut self, data: &[u8]) {
+        if data.len() == 0 {
+            return;
+        }
+        self.total_bytes = self.total_bytes +% (data.len() as u64);
+        let mut pos: usize = 0;
+        if self.buf_len > 0 {
+            let need = 64 - self.buf_len;
+            if data.len() < need {
+                self.buf[self.buf_len..(self.buf_len + data.len())].copy_from(data);
+                self.buf_len = self.buf_len + data.len();
+                return;
+            }
+            self.buf[self.buf_len..64usize].copy_from(&data[0..need]);
+            md5_blocks(&mut self.state, &self.buf, 0, 64);
+            self.buf_len = 0;
+            pos = need;
+        }
+        let full_end = pos + ((data.len() - pos) & (~63usize));
+        md5_blocks(&mut self.state, data, pos, full_end);
+        let rem = data.len() - full_end;
+        if rem > 0 {
+            self.buf[0..rem].copy_from(&data[full_end..data.len()]);
+            self.buf_len = rem;
+        }
+    }
+
+    pub fn finalize(self) -> [u8; 16] {
+        let mut s = self;
+        md5_finish(&mut s.state, &s.buf[0..s.buf_len], s.total_bytes);
+        return md5_digest_bytes(&s.state);
+    }
+}
+
+/// Computes the RFC 1321 MD5 message digest of `data`.
+pub fn md5(data: &[u8]) -> [u8; 16] {
+    let total_len = data.len();
+    if total_len <= 55 {
+        let empty: [u8; 0] = [];
+        return md5_concat_short(data, &empty);
+    }
+    let mut state: [u32; 4] = MD5_IV;
+    let full_end = total_len & (~63usize);
+    md5_blocks(&mut state, data, 0, full_end);
+    md5_finish(&mut state, &data[full_end..total_len], total_len as u64);
+    return md5_digest_bytes(&state);
+}
+
+test fn md5_rfc1321_empty() {
+    let empty: [u8; 0] = [];
+    let expected: [u8; 16] = [
+        0xD4, 0x1D, 0x8C, 0xD9, 0x8F, 0x00, 0xB2, 0x04,
+        0xE9, 0x80, 0x09, 0x98, 0xEC, 0xF8, 0x42, 0x7E,
+    ];
+    let got = md5(&empty);
+    debug.assert(got[0..16].eq(&expected[0..16]), "md5 empty");
+}
+
+test fn md5_rfc1321_a() {
+    let expected: [u8; 16] = [
+        0x0C, 0xC1, 0x75, 0xB9, 0xC0, 0xF1, 0xB6, 0xA8,
+        0x31, 0xC3, 0x99, 0xE2, 0x69, 0x77, 0x26, 0x61,
+    ];
+    let got = md5(mem.str_bytes("a"));
+    debug.assert(got[0..16].eq(&expected[0..16]), "md5 a");
+}
+
+test fn md5_rfc1321_abc() {
+    let expected: [u8; 16] = [
+        0x90, 0x01, 0x50, 0x98, 0x3C, 0xD2, 0x4F, 0xB0,
+        0xD6, 0x96, 0x3F, 0x7D, 0x28, 0xE1, 0x7F, 0x72,
+    ];
+    let got = md5(mem.str_bytes("abc"));
+    debug.assert(got[0..16].eq(&expected[0..16]), "md5 abc");
+}
+
+test fn md5_rfc1321_message_digest() {
+    let expected: [u8; 16] = [
+        0xF9, 0x6B, 0x69, 0x7D, 0x7C, 0xB7, 0x93, 0x8D,
+        0x52, 0x5A, 0x2F, 0x31, 0xAA, 0xF1, 0x61, 0xD0,
+    ];
+    let got = md5(mem.str_bytes("message digest"));
+    debug.assert(got[0..16].eq(&expected[0..16]), "md5 message digest");
+}
+
+test fn md5_rfc1321_alphabet() {
+    let expected: [u8; 16] = [
+        0xC3, 0xFC, 0xD3, 0xD7, 0x61, 0x92, 0xE4, 0x00,
+        0x7D, 0xFB, 0x49, 0x6C, 0xCA, 0x67, 0xE1, 0x3B,
+    ];
+    let got = md5(mem.str_bytes("abcdefghijklmnopqrstuvwxyz"));
+    debug.assert(got[0..16].eq(&expected[0..16]), "md5 alphabet");
+}
+
+test fn md5_rfc1321_multiblock() {
+    // 62 bytes -> triggers 2-block padding (rem=62 > 55)
+    let expected62: [u8; 16] = [
+        0xD1, 0x74, 0xAB, 0x98, 0xD2, 0x77, 0xD9, 0xF5,
+        0xA5, 0x61, 0x1C, 0x2C, 0x9F, 0x41, 0x9D, 0x9F,
+    ];
+    let got62 = md5(mem.str_bytes("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"));
+    debug.assert(got62[0..16].eq(&expected62[0..16]), "md5 62 bytes");
+
+    // 80 bytes -> 1 full block + 16-byte remainder
+    let expected80: [u8; 16] = [
+        0x57, 0xED, 0xF4, 0xA2, 0x2B, 0xE3, 0xC9, 0x55,
+        0xAC, 0x49, 0xDA, 0x2E, 0x21, 0x07, 0xB6, 0x7A,
+    ];
+    let got80 = md5(mem.str_bytes("12345678901234567890123456789012345678901234567890123456789012345678901234567890"));
+    debug.assert(got80[0..16].eq(&expected80[0..16]), "md5 80 bytes");
+}
+
+test fn md5_streaming_matches_oneshot() {
+    let mut msg: [u8; 160] = [0; 160];
+    for i in 0..160usize {
+        msg[i] = ((i * 29 + 3) & 0xFF) as% u8;
+    }
+    let lengths: [usize; 5] = [0, 55, 56, 64, 160];
+    for len_ref in &lengths {
+        let len = *len_ref;
+        let slice = &msg[0..len];
+        let want = md5(slice);
+        let mut h = Md5.new();
+        let mut pos: usize = 0;
+        while pos < len {
+            let step = if len - pos > 11 then 11 else (len - pos);
+            h.update(&slice[pos..(pos + step)]);
+            pos = pos + step;
+        }
+        debug.assert(h.finalize()[0..16].eq(&want[0..16]), "md5 streaming matches oneshot");
+    }
+}
+
+test fn md5_concat_short_matches_oneshot() {
+    let mut msg: [u8; 55] = [0; 55];
+    for i in 0..55usize {
+        msg[i] = ((i * 53 + 7) & 0xFF) as% u8;
+    }
+    for alen in 0..40usize {
+        for blen in 0..16usize {
+            if alen + blen <= 55 {
+                let want = md5(&msg[0..(alen + blen)]);
+                let got = md5_concat_short(&msg[0..alen], &msg[alen..(alen + blen)]);
+                debug.assert(got[0..16].eq(&want[0..16]), "md5_concat_short matches md5");
+            }
+        }
+    }
+}

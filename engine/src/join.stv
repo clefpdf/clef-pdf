@@ -1,0 +1,284 @@
+// Reads a part (part.stv) and checks everything on which the document relies, before it takes anything of it. What the objects and the
+// content say in PDF syntax is not checked.
+
+import gradient;
+import num;
+import part;
+import std.string;
+import std.vec;
+import type0;
+
+// What the document has.
+pub view struct Known {
+    pub token: u32,
+    pub raster: bool,
+    pub faces: &[type0.Face],
+    pub images: &[part.Image],
+    pub templates: usize,
+}
+
+// PDF text and the places in it where object numbers belong.
+pub struct Body {
+    pub text: part.Span,
+    // Position and target, 4 bytes each, by turns.
+    pub refs: part.Span,
+}
+
+impl Copy for Body {}
+
+const NO_SPAN: part.Span = part.Span.{ at: 0, len: 0 };
+const NO_BODY: Body = Body.{ text: NO_SPAN, refs: NO_SPAN };
+
+pub struct Entry {
+    pub kind: u32,
+    // A font, or the index of a mark in the part.
+    pub id: u32,
+    pub hashed: bool,
+    pub hash: part.Span,
+    pub body: Body,
+    pub data: part.Span,
+}
+
+impl Copy for Entry {}
+
+pub struct Glyph {
+    pub font: u32,
+    pub gid: u16,
+    pub shown: bool,
+    pub text: part.Span,
+}
+
+impl Copy for Glyph {}
+
+pub struct Place {
+    pub kind: u32,
+    pub image: u32,
+    pub v: [f64; 10],
+    pub text: part.Span,
+}
+
+impl Copy for Place {}
+
+// A template that the part shows, and how many layers are open around it.
+pub struct Shown {
+    pub id: u32,
+    pub layers: u32,
+}
+
+impl Copy for Shown {}
+
+pub struct Part {
+    // 0 for a page.
+    pub template: u32,
+    pub blends: bool,
+    pub w: f64,
+    pub h: f64,
+    pub entries: vec.Vec<Entry>,
+    pub glyphs: vec.Vec<Glyph>,
+    pub places: vec.Vec<Place>,
+    pub marks: vec.Vec<gradient.Mark>,
+    // The most layers inside each other in the part itself.
+    pub layers: u32,
+    pub templates: vec.Vec<Shown>,
+    pub resources: Body,
+    pub content: part.Span,
+}
+
+fn read_body(r: &mut part.Reader) -> Body {
+    let text = r.bytes();
+    let n = r.u32() as usize;
+    return Body.{ text: text, refs: r.skip(n * 8) };
+}
+
+// A target of `body` is the number of an entry below `entries`, or an id that the document and the part know.
+fn check_body(b: &[u8], body: Body, entries: usize, p: &Part, doc: &Known) -> bool {
+    let mut last: usize = 0;
+    for i in 0..body.refs.len / 8 {
+        let at = num.read_u32(b, body.refs.at + 8 * i) as usize;
+        let target = num.read_u32(b, body.refs.at + 8 * i + 4);
+        let kind = target & ~part.INDEX;
+        let n = (target & part.INDEX) as usize;
+        if at < last || at > body.text.len || n == 0 {
+            return false;
+        }
+        last = at;
+        if kind == part.OBJECT {
+            if n >= entries {
+                return false;
+            }
+        } else if kind == part.FONT {
+            if n > doc.faces.len() {
+                return false;
+            }
+        } else if kind == part.IMAGE {
+            if n > doc.images.len() {
+                return false;
+            }
+        } else {
+            // The list rises.
+            let mut low: usize = 0;
+            let mut high = p.templates.len();
+            while low < high {
+                let middle = (low + high) / 2;
+                if (p.templates[middle].id as usize) < n {
+                    low = middle + 1;
+                } else {
+                    high = middle;
+                }
+            }
+            if low == p.templates.len() || (p.templates[low].id as usize) != n {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+fn is_hex(b: &[u8]) -> bool {
+    for c in b {
+        if !((*c >= 48 && *c <= 57) || (*c >= 65 && *c <= 70)) {
+            return false;
+        }
+    }
+    return (b.len() & 3) == 0;
+}
+
+// `own`: this engine instance has just made it, so the checksum is not needed.
+pub fn read(b: &[u8], doc: &Known, own: bool) -> Option<Part> {
+    if b.len() < part.HEAD || (b.len() & 3) != 0 {
+        return Option.None;
+    }
+    let mut r = part.Reader.new(b, 0);
+    let known = r.u32() == part.MAGIC && r.u32() == part.VERSION && (r.u32() as usize) == b.len();
+    let sum = (r.u32() as u64) | ((r.u32() as u64) << 32);
+    if !known || (!own && sum != part.checksum(&b[part.CHECKED..b.len()])) || r.u32() != doc.token {
+        return Option.None;
+    }
+    let template = r.u32();
+    let flags = r.u32();
+    let mut p = Part.{
+        template: template,
+        blends: (flags & part.BLENDS) != 0,
+        w: r.f64(),
+        h: r.f64(),
+        entries: vec.Vec::<Entry>.new(),
+        glyphs: vec.Vec::<Glyph>.new(),
+        places: vec.Vec::<Place>.new(),
+        marks: vec.Vec::<gradient.Mark>.new(),
+        layers: 0,
+        templates: vec.Vec::<Shown>.new(),
+        resources: NO_BODY,
+        content: NO_SPAN,
+    };
+    r.is(flags <= part.BLENDS && (template as usize) <= doc.templates);
+    r.is(template != 0 || (p.w > 0.0 && p.h > 0.0 && p.w.is_finite() && p.h.is_finite()));
+
+    let entries = r.u32();
+    for _ in 0..entries {
+        if r.bad {
+            break;
+        }
+        let kind = r.u32();
+        let mut e = Entry.{ kind: kind, id: 0, hashed: false, hash: NO_SPAN, body: NO_BODY, data: NO_SPAN };
+        if kind == part.FONT_NUMBER {
+            e.id = r.u32();
+            r.is(e.id != 0 && (e.id as usize) <= doc.faces.len());
+        } else if kind == part.MARK_IMAGE {
+            e.id = r.u32();
+        } else {
+            r.is(kind == part.PLAIN || kind == part.STREAM);
+            let hashed = r.u32();
+            r.is(hashed <= 1);
+            e.hashed = hashed == 1;
+            e.hash = r.skip(32);
+            e.body = read_body(&mut r);
+            if kind == part.STREAM {
+                e.data = r.bytes();
+            }
+        }
+        p.entries.push(e);
+    }
+
+    let fonts = r.u32();
+    for _ in 0..fonts {
+        if r.bad {
+            break;
+        }
+        let id = r.u32();
+        r.is(id != 0 && (id as usize) <= doc.faces.len());
+        let n = r.u32();
+        if r.bad {
+            break;
+        }
+        for _ in 0..n {
+            if r.bad {
+                break;
+            }
+            let g = r.u32();
+            let text = r.bytes();
+            r.is((g >> 17) == 0 && (g & 0xFFFF) < doc.faces[(id - 1) as usize].glyph_count() && is_hex(&b[text.at..text.at + text.len]));
+            p.glyphs.push(Glyph.{ font: id, gid: g as% u16, shown: (g >> 16) != 0, text: text });
+        }
+    }
+
+    let places = r.u32();
+    r.is(template == 0 || places == 0);
+    for _ in 0..places {
+        if r.bad {
+            break;
+        }
+        let kind = r.u32();
+        let mut x = Place.{ kind: kind, image: 0, v: [0.0; 10], text: NO_SPAN };
+        r.is(kind >= part.LINK_URI && kind <= part.FORM);
+        if kind == part.FORM {
+            x.image = r.u32();
+            r.is(x.image != 0 && (x.image as usize) <= doc.images.len());
+        }
+        for i in 0..(if kind == part.FORM then 10usize else if kind == part.DEST then 2usize else 4usize) {
+            x.v[i] = r.f64();
+        }
+        if kind != part.FORM {
+            x.text = r.bytes();
+            r.is(string.valid_utf8(&b[x.text.at..x.text.at + x.text.len]));
+        }
+        p.places.push(x);
+    }
+
+    let marks = r.u32();
+    r.is(doc.raster || marks == 0);
+    for _ in 0..marks {
+        if r.bad {
+            break;
+        }
+        p.marks.push(gradient.read_mark(&mut r, template != 0));
+    }
+
+    p.layers = r.u32();
+    let shown = r.u32();
+    let below = if template != 0 then template else (doc.templates as% u32) + 1;
+    r.is(p.layers <= 0xFFFF);
+    let mut last: u32 = 0;
+    for _ in 0..shown {
+        if r.bad {
+            break;
+        }
+        let id = r.u32();
+        let layers = r.u32();
+        r.is(id > last && id < below && layers <= 0xFFFF);
+        last = id;
+        p.templates.push(Shown.{ id: id, layers: layers });
+    }
+
+    p.resources = read_body(&mut r);
+    p.content = r.bytes();
+    if r.bad || r.at != b.len() {
+        return Option.None;
+    }
+    for i in 0..p.entries.len() {
+        let e = p.entries[i];
+        if (e.kind == part.MARK_IMAGE && (e.id as usize) >= p.marks.len()) || !check_body(b, e.body, i + 1, &p, doc) {
+            return Option.None;
+        }
+    }
+    return if check_body(b, p.resources, p.entries.len() + 1, &p, doc) then Option.Some(p) else Option.None;
+}

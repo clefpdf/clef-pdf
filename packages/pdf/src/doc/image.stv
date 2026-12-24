@@ -1,0 +1,440 @@
+// Image embedding for PDF 1.7 (JPEG pass-through and PNG FlateDecode + SMask).
+
+import cos.doc;
+import cos.types;
+import cos.writer;
+import error;
+import flate.deflate;
+import jpeg;
+import jpx;
+import png;
+import std.cmp;
+import std.debug;
+import std.idx;
+import std.mem;
+import std.vec;
+
+pub enum PdfColorSpace {
+    DeviceGray,
+    DeviceRGB,
+    DeviceCMYK,
+}
+
+impl Copy for PdfColorSpace {}
+
+impl cmp.Eq for PdfColorSpace {
+    fn eq(&self, other: &Self) -> bool {
+        return match (*self, *other) {
+            (PdfColorSpace.DeviceGray, PdfColorSpace.DeviceGray) => true,
+            (PdfColorSpace.DeviceRGB, PdfColorSpace.DeviceRGB) => true,
+            (PdfColorSpace.DeviceCMYK, PdfColorSpace.DeviceCMYK) => true,
+            _ => false,
+        };
+    }
+}
+
+pub struct EmbeddedImage {
+    pub width: u32,
+    pub height: u32,
+    pub bits_per_component: u8,
+    pub color_space: PdfColorSpace,
+    pub is_jpeg: bool,
+    pub is_jpx: bool,
+    pub decode_invert: bool,
+    pub data: vec.Vec<u8>,
+    pub smask_data: vec.Vec<u8>,
+}
+
+fn map_jpeg_err(_err: jpeg.JpegError) -> error.PdfError {
+    return error.PdfError.InvalidStream;
+}
+
+fn map_jpx_err(_err: jpx.JpxError) -> error.PdfError {
+    return error.PdfError.InvalidStream;
+}
+
+fn map_png_err(_err: png.PngError) -> error.PdfError {
+    return error.PdfError.InvalidStream;
+}
+
+fn map_jpeg_color_space(cs: jpeg.JpegColorSpace) -> PdfColorSpace {
+    return match cs {
+        jpeg.JpegColorSpace.Grayscale => PdfColorSpace.DeviceGray,
+        jpeg.JpegColorSpace.Rgb | jpeg.JpegColorSpace.YCbCr => PdfColorSpace.DeviceRGB,
+        jpeg.JpegColorSpace.Cmyk => PdfColorSpace.DeviceCMYK,
+        jpeg.JpegColorSpace.Ycck => PdfColorSpace.DeviceCMYK,
+    };
+}
+
+fn map_jpx_color_space(cs: jpx.JpxColorSpace, components: u16) -> PdfColorSpace {
+    match cs {
+        jpx.JpxColorSpace.Grayscale => { return PdfColorSpace.DeviceGray; }
+        jpx.JpxColorSpace.Rgb => { return PdfColorSpace.DeviceRGB; }
+        jpx.JpxColorSpace.Cmyk => { return PdfColorSpace.DeviceCMYK; }
+        jpx.JpxColorSpace.Unknown => {
+            if components == 1 {
+                return PdfColorSpace.DeviceGray;
+            }
+            if components == 4 {
+                return PdfColorSpace.DeviceCMYK;
+            }
+            return PdfColorSpace.DeviceRGB;
+        }
+    }
+}
+
+fn map_png_color_space(ct: png.PngColorType) -> PdfColorSpace {
+    return match ct {
+        png.PngColorType.Grayscale => PdfColorSpace.DeviceGray,
+        png.PngColorType.GrayscaleAlpha => PdfColorSpace.DeviceGray,
+        png.PngColorType.Rgb => PdfColorSpace.DeviceRGB,
+        png.PngColorType.Indexed => PdfColorSpace.DeviceRGB,
+        png.PngColorType.Rgba => PdfColorSpace.DeviceRGB,
+    };
+}
+
+fn color_space_name(cs: PdfColorSpace) -> &str {
+    return match cs {
+        PdfColorSpace.DeviceGray => "DeviceGray",
+        PdfColorSpace.DeviceRGB => "DeviceRGB",
+        PdfColorSpace.DeviceCMYK => "DeviceCMYK",
+    };
+}
+
+pub fn from_jpeg(jpeg_bytes: &[u8]) -> Result<EmbeddedImage, error.PdfError> {
+    let info = jpeg.parse_header(jpeg_bytes).map_err(map_jpeg_err)?;
+    let cs = map_jpeg_color_space(info.color_space);
+    let decode_invert = info.components == 4 && info.adobe_transform >= 0;
+    return Result.Ok(EmbeddedImage.{
+        width: info.width as u32,
+        height: info.height as u32,
+        bits_per_component: info.bits_per_component,
+        color_space: cs,
+        is_jpeg: true,
+        is_jpx: false,
+        decode_invert: decode_invert,
+        data: vec.Vec.from_slice(jpeg_bytes),
+        smask_data: vec.Vec::<u8>.new(),
+    });
+}
+
+pub fn from_jpx(jpx_bytes: &[u8]) -> Result<EmbeddedImage, error.PdfError> {
+    let info = jpx.parse_header(jpx_bytes).map_err(map_jpx_err)?;
+    if jpx.reduce_to_fit(info.width, info.height) > 0 {
+        return Result.Err(map_jpx_err(jpx.JpxError.DimensionsExceeded));
+    }
+    let cs = map_jpx_color_space(info.color_space, info.components);
+    return Result.Ok(EmbeddedImage.{
+        width: info.width,
+        height: info.height,
+        bits_per_component: info.bits_per_component,
+        color_space: cs,
+        is_jpeg: false,
+        is_jpx: true,
+        decode_invert: false,
+        data: vec.Vec.from_slice(jpx_bytes),
+        smask_data: vec.Vec::<u8>.new(),
+    });
+}
+
+pub fn from_png(png_bytes: &[u8]) -> Result<EmbeddedImage, error.PdfError> {
+    let img = png.decode_png(png_bytes).map_err(map_png_err)?;
+    let cs = map_png_color_space(img.color_type);
+    let data = deflate.zlib_compress(img.pixels.as_slice());
+    let mut smask_data = vec.Vec::<u8>.new();
+    if !img.alpha.is_empty() {
+        smask_data = deflate.zlib_compress(img.alpha.as_slice());
+    }
+    return Result.Ok(EmbeddedImage.{
+        width: img.width,
+        height: img.height,
+        bits_per_component: img.bit_depth,
+        color_space: cs,
+        is_jpeg: false,
+        is_jpx: false,
+        decode_invert: false,
+        data: data,
+        smask_data: smask_data,
+    });
+}
+
+pub fn write_image_xobject(
+    store: &mut types.CosStore,
+    objs: &mut vec.Vec<writer.IndirectObj>,
+    next_num: &mut u32,
+    img: &EmbeddedImage,
+) -> types.ObjRef {
+    let mut smask_ref: Option<types.ObjRef> = Option.None;
+    if !img.smask_data.is_empty() {
+        let sref = types.ObjRef.{ num: *next_num, gen: 0 };
+        *next_num = *next_num + 1;
+
+        let mut smask_dict = vec.Vec::<types.DictEntry>.new();
+        types.entries_set(&mut smask_dict, "Type", store.add_name("XObject"));
+        types.entries_set(&mut smask_dict, "Subtype", store.add_name("Image"));
+        types.entries_set(&mut smask_dict, "Width", store.add_int(img.width as i64));
+        types.entries_set(&mut smask_dict, "Height", store.add_int(img.height as i64));
+        types.entries_set(&mut smask_dict, "ColorSpace", store.add_name("DeviceGray"));
+        types.entries_set(&mut smask_dict, "BitsPerComponent", store.add_int(8));
+        types.entries_set(&mut smask_dict, "Filter", store.add_name("FlateDecode"));
+
+        let smask_id = store.add_stream(smask_dict, vec.Vec.from_slice(img.smask_data.as_slice()));
+        objs.push(writer.IndirectObj.{ obj_ref: sref, id: smask_id });
+        smask_ref = Option.Some(sref);
+    }
+
+    let img_ref = types.ObjRef.{ num: *next_num, gen: 0 };
+    *next_num = *next_num + 1;
+
+    let mut img_dict = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut img_dict, "Type", store.add_name("XObject"));
+    types.entries_set(&mut img_dict, "Subtype", store.add_name("Image"));
+    types.entries_set(&mut img_dict, "Width", store.add_int(img.width as i64));
+    types.entries_set(&mut img_dict, "Height", store.add_int(img.height as i64));
+    types.entries_set(&mut img_dict, "ColorSpace", store.add_name(color_space_name(img.color_space)));
+    types.entries_set(&mut img_dict, "BitsPerComponent", store.add_int(img.bits_per_component as i64));
+    let filter_name = if img.is_jpx then "JPXDecode" else if img.is_jpeg then "DCTDecode" else "FlateDecode";
+    types.entries_set(&mut img_dict, "Filter", store.add_name(filter_name));
+
+    if img.decode_invert {
+        let mut decode_arr = vec.Vec::<idx.Id<types.ObjSlot>>.with_capacity(8);
+        for _ in 0..4usize {
+            decode_arr.push(store.add_int(1));
+            decode_arr.push(store.add_int(0));
+        }
+        types.entries_set(&mut img_dict, "Decode", store.add_array(decode_arr));
+    }
+
+    match smask_ref {
+        Option.Some(sref) => {
+            types.entries_set(&mut img_dict, "SMask", store.add_ref(sref));
+        }
+        Option.None => {}
+    }
+
+    let img_id = store.add_stream(img_dict, vec.Vec.from_slice(img.data.as_slice()));
+    objs.push(writer.IndirectObj.{ obj_ref: img_ref, id: img_id });
+    return img_ref;
+}
+
+fn add_minimal_catalog(store: &mut types.CosStore, objs: &mut vec.Vec<writer.IndirectObj>) -> types.ObjRef {
+    let root_ref = types.ObjRef.{ num: 1, gen: 0 };
+    let mut cat = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut cat, "Type", store.add_name("Catalog"));
+    let cat_id = store.add_dict(cat);
+    objs.push(writer.IndirectObj.{ obj_ref: root_ref, id: cat_id });
+    return root_ref;
+}
+
+test fn png_rgb_roundtrip_xobject_and_pdf() {
+    let w: u32 = 3;
+    let h: u32 = 2;
+    let rgb: [u8; 18] = [
+        255, 0, 0,
+        0, 255, 0,
+        0, 0, 255,
+        10, 20, 30,
+        40, 50, 60,
+        200, 210, 220,
+    ];
+    let png_bytes = png.encode_rgb_png(w, h, &rgb);
+    let emb = from_png(png_bytes.as_slice()).unwrap();
+    debug.assert(emb.width == 3 && emb.height == 2, "rgb png dimensions");
+    debug.assert(emb.bits_per_component == 8, "rgb png 8 bpc");
+    debug.assert(emb.color_space.eq(&PdfColorSpace.DeviceRGB), "rgb png DeviceRGB");
+    debug.assert(!emb.is_jpeg && !emb.decode_invert, "rgb png flags");
+    debug.assert(emb.smask_data.is_empty(), "rgb png has no smask");
+
+    let mut store = types.CosStore.new();
+    let mut objs = vec.Vec::<writer.IndirectObj>.new();
+    let root_ref = add_minimal_catalog(&mut store, &mut objs);
+    let mut next_num: u32 = 2;
+    let img_ref = write_image_xobject(&mut store, &mut objs, &mut next_num, &emb);
+    debug.assert(img_ref.num == 2 && next_num == 3, "rgb png allocated single obj");
+
+    let pdf_bytes = writer.write_pdf(&store, objs.as_slice(), root_ref, Option.None);
+    let mut d = doc.open(pdf_bytes).unwrap();
+    let img_id = d.get_object(img_ref.num).unwrap();
+    debug.assert(mem.str_bytes(d.store.dict_get_name(img_id, "Type").unwrap()).eq(mem.str_bytes("XObject")), "Type XObject");
+    debug.assert(mem.str_bytes(d.store.dict_get_name(img_id, "Subtype").unwrap()).eq(mem.str_bytes("Image")), "Subtype Image");
+    debug.assert(d.store.dict_get_int(img_id, "Width").unwrap() == 3, "Width 3");
+    debug.assert(d.store.dict_get_int(img_id, "Height").unwrap() == 2, "Height 2");
+    debug.assert(mem.str_bytes(d.store.dict_get_name(img_id, "ColorSpace").unwrap()).eq(mem.str_bytes("DeviceRGB")), "ColorSpace DeviceRGB");
+    debug.assert(d.store.dict_get_int(img_id, "BitsPerComponent").unwrap() == 8, "BitsPerComponent 8");
+    debug.assert(mem.str_bytes(d.store.dict_get_name(img_id, "Filter").unwrap()).eq(mem.str_bytes("FlateDecode")), "Filter FlateDecode");
+    debug.assert(d.store.dict_get(img_id, "SMask").is_none(), "no SMask on opaque RGB PNG");
+    debug.assert(d.store.dict_get(img_id, "Decode").is_none(), "no Decode on PNG");
+
+    let decoded = d.decode_stream(img_id).unwrap();
+    debug.assert(decoded.as_slice().eq(&rgb), "decoded RGB stream matches pixels");
+}
+
+test fn png_rgba_smask_xobject_and_pdf() {
+    let w: u32 = 2;
+    let h: u32 = 2;
+    let rgba: [u8; 16] = [
+        10, 20, 30, 255,
+        40, 50, 60, 128,
+        70, 80, 90, 64,
+        100, 110, 120, 0,
+    ];
+    let exp_rgb: [u8; 12] = [
+        10, 20, 30,
+        40, 50, 60,
+        70, 80, 90,
+        100, 110, 120,
+    ];
+    let exp_alpha: [u8; 4] = [255, 128, 64, 0];
+
+    let png_bytes = png.encode_rgba_png(w, h, &rgba);
+    let emb = from_png(png_bytes.as_slice()).unwrap();
+    debug.assert(emb.width == 2 && emb.height == 2, "rgba dimensions");
+    debug.assert(emb.color_space.eq(&PdfColorSpace.DeviceRGB), "rgba DeviceRGB");
+    debug.assert(!emb.smask_data.is_empty(), "rgba produces smask_data");
+
+    let mut store = types.CosStore.new();
+    let mut objs = vec.Vec::<writer.IndirectObj>.new();
+    let root_ref = add_minimal_catalog(&mut store, &mut objs);
+    let mut next_num: u32 = 2;
+    let img_ref = write_image_xobject(&mut store, &mut objs, &mut next_num, &emb);
+    debug.assert(img_ref.num == 3 && next_num == 4, "rgba allocated smask(2) and img(3)");
+
+    let pdf_bytes = writer.write_pdf(&store, objs.as_slice(), root_ref, Option.None);
+    let mut d = doc.open(pdf_bytes).unwrap();
+
+    let img_id = d.get_object(img_ref.num).unwrap();
+    debug.assert(mem.str_bytes(d.store.dict_get_name(img_id, "ColorSpace").unwrap()).eq(mem.str_bytes("DeviceRGB")), "img ColorSpace DeviceRGB");
+    debug.assert(mem.str_bytes(d.store.dict_get_name(img_id, "Filter").unwrap()).eq(mem.str_bytes("FlateDecode")), "img Filter FlateDecode");
+    let smask_ref = d.store.dict_get_ref(img_id, "SMask").unwrap();
+    debug.assert(smask_ref.num == 2, "SMask points to obj 2");
+
+    let smask_id = d.get_object(smask_ref.num).unwrap();
+    debug.assert(mem.str_bytes(d.store.dict_get_name(smask_id, "Type").unwrap()).eq(mem.str_bytes("XObject")), "smask Type XObject");
+    debug.assert(mem.str_bytes(d.store.dict_get_name(smask_id, "Subtype").unwrap()).eq(mem.str_bytes("Image")), "smask Subtype Image");
+    debug.assert(d.store.dict_get_int(smask_id, "Width").unwrap() == 2, "smask Width 2");
+    debug.assert(d.store.dict_get_int(smask_id, "Height").unwrap() == 2, "smask Height 2");
+    debug.assert(mem.str_bytes(d.store.dict_get_name(smask_id, "ColorSpace").unwrap()).eq(mem.str_bytes("DeviceGray")), "smask ColorSpace DeviceGray");
+    debug.assert(d.store.dict_get_int(smask_id, "BitsPerComponent").unwrap() == 8, "smask BitsPerComponent 8");
+    debug.assert(mem.str_bytes(d.store.dict_get_name(smask_id, "Filter").unwrap()).eq(mem.str_bytes("FlateDecode")), "smask Filter FlateDecode");
+
+    let dec_rgb = d.decode_stream(img_id).unwrap();
+    debug.assert(dec_rgb.as_slice().eq(&exp_rgb), "rgba color stream matches RGB pixels");
+    let dec_alpha = d.decode_stream(smask_id).unwrap();
+    debug.assert(dec_alpha.as_slice().eq(&exp_alpha), "rgba smask stream matches alpha pixels");
+}
+
+test fn jpeg_color_spaces_decode_invert_and_errors() {
+    // 1) Grayscale JPEG (200x100)
+    let gray_jpeg: [u8; 15] = [
+        0xFF, 0xD8,
+        0xFF, 0xC0, 0x00, 0x0B,
+        0x08,
+        0x00, 0x64,
+        0x00, 0xC8,
+        0x01,
+        0x01, 0x11, 0x00,
+    ];
+    let g_emb = from_jpeg(&gray_jpeg).unwrap();
+    debug.assert(g_emb.width == 200 && g_emb.height == 100, "gray jpeg dims");
+    debug.assert(g_emb.bits_per_component == 8 && g_emb.is_jpeg && !g_emb.decode_invert, "gray jpeg flags");
+    debug.assert(g_emb.color_space.eq(&PdfColorSpace.DeviceGray), "gray jpeg DeviceGray");
+
+    // 2) YCbCr JPEG (640x480)
+    let ycbcr_jpeg: [u8; 21] = [
+        0xFF, 0xD8,
+        0xFF, 0xC0, 0x00, 0x11,
+        0x08,
+        0x01, 0xE0,
+        0x02, 0x80,
+        0x03,
+        0x01, 0x22, 0x00,
+        0x02, 0x11, 0x01,
+        0x03, 0x11, 0x01,
+    ];
+    let y_emb = from_jpeg(&ycbcr_jpeg).unwrap();
+    debug.assert(y_emb.width == 640 && y_emb.height == 480, "ycbcr jpeg dims");
+    debug.assert(y_emb.color_space.eq(&PdfColorSpace.DeviceRGB), "ycbcr jpeg DeviceRGB");
+    debug.assert(y_emb.is_jpeg && !y_emb.decode_invert, "ycbcr jpeg flags");
+
+    // 3) Adobe APP14 YCCK JPEG (96x80, transform=2 -> DeviceCMYK + decode_invert=true)
+    let ycck_jpeg: [u8; 40] = [
+        0xFF, 0xD8,
+        0xFF, 0xEE, 0x00, 0x0E,
+        0x41, 0x64, 0x6F, 0x62, 0x65,
+        0x00, 0x64, 0x00, 0x00, 0x00, 0x00,
+        0x02,
+        0xFF, 0xC0, 0x00, 0x14,
+        0x08,
+        0x00, 0x50,
+        0x00, 0x60,
+        0x04,
+        0x01, 0x11, 0x00,
+        0x02, 0x11, 0x01,
+        0x03, 0x11, 0x01,
+        0x04, 0x11, 0x00,
+    ];
+    let c_emb = from_jpeg(&ycck_jpeg).unwrap();
+    debug.assert(c_emb.width == 96 && c_emb.height == 80, "ycck jpeg dims");
+    debug.assert(c_emb.color_space.eq(&PdfColorSpace.DeviceCMYK), "ycck jpeg DeviceCMYK");
+    debug.assert(c_emb.is_jpeg && c_emb.decode_invert, "ycck jpeg decode_invert");
+
+    // Write all 3 JPEG XObjects into a PDF and verify via doc.open
+    let mut store = types.CosStore.new();
+    let mut objs = vec.Vec::<writer.IndirectObj>.new();
+    let root_ref = add_minimal_catalog(&mut store, &mut objs);
+    let mut next_num: u32 = 2;
+    let g_ref = write_image_xobject(&mut store, &mut objs, &mut next_num, &g_emb);
+    let y_ref = write_image_xobject(&mut store, &mut objs, &mut next_num, &y_emb);
+    let c_ref = write_image_xobject(&mut store, &mut objs, &mut next_num, &c_emb);
+    debug.assert(next_num == 5, "3 jpegs allocated 3 objects");
+
+    let pdf_bytes = writer.write_pdf(&store, objs.as_slice(), root_ref, Option.None);
+    let mut d = doc.open(pdf_bytes).unwrap();
+
+    let g_id = d.get_object(g_ref.num).unwrap();
+    debug.assert(mem.str_bytes(d.store.dict_get_name(g_id, "Filter").unwrap()).eq(mem.str_bytes("DCTDecode")), "gray Filter DCTDecode");
+    debug.assert(mem.str_bytes(d.store.dict_get_name(g_id, "ColorSpace").unwrap()).eq(mem.str_bytes("DeviceGray")), "gray ColorSpace");
+    debug.assert(d.store.dict_get_int(g_id, "Width").unwrap() == 200, "gray Width");
+    debug.assert(d.store.dict_get_int(g_id, "Height").unwrap() == 100, "gray Height");
+    debug.assert(d.store.dict_get(g_id, "Decode").is_none(), "gray has no Decode");
+
+    let y_id = d.get_object(y_ref.num).unwrap();
+    debug.assert(mem.str_bytes(d.store.dict_get_name(y_id, "Filter").unwrap()).eq(mem.str_bytes("DCTDecode")), "ycbcr Filter DCTDecode");
+    debug.assert(mem.str_bytes(d.store.dict_get_name(y_id, "ColorSpace").unwrap()).eq(mem.str_bytes("DeviceRGB")), "ycbcr ColorSpace");
+    debug.assert(d.store.dict_get(y_id, "Decode").is_none(), "ycbcr has no Decode");
+
+    let c_id = d.get_object(c_ref.num).unwrap();
+    debug.assert(mem.str_bytes(d.store.dict_get_name(c_id, "Filter").unwrap()).eq(mem.str_bytes("DCTDecode")), "ycck Filter DCTDecode");
+    debug.assert(mem.str_bytes(d.store.dict_get_name(c_id, "ColorSpace").unwrap()).eq(mem.str_bytes("DeviceCMYK")), "ycck ColorSpace");
+    match d.store.get(c_id) {
+        types.CosObj.Stream(_) => {
+            debug.assert(d.stream_data_slice(c_id).eq(&ycck_jpeg), "ycck raw stream matches input JPEG");
+        }
+        _ => { debug.assert(false, "expected Stream for ycck"); }
+    }
+    let dec_id = d.store.dict_get(c_id, "Decode").unwrap();
+    match d.store.get(dec_id) {
+        types.CosObj.Array(arr) => {
+            debug.assert(arr.len() == 8, "CMYK Decode array length 8");
+            for i in 0..8usize {
+                let expected = if (i % 2) == 0 then 1i64 else 0;
+                match d.store.get(arr[i]) {
+                    types.CosObj.Int(v) => { debug.assert(*v == expected, "CMYK Decode [1 0 1 0 1 0 1 0]"); }
+                    _ => { debug.assert(false, "expected Int in Decode array"); }
+                }
+            }
+        }
+        _ => { debug.assert(false, "expected Array for Decode"); }
+    }
+
+    // 4) Error handling for invalid JPEG and invalid PNG
+    let bad_bytes: [u8; 4] = [0x01, 0x02, 0x03, 0x04];
+    match from_jpeg(&bad_bytes) {
+        Result.Err(error.PdfError.InvalidStream) => {}
+        _ => { debug.assert(false, "invalid JPEG -> InvalidStream"); }
+    }
+    match from_png(&gray_jpeg) {
+        Result.Err(error.PdfError.InvalidStream) => {}
+        _ => { debug.assert(false, "invalid PNG -> InvalidStream"); }
+    }
+}

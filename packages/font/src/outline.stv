@@ -1,0 +1,830 @@
+// Vector glyph outline extraction (TrueType `glyf`/`loca` & OpenType `CFF `).
+
+import cff_outline;
+import outline_types;
+import sfnt;
+import std.debug;
+import std.mem;
+import std.vec;
+
+pub type PathSegKind = outline_types.PathSegKind;
+pub type PathSeg = outline_types.PathSeg;
+pub type GlyphOutline = outline_types.GlyphOutline;
+
+struct GlyfPoint {
+    x: f32,
+    y: f32,
+    on_curve: bool,
+}
+
+impl Copy for GlyfPoint {}
+
+const GLYF_ON_CURVE: u8 = 0x01;
+const GLYF_X_SHORT: u8 = 0x02;
+const GLYF_Y_SHORT: u8 = 0x04;
+const GLYF_REPEAT: u8 = 0x08;
+const GLYF_X_SAME_OR_POS: u8 = 0x10;
+const GLYF_Y_SAME_OR_POS: u8 = 0x20;
+
+const COMP_ARG_WORDS: u16 = 0x0001;
+const COMP_ARGS_XY: u16 = 0x0002;
+const COMP_SCALE: u16 = 0x0008;
+const COMP_MORE: u16 = 0x0020;
+const COMP_XY_SCALE: u16 = 0x0040;
+const COMP_TWO_BY_TWO: u16 = 0x0080;
+const COMP_SCALED_OFFSET: u16 = 0x0800;
+const MAX_COMPOUND_COMPONENTS: usize = 512;
+const MAX_OUTLINE_SEGS: usize = 65536;
+
+fn loca_glyph_range(
+    loca: &[u8],
+    index_to_loc_format: i16,
+    gid: u16,
+    glyf_len: usize,
+) -> Result<(usize, usize), sfnt.FontError> {
+    let g = gid as usize;
+    let mut start: usize = 0;
+    let mut end: usize = 0;
+    if index_to_loc_format == 0 {
+        let off = g * 2;
+        if off + 4 > loca.len() {
+            return Result.Err(sfnt.FontError.UnexpectedEof);
+        }
+        start = (sfnt.read_u16(loca, off)? as usize) * 2;
+        end = (sfnt.read_u16(loca, off + 2)? as usize) * 2;
+    } else if index_to_loc_format == 1 {
+        let off = g * 4;
+        if off + 8 > loca.len() {
+            return Result.Err(sfnt.FontError.UnexpectedEof);
+        }
+        start = sfnt.read_u32(loca, off)? as usize;
+        end = sfnt.read_u32(loca, off + 4)? as usize;
+    } else {
+        return Result.Err(sfnt.FontError.InvalidTable);
+    }
+    if start > end || end > glyf_len {
+        return Result.Err(sfnt.FontError.InvalidTable);
+    }
+    return Result.Ok((start, end));
+}
+
+fn push_transformed_seg(
+    kind: PathSegKind,
+    x1: f32,
+    y1: f32,
+    x2: f32,
+    y2: f32,
+    m00: f32,
+    m01: f32,
+    m10: f32,
+    m11: f32,
+    tx: f32,
+    ty: f32,
+    out: &mut vec.Vec<PathSeg>,
+) {
+    let tx1 = m00 * x1 + m01 * y1 + tx;
+    let ty1 = m10 * x1 + m11 * y1 + ty;
+    let tx2 = m00 * x2 + m01 * y2 + tx;
+    let ty2 = m10 * x2 + m11 * y2 + ty;
+    out.push(PathSeg.{ kind: kind, x1: tx1, y1: ty1, x2: tx2, y2: ty2 });
+}
+
+fn emit_contour(
+    pts: &[GlyfPoint],
+    m00: f32,
+    m01: f32,
+    m10: f32,
+    m11: f32,
+    tx: f32,
+    ty: f32,
+    out: &mut vec.Vec<PathSeg>,
+) {
+    let n = pts.len();
+    if n == 0 {
+        return;
+    }
+
+    let first = pts[0];
+    let last = pts[n - 1];
+    let mut start_x = first.x;
+    let mut start_y = first.y;
+    let mut start_idx: usize = 0;
+
+    if first.on_curve {
+        start_x = first.x;
+        start_y = first.y;
+        start_idx = 1;
+    } else if last.on_curve {
+        start_x = last.x;
+        start_y = last.y;
+        start_idx = 0;
+    } else {
+        start_x = (last.x + first.x) * 0.5;
+        start_y = (last.y + first.y) * 0.5;
+        start_idx = 0;
+    }
+
+    push_transformed_seg(outline_types.PathSegKind.MoveTo, start_x, start_y, 0.0, 0.0, m00, m01, m10, m11, tx, ty, out);
+
+    let mut has_ctrl = false;
+    let mut cx: f32 = 0.0;
+    let mut cy: f32 = 0.0;
+
+    let steps = if first.on_curve then n - 1 else n;
+    for step in 0..steps {
+        let p = pts[(start_idx + step) % n];
+        if p.on_curve {
+            if has_ctrl {
+                push_transformed_seg(outline_types.PathSegKind.QuadTo, cx, cy, p.x, p.y, m00, m01, m10, m11, tx, ty, out);
+                has_ctrl = false;
+            } else {
+                push_transformed_seg(outline_types.PathSegKind.LineTo, p.x, p.y, 0.0, 0.0, m00, m01, m10, m11, tx, ty, out);
+            }
+        } else {
+            if has_ctrl {
+                let mx = (cx + p.x) * 0.5;
+                let my = (cy + p.y) * 0.5;
+                push_transformed_seg(outline_types.PathSegKind.QuadTo, cx, cy, mx, my, m00, m01, m10, m11, tx, ty, out);
+            }
+            cx = p.x;
+            cy = p.y;
+            has_ctrl = true;
+        }
+    }
+
+    if has_ctrl {
+        push_transformed_seg(outline_types.PathSegKind.QuadTo, cx, cy, start_x, start_y, m00, m01, m10, m11, tx, ty, out);
+    } else if !first.on_curve {
+        // Closed back to synthetic midpoint (!first && !last) or last.on_curve already emitted by loop.
+    } else {
+        push_transformed_seg(outline_types.PathSegKind.LineTo, start_x, start_y, 0.0, 0.0, m00, m01, m10, m11, tx, ty, out);
+    }
+}
+
+fn decode_simple_glyph(
+    gdata: &[u8],
+    num_contours: usize,
+    m00: f32,
+    m01: f32,
+    m10: f32,
+    m11: f32,
+    tx: f32,
+    ty: f32,
+    out: &mut vec.Vec<PathSeg>,
+) -> Result<(), sfnt.FontError> {
+    if num_contours == 0 {
+        return Result.Ok(());
+    }
+    let mut off: usize = 10;
+    let mut prev_end: usize = 0;
+    for ci in 0..num_contours {
+        let ep = sfnt.read_u16(gdata, off)? as usize;
+        off = off + 2;
+        if ci > 0 && ep < prev_end {
+            return Result.Err(sfnt.FontError.InvalidTable);
+        }
+        prev_end = ep;
+    }
+    let num_points = prev_end + 1;
+    out.reserve(num_points + num_contours);
+
+    let instr_len = sfnt.read_u16(gdata, off)? as usize;
+    off = off + 2;
+    if off + instr_len > gdata.len() {
+        return Result.Err(sfnt.FontError.UnexpectedEof);
+    }
+    off = off + instr_len;
+
+    let mut flags = vec.Vec::<u8>.with_capacity(num_points);
+    while flags.len() < num_points {
+        let fl = sfnt.read_u8(gdata, off)?;
+        off = off + 1;
+        flags.push(fl);
+        if (fl & GLYF_REPEAT) != 0 {
+            let rep = sfnt.read_u8(gdata, off)? as usize;
+            off = off + 1;
+            for _ in 0..rep {
+                if flags.len() >= num_points {
+                    return Result.Err(sfnt.FontError.InvalidTable);
+                }
+                flags.push(fl);
+            }
+        }
+    }
+
+    let mut pts = vec.Vec::<GlyfPoint>.filled(
+        num_points,
+        GlyfPoint.{ x: 0.0, y: 0.0, on_curve: false },
+    );
+    let pts_mut = pts.as_mut_slice();
+    let flags_sl = flags.as_slice();
+    let mut cur_x: i32 = 0;
+    for i in 0..num_points {
+        let fl = flags_sl[i];
+        let mut dx: i32 = 0;
+        if (fl & GLYF_X_SHORT) != 0 {
+            let b = sfnt.read_u8(gdata, off)? as i32;
+            off = off + 1;
+            dx = if (fl & GLYF_X_SAME_OR_POS) != 0 then b else -b;
+        } else if (fl & GLYF_X_SAME_OR_POS) == 0 {
+            dx = sfnt.read_i16(gdata, off)? as i32;
+            off = off + 2;
+        }
+        cur_x = cur_x + dx;
+        pts_mut[i].x = cur_x as~ f32;
+    }
+
+    let mut cur_y: i32 = 0;
+    for i in 0..num_points {
+        let fl = flags_sl[i];
+        let mut dy: i32 = 0;
+        if (fl & GLYF_Y_SHORT) != 0 {
+            let b = sfnt.read_u8(gdata, off)? as i32;
+            off = off + 1;
+            dy = if (fl & GLYF_Y_SAME_OR_POS) != 0 then b else -b;
+        } else if (fl & GLYF_Y_SAME_OR_POS) == 0 {
+            dy = sfnt.read_i16(gdata, off)? as i32;
+            off = off + 2;
+        }
+        cur_y = cur_y + dy;
+        pts_mut[i].y = cur_y as~ f32;
+        pts_mut[i].on_curve = (fl & GLYF_ON_CURVE) != 0;
+    }
+
+    let mut c_start: usize = 0;
+    let pts_slice = pts.as_slice();
+    for ci in 0..num_contours {
+        let c_end = (sfnt.read_u16(gdata, 10 + ci * 2)? as usize) + 1;
+        if c_end > c_start {
+            emit_contour(&pts_slice[c_start..c_end], m00, m01, m10, m11, tx, ty, out);
+        }
+        c_start = c_end;
+    }
+    return Result.Ok(());
+}
+
+fn read_f2dot14(data: &[u8], off: usize) -> Result<f32, sfnt.FontError> {
+    let raw = sfnt.read_i16(data, off)?;
+    return Result.Ok((raw as~ f32) / 16384.0);
+}
+
+rec fn decode_glyph_rec(
+    glyf: &[u8],
+    loca: &[u8],
+    index_to_loc_format: i16,
+    num_glyphs: u16,
+    gid: u16,
+    m00: f32,
+    m01: f32,
+    m10: f32,
+    m11: f32,
+    tx: f32,
+    ty: f32,
+    out: &mut vec.Vec<PathSeg>,
+    depth: u32,
+    remaining_components: &mut usize,
+) -> Result<(), sfnt.FontError> {
+    if depth > 8 || *remaining_components == 0 || out.len() > MAX_OUTLINE_SEGS {
+        return Result.Err(sfnt.FontError.InvalidTable);
+    }
+    *remaining_components = *remaining_components - 1;
+    if gid >= num_glyphs {
+        return Result.Err(sfnt.FontError.InvalidTable);
+    }
+    let (start, end) = loca_glyph_range(loca, index_to_loc_format, gid, glyf.len())?;
+    if start == end {
+        return Result.Ok(());
+    }
+    if end - start < 10 {
+        return Result.Err(sfnt.FontError.UnexpectedEof);
+    }
+    let gdata = &glyf[start..end];
+    let num_contours = sfnt.read_i16(gdata, 0)?;
+    if num_contours >= 0 {
+        return decode_simple_glyph(gdata, num_contours as% usize, m00, m01, m10, m11, tx, ty, out);
+    }
+
+    // Compound glyph
+    let mut off: usize = 10;
+    loop {
+        let flags = sfnt.read_u16(gdata, off)?;
+        let comp_gid = sfnt.read_u16(gdata, off + 2)?;
+        off = off + 4;
+
+        let mut arg1: i32 = 0;
+        let mut arg2: i32 = 0;
+        if (flags & COMP_ARG_WORDS) != 0 {
+            arg1 = sfnt.read_i16(gdata, off)? as i32;
+            arg2 = sfnt.read_i16(gdata, off + 2)? as i32;
+            off = off + 4;
+        } else {
+            arg1 = sfnt.read_i8(gdata, off)? as i32;
+            arg2 = sfnt.read_i8(gdata, off + 1)? as i32;
+            off = off + 2;
+        }
+
+        let mut c00: f32 = 1.0;
+        let mut c01: f32 = 0.0;
+        let mut c10: f32 = 0.0;
+        let mut c11: f32 = 1.0;
+        if (flags & COMP_SCALE) != 0 {
+            let s = read_f2dot14(gdata, off)?;
+            off = off + 2;
+            c00 = s;
+            c11 = s;
+        } else if (flags & COMP_XY_SCALE) != 0 {
+            c00 = read_f2dot14(gdata, off)?;
+            c11 = read_f2dot14(gdata, off + 2)?;
+            off = off + 4;
+        } else if (flags & COMP_TWO_BY_TWO) != 0 {
+            c00 = read_f2dot14(gdata, off)?;
+            c10 = read_f2dot14(gdata, off + 2)?;
+            c01 = read_f2dot14(gdata, off + 4)?;
+            c11 = read_f2dot14(gdata, off + 6)?;
+            off = off + 8;
+        }
+
+        let mut ctx = if (flags & COMP_ARGS_XY) != 0 then (arg1 as~ f32) else 0.0;
+        let mut cty = if (flags & COMP_ARGS_XY) != 0 then (arg2 as~ f32) else 0.0;
+        if (flags & COMP_ARGS_XY) != 0 && (flags & COMP_SCALED_OFFSET) != 0 {
+            let sctx = c00 * ctx + c01 * cty;
+            let scty = c10 * ctx + c11 * cty;
+            ctx = sctx;
+            cty = scty;
+        }
+
+        // Compose parent * component: M' = M * C
+        let n00 = m00 * c00 + m01 * c10;
+        let n01 = m00 * c01 + m01 * c11;
+        let n10 = m10 * c00 + m11 * c10;
+        let n11 = m10 * c01 + m11 * c11;
+        let ntx = m00 * ctx + m01 * cty + tx;
+        let nty = m10 * ctx + m11 * cty + ty;
+
+        decode_glyph_rec(
+            glyf,
+            loca,
+            index_to_loc_format,
+            num_glyphs,
+            comp_gid,
+            n00,
+            n01,
+            n10,
+            n11,
+            ntx,
+            nty,
+            out,
+            depth + 1,
+            remaining_components,
+        )?;
+
+        if (flags & COMP_MORE) == 0 {
+            break;
+        }
+    }
+    return Result.Ok(());
+}
+
+pub struct OutlineFontIndex {
+    is_cff: bool,
+    ttf_glyf_off: usize,
+    ttf_glyf_len: usize,
+    ttf_loca_off: usize,
+    ttf_loca_len: usize,
+    index_to_loc_format: i16,
+    num_glyphs: u16,
+    units_per_em: u16,
+    cff_info: cff_outline.CffParsedInfo,
+}
+
+pub fn parse_outline_font_index(font_bytes: &[u8]) -> Result<OutlineFontIndex, sfnt.FontError> {
+    if cff_outline.is_raw_cff(font_bytes) {
+        let info = cff_outline.parse_raw_cff_info(font_bytes, 0, 1000)?;
+        return Result.Ok(OutlineFontIndex.{
+            is_cff: true,
+            ttf_glyf_off: 0,
+            ttf_glyf_len: 0,
+            ttf_loca_off: 0,
+            ttf_loca_len: 0,
+            index_to_loc_format: 0,
+            num_glyphs: 0,
+            units_per_em: 1000,
+            cff_info: info,
+        });
+    }
+    let dir = sfnt.parse_directory(font_bytes)?;
+    let has_glyf = sfnt.find_table(&dir, "glyf");
+    let has_loca = sfnt.find_table(&dir, "loca");
+    match (has_glyf, has_loca) {
+        (Option.Some(glyf_span), Option.Some(loca_span)) => {
+            let head = sfnt.parse_head(sfnt.require_table(font_bytes, &dir, "head")?)?;
+            let maxp = sfnt.parse_maxp(sfnt.require_table(font_bytes, &dir, "maxp")?)?;
+
+            let _ = sfnt.table_bytes(font_bytes, glyf_span)?;
+            let _ = sfnt.table_bytes(font_bytes, loca_span)?;
+            return Result.Ok(OutlineFontIndex.{
+                is_cff: false,
+                ttf_glyf_off: glyf_span.offset as usize,
+                ttf_glyf_len: glyf_span.length as usize,
+                ttf_loca_off: loca_span.offset as usize,
+                ttf_loca_len: loca_span.length as usize,
+                index_to_loc_format: head.index_to_loc_format,
+                num_glyphs: maxp.num_glyphs,
+                units_per_em: head.units_per_em,
+                cff_info: cff_outline.CffParsedInfo.empty(),
+            });
+        }
+        _ => {
+            let Option.Some(cff_span) = sfnt.find_table(&dir, "CFF ") else {
+                return Result.Err(sfnt.FontError.MissingTable);
+            };
+            let mut units_per_em: u16 = 1000;
+            match sfnt.find_table(&dir, "head") {
+                Option.Some(head_span) => {
+                    let head = sfnt.parse_head(sfnt.table_bytes(font_bytes, head_span)?)?;
+                    units_per_em = head.units_per_em;
+                }
+                Option.None => {}
+            }
+            let cff = sfnt.table_bytes(font_bytes, cff_span)?;
+            let info = cff_outline.parse_raw_cff_info(cff, cff_span.offset as usize, units_per_em)?;
+            return Result.Ok(OutlineFontIndex.{
+                is_cff: true,
+                ttf_glyf_off: 0,
+                ttf_glyf_len: 0,
+                ttf_loca_off: 0,
+                ttf_loca_len: 0,
+                index_to_loc_format: 0,
+                num_glyphs: 0,
+                units_per_em: info.units_per_em,
+                cff_info: info,
+            });
+        }
+    }
+}
+
+pub fn extract_glyph_outline_indexed(
+    font_bytes: &[u8],
+    idx: &OutlineFontIndex,
+    gid: u16,
+) -> Result<GlyphOutline, sfnt.FontError> {
+    if idx.is_cff {
+        return cff_outline.extract_cff_glyph_with_info(font_bytes, &idx.cff_info, gid);
+    }
+    if gid >= idx.num_glyphs {
+        return Result.Err(sfnt.FontError.InvalidTable);
+    }
+    if idx.ttf_glyf_off > font_bytes.len()
+        || font_bytes.len() - idx.ttf_glyf_off < idx.ttf_glyf_len
+        || idx.ttf_loca_off > font_bytes.len()
+        || font_bytes.len() - idx.ttf_loca_off < idx.ttf_loca_len {
+        return Result.Err(sfnt.FontError.UnexpectedEof);
+    }
+    let glyf = &font_bytes[idx.ttf_glyf_off..(idx.ttf_glyf_off + idx.ttf_glyf_len)];
+    let loca = &font_bytes[idx.ttf_loca_off..(idx.ttf_loca_off + idx.ttf_loca_len)];
+
+    let (start, end) = loca_glyph_range(loca, idx.index_to_loc_format, gid, glyf.len())?;
+    let mut x_min: i16 = 0;
+    let mut y_min: i16 = 0;
+    let mut x_max: i16 = 0;
+    let mut y_max: i16 = 0;
+    if end - start >= 10 {
+        x_min = sfnt.read_i16(glyf, start + 2)?;
+        y_min = sfnt.read_i16(glyf, start + 4)?;
+        x_max = sfnt.read_i16(glyf, start + 6)?;
+        y_max = sfnt.read_i16(glyf, start + 8)?;
+    }
+
+    let mut segs = vec.Vec::<PathSeg>.new();
+    let mut remaining_components = MAX_COMPOUND_COMPONENTS;
+    decode_glyph_rec(
+        glyf,
+        loca,
+        idx.index_to_loc_format,
+        idx.num_glyphs,
+        gid,
+        1.0,
+        0.0,
+        0.0,
+        1.0,
+        0.0,
+        0.0,
+        &mut segs,
+        0,
+        &mut remaining_components,
+    )?;
+
+    return Result.Ok(GlyphOutline.{
+        gid: gid,
+        units_per_em: idx.units_per_em,
+        x_min: x_min,
+        y_min: y_min,
+        x_max: x_max,
+        y_max: y_max,
+        segs: segs,
+    });
+}
+
+pub fn extract_glyph_outline(font_bytes: &[u8], gid: u16) -> Result<GlyphOutline, sfnt.FontError> {
+    let idx = parse_outline_font_index(font_bytes)?;
+    return extract_glyph_outline_indexed(font_bytes, &idx, gid);
+}
+
+// ---- Test helpers ----
+
+fn f32_near(a: f32, b: f32) -> bool {
+    return (a - b).abs() < 0.01;
+}
+
+test fn truetype_simple_and_compound_outlines() {
+    // Build a minimal SFNT with 3 glyphs:
+    // gid 0: empty
+    // gid 1: simple contour with 1 on-curve (0,0), 2 consecutive off-curve (0,200) and (200,200), 1 on-curve (200,0)
+    // gid 2: compound glyph referencing gid 1 at offset (100, 50) with 0.5 scale (F2Dot14 = 8192)
+    let mut head = vec.Vec::<u8>.new();
+    sfnt.push_u16(&mut head, 1);
+    sfnt.push_u16(&mut head, 0);
+    sfnt.push_u32(&mut head, 0);
+    sfnt.push_u32(&mut head, 0);
+    sfnt.push_u32(&mut head, 0x5F0F3CF5);
+    sfnt.push_u16(&mut head, 0);
+    sfnt.push_u16(&mut head, 1000);
+    for _ in 0..16usize {
+        head.push(0);
+    }
+    sfnt.push_i16(&mut head, 0);
+    sfnt.push_i16(&mut head, 0);
+    sfnt.push_i16(&mut head, 500);
+    sfnt.push_i16(&mut head, 500);
+    for _ in 0..6usize {
+        head.push(0);
+    }
+    sfnt.push_i16(&mut head, 1); // long loca format
+    sfnt.push_i16(&mut head, 0);
+
+    let mut maxp = vec.Vec::<u8>.new();
+    sfnt.push_u32(&mut maxp, 0x00010000);
+    sfnt.push_u16(&mut maxp, 3);
+
+    let mut glyf = vec.Vec::<u8>.new();
+    let off0 = glyf.len() as% u32;
+    let off1 = glyf.len() as% u32;
+    // gid 1: 1 contour, bbox (0,0)-(200,200)
+    sfnt.push_i16(&mut glyf, 1);
+    sfnt.push_i16(&mut glyf, 0);
+    sfnt.push_i16(&mut glyf, 0);
+    sfnt.push_i16(&mut glyf, 200);
+    sfnt.push_i16(&mut glyf, 200);
+    sfnt.push_u16(&mut glyf, 3); // endPts[0] = 3 (4 points)
+    sfnt.push_u16(&mut glyf, 0); // instructionLength = 0
+    // Flags:
+    // pt0 (0,0) on-curve, x=0 (SAME), y=0 (SAME) => 0x01 | 0x10 | 0x20 = 0x31
+    // pt1 (0,200) off-curve, dx=0 (SAME=0x10), dy=+200 (Y_SHORT=0x04 | POS=0x20 = 0x24) => 0x34
+    // pt2 (200,200) off-curve, dx=+200 (X_SHORT=0x02 | POS=0x10 = 0x12), dy=0 (SAME=0x20) => 0x32
+    // pt3 (200,0) on-curve, dx=0 (SAME=0x10), dy=-200 (Y_SHORT=0x04) => 0x01 | 0x10 | 0x04 = 0x15
+    glyf.extend_from_slice(&[0x31u8, 0x34, 0x32, 0x15]);
+    // X coords: only pt2 has 1-byte delta = 200
+    glyf.push(200);
+    // Y coords: pt1 = 200, pt3 = 200 (neg)
+    glyf.push(200);
+    glyf.push(200);
+    while (glyf.len() & 3) != 0 {
+        glyf.push(0);
+    }
+
+    let off2 = glyf.len() as% u32;
+    // gid 2: compound (-1), bbox (100,50)-(200,150)
+    sfnt.push_i16(&mut glyf, -1);
+    sfnt.push_i16(&mut glyf, 100);
+    sfnt.push_i16(&mut glyf, 50);
+    sfnt.push_i16(&mut glyf, 200);
+    sfnt.push_i16(&mut glyf, 150);
+    sfnt.push_u16(&mut glyf, COMP_ARG_WORDS | COMP_ARGS_XY | COMP_SCALE);
+    sfnt.push_u16(&mut glyf, 1); // component gid = 1
+    sfnt.push_i16(&mut glyf, 100);
+    sfnt.push_i16(&mut glyf, 50);
+    sfnt.push_i16(&mut glyf, 8192); // 0.5 in F2Dot14
+    let off3 = glyf.len() as% u32;
+
+    let mut loca = vec.Vec::<u8>.new();
+    sfnt.push_u32(&mut loca, off0);
+    sfnt.push_u32(&mut loca, off1);
+    sfnt.push_u32(&mut loca, off2);
+    sfnt.push_u32(&mut loca, off3);
+
+    // Assemble SFNT directory (4 tables: glyf, head, loca, maxp)
+    let mut font_bytes = vec.Vec::<u8>.new();
+    sfnt.push_u32(&mut font_bytes, 0x00010000);
+    sfnt.push_u16(&mut font_bytes, 4);
+    sfnt.push_u16(&mut font_bytes, 64);
+    sfnt.push_u16(&mut font_bytes, 2);
+    sfnt.push_u16(&mut font_bytes, 0);
+    let data_start: usize = 12 + 4 * 16;
+    let glyf_off = data_start as% u32;
+    let head_off = glyf_off + (glyf.len() as% u32);
+    let loca_off = head_off + (head.len() as% u32);
+    let maxp_off = loca_off + (loca.len() as% u32);
+
+    sfnt.push_u32(&mut font_bytes, sfnt.make_tag("glyf"));
+    sfnt.push_u32(&mut font_bytes, 0);
+    sfnt.push_u32(&mut font_bytes, glyf_off);
+    sfnt.push_u32(&mut font_bytes, glyf.len() as% u32);
+
+    sfnt.push_u32(&mut font_bytes, sfnt.make_tag("head"));
+    sfnt.push_u32(&mut font_bytes, 0);
+    sfnt.push_u32(&mut font_bytes, head_off);
+    sfnt.push_u32(&mut font_bytes, head.len() as% u32);
+
+    sfnt.push_u32(&mut font_bytes, sfnt.make_tag("loca"));
+    sfnt.push_u32(&mut font_bytes, 0);
+    sfnt.push_u32(&mut font_bytes, loca_off);
+    sfnt.push_u32(&mut font_bytes, loca.len() as% u32);
+
+    sfnt.push_u32(&mut font_bytes, sfnt.make_tag("maxp"));
+    sfnt.push_u32(&mut font_bytes, 0);
+    sfnt.push_u32(&mut font_bytes, maxp_off);
+    sfnt.push_u32(&mut font_bytes, maxp.len() as% u32);
+
+    font_bytes.extend_from_slice(glyf.as_slice());
+    font_bytes.extend_from_slice(head.as_slice());
+    font_bytes.extend_from_slice(loca.as_slice());
+    font_bytes.extend_from_slice(maxp.as_slice());
+
+    // Check gid 0 empty
+    let g0 = extract_glyph_outline(font_bytes.as_slice(), 0).unwrap();
+    debug.assert(g0.segs.is_empty(), "gid 0 empty");
+
+    // Check gid 1 simple contour: MoveTo(0,0), QuadTo(0,200 -> 100,200), QuadTo(200,200 -> 200,0), LineTo(0,0)
+    let g1 = extract_glyph_outline(font_bytes.as_slice(), 1).unwrap();
+    debug.assert(g1.segs.len() == 4, "gid 1 has 4 segments with implied midpoint");
+    debug.assert(g1.segs[0].kind.eq(&outline_types.PathSegKind.MoveTo) && f32_near(g1.segs[0].x1, 0.0) && f32_near(g1.segs[0].y1, 0.0), "seg0 MoveTo(0,0)");
+    debug.assert(g1.segs[1].kind.eq(&outline_types.PathSegKind.QuadTo) && f32_near(g1.segs[1].x2, 100.0) && f32_near(g1.segs[1].y2, 200.0), "seg1 QuadTo implied midpoint (100,200)");
+    debug.assert(g1.segs[2].kind.eq(&outline_types.PathSegKind.QuadTo) && f32_near(g1.segs[2].x1, 200.0) && f32_near(g1.segs[2].x2, 200.0) && f32_near(g1.segs[2].y2, 0.0), "seg2 QuadTo (200,0)");
+    debug.assert(g1.segs[3].kind.eq(&outline_types.PathSegKind.LineTo) && f32_near(g1.segs[3].x1, 0.0) && f32_near(g1.segs[3].y1, 0.0), "seg3 LineTo close");
+
+    // Check gid 2 compound: scaled by 0.5 + translated (100, 50)
+    let g2 = extract_glyph_outline(font_bytes.as_slice(), 2).unwrap();
+    debug.assert(g2.segs.len() == 4, "gid 2 has 4 segments");
+    debug.assert(f32_near(g2.segs[0].x1, 100.0) && f32_near(g2.segs[0].y1, 50.0), "compound MoveTo (100,50)");
+    debug.assert(f32_near(g2.segs[1].x2, 150.0) && f32_near(g2.segs[1].y2, 150.0), "compound QuadTo midpoint (150,150)");
+    debug.assert(f32_near(g2.segs[2].x2, 200.0) && f32_near(g2.segs[2].y2, 50.0), "compound QuadTo end (200,50)");
+}
+
+test fn cff_dispatch_via_extract_glyph_outline() {
+    let mut head = vec.Vec::<u8>.new();
+    sfnt.push_u16(&mut head, 1);
+    sfnt.push_u16(&mut head, 0);
+    sfnt.push_u32(&mut head, 0);
+    sfnt.push_u32(&mut head, 0);
+    sfnt.push_u32(&mut head, 0x5F0F3CF5);
+    sfnt.push_u16(&mut head, 0);
+    sfnt.push_u16(&mut head, 1000);
+    for _ in 0..16usize {
+        head.push(0);
+    }
+    sfnt.push_i16(&mut head, 0);
+    sfnt.push_i16(&mut head, 0);
+    sfnt.push_i16(&mut head, 500);
+    sfnt.push_i16(&mut head, 500);
+    for _ in 0..10usize {
+        head.push(0);
+    }
+
+    let cff: [u8; 36] = [
+        1, 0, 4, 1,
+        0, 1, 1, 1, 2, 65,
+        0, 1, 1, 1, 3, 160, 17,
+        0, 0,
+        0, 0,
+        0, 2, 1, 1, 2, 10,
+        14,
+        149, 159, 21, 189, 6, 199, 7, 14,
+    ];
+
+    let mut font_bytes = vec.Vec::<u8>.new();
+    sfnt.push_u32(&mut font_bytes, sfnt.make_tag("OTTO"));
+    sfnt.push_u16(&mut font_bytes, 2);
+    sfnt.push_u16(&mut font_bytes, 32);
+    sfnt.push_u16(&mut font_bytes, 1);
+    sfnt.push_u16(&mut font_bytes, 0);
+
+    let cff_off: u32 = (12usize + 2 * 16) as% u32;
+    let head_off: u32 = cff_off + (cff.len() as% u32);
+
+    sfnt.push_u32(&mut font_bytes, sfnt.make_tag("CFF "));
+    sfnt.push_u32(&mut font_bytes, 0);
+    sfnt.push_u32(&mut font_bytes, cff_off);
+    sfnt.push_u32(&mut font_bytes, cff.len() as% u32);
+
+    sfnt.push_u32(&mut font_bytes, sfnt.make_tag("head"));
+    sfnt.push_u32(&mut font_bytes, 0);
+    sfnt.push_u32(&mut font_bytes, head_off);
+    sfnt.push_u32(&mut font_bytes, head.len() as% u32);
+
+    font_bytes.extend_from_slice(&cff);
+    font_bytes.extend_from_slice(head.as_slice());
+
+    let g1 = extract_glyph_outline(font_bytes.as_slice(), 1).unwrap();
+    debug.assert(g1.units_per_em == 1000, "upem 1000");
+    debug.assert(g1.segs.len() == 4, "triangle has 4 segs");
+    debug.assert(g1.x_min == 10 && g1.y_min == 20 && g1.x_max == 60 && g1.y_max == 80, "triangle bbox");
+}
+
+test fn bare_raw_cff_dispatch_via_extract_glyph_outline() {
+    let cff: [u8; 36] = [
+        1, 0, 4, 1,
+        0, 1, 1, 1, 2, 65,
+        0, 1, 1, 1, 3, 160, 17,
+        0, 0,
+        0, 0,
+        0, 2, 1, 1, 2, 10,
+        14,
+        149, 159, 21, 189, 6, 199, 7, 14,
+    ];
+    let g1 = extract_glyph_outline(&cff, 1).unwrap();
+    debug.assert(g1.units_per_em == 1000, "bare CFF upem 1000");
+    debug.assert(g1.segs.len() == 4, "bare CFF triangle has 4 segs");
+    debug.assert(g1.segs[0].kind.eq(&outline_types.PathSegKind.MoveTo), "MoveTo");
+    debug.assert(g1.segs[1].kind.eq(&outline_types.PathSegKind.LineTo), "LineTo 1");
+    debug.assert(g1.segs[2].kind.eq(&outline_types.PathSegKind.LineTo), "LineTo 2");
+    debug.assert(g1.segs[3].kind.eq(&outline_types.PathSegKind.LineTo), "LineTo 3");
+    debug.assert(g1.x_min == 10 && g1.y_min == 20 && g1.x_max == 60 && g1.y_max == 80, "bare CFF triangle bbox");
+}
+
+test fn contour_offcurve_first_and_compound_dag_budget() {
+    // 1. emit_contour with !first.on_curve && last.on_curve emits NO redundant zero-length closing LineTo.
+    let pts: [GlyfPoint; 3] = [
+        GlyfPoint.{ x: 50.0, y: 100.0, on_curve: false },
+        GlyfPoint.{ x: 100.0, y: 0.0, on_curve: true },
+        GlyfPoint.{ x: 0.0, y: 0.0, on_curve: true },
+    ];
+    let mut segs = vec.Vec::<PathSeg>.new();
+    emit_contour(&pts, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, &mut segs);
+    debug.assert(segs.len() == 3, "MoveTo(0,0), QuadTo(50,100 -> 100,0), LineTo(0,0) - no extra zero LineTo");
+
+    // 2. Exponential compound glyph DAG stops via MAX_COMPOUND_COMPONENTS budget before 4^8 blowup.
+    // Build glyf with 1 simple triangle glyph (gid 0) + 8 compound glyphs each referencing previous glyph 4 times.
+    let mut glyf = vec.Vec::<u8>.new();
+    let mut loca = vec.Vec::<u8>.new();
+    let empty_u8: [u8; 0] = [];
+    let simple = empty_u8;
+    let _ = simple;
+    // Gid 0: 1-contour 3-point triangle (minimal valid simple glyph)
+    let g0_off = glyf.len() as% u32;
+    sfnt.push_u32(&mut loca, g0_off);
+    sfnt.push_i16(&mut glyf, 1);
+    sfnt.push_i16(&mut glyf, 0);
+    sfnt.push_i16(&mut glyf, 0);
+    sfnt.push_i16(&mut glyf, 100);
+    sfnt.push_i16(&mut glyf, 100);
+    sfnt.push_u16(&mut glyf, 2);                   // end_pts[0] = 2
+    sfnt.push_u16(&mut glyf, 0);                   // instrLen = 0
+    glyf.extend_from_slice(&[0x33u8, 0x33, 0x33]); // flags: on_curve + short pos x/y
+    glyf.extend_from_slice(&[0u8, 100, 0]);
+    glyf.extend_from_slice(&[0u8, 0, 100]);
+    if (glyf.len() & 1) != 0 {
+        glyf.push(0);
+    }
+
+    for ci in 1..9u16 {
+        sfnt.push_u32(&mut loca, glyf.len() as% u32);
+        sfnt.push_i16(&mut glyf, -1); // compound
+        sfnt.push_i16(&mut glyf, 0);
+        sfnt.push_i16(&mut glyf, 0);
+        sfnt.push_i16(&mut glyf, 100);
+        sfnt.push_i16(&mut glyf, 100);
+        for k in 0..4usize {
+            let fl = COMP_ARGS_XY | (if k < 3 then COMP_MORE else 0u16);
+            sfnt.push_u16(&mut glyf, fl);
+            sfnt.push_u16(&mut glyf, ci - 1);
+            glyf.extend_from_slice(&[0u8, 0]);
+        }
+    }
+    sfnt.push_u32(&mut loca, glyf.len() as% u32);
+
+    let mut out_dag = vec.Vec::<PathSeg>.new();
+    let mut rem = MAX_COMPOUND_COMPONENTS;
+    let res = decode_glyph_rec(
+        glyf.as_slice(),
+        loca.as_slice(),
+        1,
+        9,
+        8,
+        1.0,
+        0.0,
+        0.0,
+        1.0,
+        0.0,
+        0.0,
+        &mut out_dag,
+        0,
+        &mut rem,
+    );
+    debug.assert(
+        match res {
+            Result.Err(sfnt.FontError.InvalidTable) => true,
+            _ => false,
+        },
+        "compound glyph exponential DAG hits budget",
+    );
+}

@@ -1,0 +1,352 @@
+// Turns a stroke into the outline of what it covers, to be filled with the nonzero rule. Only for documents that are drawn:
+// clef-pdf's renderer makes lines at least 0.9 pixels wide and takes an average width under a matrix that stretches.
+
+import path;
+import std.math;
+import std.vec;
+
+// A line of more dashes than this is drawn solid. On one page they would be smaller than pixels, or far outside.
+const MAX_DASHES: f64 = 20000.0;
+const MAX_STEPS: f64 = 500.0;
+// Curves and arcs get coarser when a path would need more points than this.
+const MAX_POINTS: f64 = 200000.0;
+
+pub struct Style {
+    pub width: f64,
+    pub cap: u32,  // 0 butt, 1 round, 2 square
+    pub join: u32, // 0 miter, 1 round, 2 bevel
+    pub miter: f64,
+}
+
+impl Copy for Style {}
+
+struct P {
+    x: f64,
+    y: f64,
+}
+
+impl Copy for P {}
+
+// A contour as lines. No two neighbours are equal.
+struct Line {
+    pts: vec.Vec<P>,
+    // Points inside a curve, where the line bends only because the curve was divided.
+    soft: vec.Vec<bool>,
+    closed: bool,
+}
+
+impl Line {
+    fn new() -> Line {
+        return Line.{ pts: vec.Vec::<P>.new(), soft: vec.Vec::<bool>.new(), closed: false };
+    }
+
+    fn add(&mut self, x: f64, y: f64, soft: bool) {
+        if !self.pts.is_empty() {
+            let last = self.pts[self.pts.len() - 1];
+            if last.x == x && last.y == y {
+                return;
+            }
+        }
+        self.pts.push(P.{ x: x, y: y });
+        self.soft.push(soft);
+    }
+}
+
+fn dist(a: P, b: P) -> f64 {
+    return math.hypot(b.x - a.x, b.y - a.y);
+}
+
+// The number of lines for a curve from (x, y).
+fn curve_steps(x: f64, y: f64, q: &[f64], tolerance: f64) -> f64 {
+    let dx = (x - 2.0 * q[0] + q[2]).abs().max((q[0] - 2.0 * q[2] + q[4]).abs());
+    let dy = (y - 2.0 * q[1] + q[3]).abs().max((q[1] - 2.0 * q[3] + q[5]).abs());
+    return math.ceil((0.75 * math.hypot(dx, dy) / tolerance).sqrt()).clamp(1.0, MAX_STEPS);
+}
+
+// How many times as many points as allowed the curves would need.
+fn excess(p: &path.Path, tolerance: f64) -> f64 {
+    let pts = p.pts.as_slice();
+    let mut at: usize = 0;
+    let mut sum: f64 = 0.0;
+    for v in &p.verbs {
+        if *v == path.CUBIC {
+            sum = sum + curve_steps(pts[at - 2], pts[at - 1], &pts[at..at + 6], tolerance);
+            at = at + 6;
+        } else if *v != path.CLOSE {
+            at = at + 2;
+        }
+    }
+    return sum / MAX_POINTS;
+}
+
+// `tolerance` is the largest distance between a curve and its lines. A contour without length becomes a very short line if it has
+// at least one segment, so that caps make a dot of it.
+fn flatten(p: &path.Path, tolerance: f64, dot: f64) -> vec.Vec<Line> {
+    let mut lines = vec.Vec::<Line>.new();
+    let mut cur = Line.new();
+    let mut drawn = false;
+    let mut at: usize = 0;
+    let pts = p.pts.as_slice();
+    let count = p.verbs.len();
+    for i in 0..count + 1 {
+        let v = if i < count then p.verbs[i] else path.MOVE;
+        if v == path.LINE {
+            cur.add(pts[at], pts[at + 1], false);
+            at = at + 2;
+            drawn = true;
+        } else if v == path.CUBIC {
+            let a = cur.pts[cur.pts.len() - 1];
+            let q = &pts[at..at + 6];
+            at = at + 6;
+            drawn = true;
+            let n = curve_steps(a.x, a.y, q, tolerance) as| usize;
+            for k in 1..n + 1 {
+                if k == n {
+                    cur.add(q[4], q[5], false);
+                    break;
+                }
+                let t = (k as~ f64) / (n as~ f64);
+                let s = 1.0 - t;
+                let (c0, c1, c2, c3) = (s * s * s, 3.0 * s * s * t, 3.0 * s * t * t, t * t * t);
+                cur.add(c0 * a.x + c1 * q[0] + c2 * q[2] + c3 * q[4], c0 * a.y + c1 * q[1] + c2 * q[3] + c3 * q[5], true);
+            }
+        } else {
+            if v == path.CLOSE {
+                drawn = true;
+                cur.closed = true;
+                let n = cur.pts.len();
+                if n > 1 && cur.pts[0].x == cur.pts[n - 1].x && cur.pts[0].y == cur.pts[n - 1].y {
+                    let _ = cur.pts.pop();
+                    let _ = cur.soft.pop();
+                }
+            }
+            if drawn && !cur.pts.is_empty() {
+                if cur.pts.len() == 1 {
+                    let a = cur.pts[0];
+                    cur.pts.push(P.{ x: a.x + dot, y: a.y });
+                    cur.soft.push(false);
+                    cur.closed = false;
+                }
+                lines.push(cur);
+            }
+            cur = Line.new();
+            drawn = false;
+            if v == path.MOVE && i < count {
+                cur.add(pts[at], pts[at + 1], false);
+                at = at + 2;
+            }
+        }
+    }
+    return lines;
+}
+
+fn dash(line: Line, dashes: &[f64], phase: f64, dot: f64, out: &mut vec.Vec<Line>) {
+    let mut sum: f64 = 0.0;
+    for d in dashes {
+        sum = sum + *d;
+    }
+    let n = line.pts.len();
+    let segments = if line.closed then n else n - 1;
+    let mut length: f64 = 0.0;
+    for i in 0..segments {
+        length = length + dist(line.pts[i], line.pts[(i + 1) % n]);
+    }
+    if !(length / sum * (dashes.len() as~ f64) < MAX_DASHES) {
+        out.push(line);
+        return;
+    }
+    let mut left = phase - math.floor(phase / sum) * sum;
+    let mut k: usize = 0;
+    // A dash of length 0 at the very start is a dot, not nothing.
+    while left > dashes[k] || (left == dashes[k] && left > 0.0) {
+        left = left - dashes[k];
+        k = (k + 1) % dashes.len();
+        // Rounding can leave a rest as long as the whole pattern.
+        if k == 0 && !(left < sum) {
+            left = 0.0;
+        }
+    }
+    left = dashes[k] - left;
+    let first_on = (k & 1) == 0;
+    let made = out.len();
+    let mut cur = Line.new();
+    if first_on {
+        cur.add(line.pts[0].x, line.pts[0].y, false);
+    }
+    for i in 0..segments {
+        let a = line.pts[i];
+        let b = line.pts[(i + 1) % n];
+        let len = dist(a, b);
+        let ux = (b.x - a.x) / len;
+        let uy = (b.y - a.y) / len;
+        let mut pos: f64 = 0.0;
+        while len - pos > left {
+            pos = pos + left;
+            let x = a.x + ux * pos;
+            let y = a.y + uy * pos;
+            if (k & 1) == 0 {
+                cur.add(x, y, false);
+                if cur.pts.len() == 1 {
+                    cur.add(x + ux * dot, y + uy * dot, false);
+                }
+                out.push(cur);
+                cur = Line.new();
+            } else {
+                cur = Line.new();
+                cur.add(x, y, false);
+            }
+            k = (k + 1) % dashes.len();
+            left = dashes[k];
+        }
+        left = left - (len - pos);
+        if (k & 1) == 0 {
+            cur.add(b.x, b.y, line.soft[(i + 1) % n]);
+        }
+    }
+    if cur.pts.len() > 1 {
+        // The dash at the end of a closed contour goes on in the one at its start.
+        if line.closed && first_on && out.len() > made {
+            let first = &out[made];
+            for i in 1..first.pts.len() {
+                cur.add(first.pts[i].x, first.pts[i].y, first.soft[i]);
+            }
+            out[made] = cur;
+        } else {
+            out.push(cur);
+        }
+    }
+}
+
+struct Pen {
+    r: f64,
+    style: Style,
+    // Angle of one step of an arc.
+    step: f64,
+    started: bool,
+}
+
+impl Copy for Pen {}
+
+fn put(out: &mut path.Path, pen: &mut Pen, x: f64, y: f64) {
+    if pen.started {
+        out.line_to(x, y);
+    } else {
+        out.move_to(x, y);
+        pen.started = true;
+    }
+}
+
+// Points on the circle around `c` strictly between the offsets `n0` and `n1`, in the direction of growing angles.
+fn arc(out: &mut path.Path, pen: &mut Pen, c: P, n0: P, n1: P) {
+    let mut angle = math.atan2(n0.x * n1.y - n0.y * n1.x, n0.x * n1.x + n0.y * n1.y);
+    if angle <= 0.0 {
+        angle = angle + 2.0 * math.PI;
+    }
+    // Far from the origin, points of a curve fall on a coarse grid of representable numbers, and every one of them is a corner.
+    let step = if (out.verbs.len() as~ f64) > MAX_POINTS then 0.8 else pen.step;
+    let n = math.ceil(angle / step).clamp(1.0, MAX_STEPS) as| usize;
+    for i in 1..n {
+        let t = angle * (i as~ f64) / (n as~ f64);
+        let (s, k) = (math.sin(t), math.cos(t));
+        put(out, pen, c.x + n0.x * k - n0.y * s, c.y + n0.x * s + n0.y * k);
+    }
+}
+
+// The outline on one side of the line, in the direction of its points; `back` walks them from the last to the first.
+fn side(out: &mut path.Path, pen: &mut Pen, line: &Line, back: bool) {
+    let n = line.pts.len();
+    let segments = if line.closed then n else n - 1;
+    let joins = if line.closed then n else n - 2;
+    let r = pen.r;
+    for i in 0..segments {
+        let (i0, i1, i2) = if back then (n - 1 - i, (2 * n - 2 - i) % n, (2 * n - 3 - i) % n) else (i, (i + 1) % n, (i + 2) % n);
+        let a = line.pts[i0];
+        let b = line.pts[i1];
+        let len = dist(a, b);
+        let u = P.{ x: (b.x - a.x) / len, y: (b.y - a.y) / len };
+        let n0 = P.{ x: u.y * r, y: -u.x * r };
+        put(out, pen, a.x + n0.x, a.y + n0.y);
+        put(out, pen, b.x + n0.x, b.y + n0.y);
+        if i >= joins {
+            continue;
+        }
+        let c = line.pts[i2];
+        let len2 = dist(b, c);
+        let w = P.{ x: (c.x - b.x) / len2, y: (c.y - b.y) / len2 };
+        let n1 = P.{ x: w.y * r, y: -w.x * r };
+        let cross = u.x * w.y - u.y * w.x;
+        let dot = u.x * w.x + u.y * w.y;
+        if cross.abs() < 1.0e-9 && dot > 0.0 {
+            continue;
+        }
+        if cross < 0.0 {
+            // The inner side. Through the corner itself, so that short segments leave no hole.
+            put(out, pen, b.x, b.y);
+        } else if line.soft[i1] || pen.style.join == 1 {
+            arc(out, pen, b, n0, n1);
+        } else if pen.style.join == 0 && 2.0 <= pen.style.miter * pen.style.miter * (1.0 + dot) {
+            put(out, pen, b.x + (n0.x + n1.x) / (1.0 + dot), b.y + (n0.y + n1.y) / (1.0 + dot));
+        }
+    }
+}
+
+fn cap(out: &mut path.Path, pen: &mut Pen, from_pt: P, end: P) {
+    let len = dist(from_pt, end);
+    let u = P.{ x: (end.x - from_pt.x) / len * pen.r, y: (end.y - from_pt.y) / len * pen.r };
+    if pen.style.cap == 1 {
+        arc(out, pen, end, P.{ x: u.y, y: -u.x }, P.{ x: -u.y, y: u.x });
+    } else if pen.style.cap == 2 {
+        put(out, pen, end.x + u.y + u.x, end.y - u.x + u.y);
+        put(out, pen, end.x - u.y + u.x, end.y + u.x + u.y);
+    }
+}
+
+// `tolerance` in the units of the path. The width must be greater than 0.
+pub fn outline(p: &path.Path, style: Style, dashes: &[f64], phase: f64, tolerance: f64) -> path.Path {
+    let mut out = path.Path.new();
+    let r = style.width / 2.0;
+    let b = p.bounds();
+    // Must not vanish next to the coordinates.
+    let far = b[0].abs().max(b[1].abs()).max(b[2].abs()).max(b[3].abs());
+    let dot = (style.width * 1.0e-4).max(far * 1.0e-9).max(1.0e-9);
+    let many = excess(p, tolerance);
+    let flat = flatten(p, if many > 1.0 then tolerance * many * many else tolerance, dot);
+    let mut lines = vec.Vec::<Line>.new();
+    if dashes.len() == 0 {
+        lines = flat;
+    } else {
+        for l in &flat {
+            let whole = Line.{ pts: vec.Vec.from_slice(l.pts.as_slice()), soft: vec.Vec.from_slice(l.soft.as_slice()), closed: l.closed };
+            dash(whole, dashes, phase, dot, &mut lines);
+        }
+    }
+    // Points with an arc: both ends of a line, and round corners.
+    let mut arcs: f64 = 0.0;
+    for l in &lines {
+        arcs = arcs + 2.0;
+        if style.join == 1 {
+            for soft in &l.soft {
+                arcs = arcs + (if *soft then 0.0 else 1.0);
+            }
+        }
+    }
+    let least = (arcs * math.PI / MAX_POINTS).clamp(0.02, 0.8);
+    let step = 2.0 * math.acos((1.0 - tolerance / r).clamp(0.0, 1.0));
+    let mut pen = Pen.{ r: r, style: style, step: step.clamp(least, 0.8), started: false };
+    for l in &lines {
+        let n = l.pts.len();
+        pen.started = false;
+        side(&mut out, &mut pen, l, false);
+        if l.closed {
+            out.close();
+            pen.started = false;
+            side(&mut out, &mut pen, l, true);
+        } else {
+            cap(&mut out, &mut pen, l.pts[n - 2], l.pts[n - 1]);
+            side(&mut out, &mut pen, l, true);
+            cap(&mut out, &mut pen, l.pts[1], l.pts[0]);
+        }
+        out.close();
+    }
+    return out;
+}

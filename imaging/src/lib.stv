@@ -1,0 +1,104 @@
+// Decodes the image files that clef-pdf's own packages cannot read and Skia can, writes baseline JPEG and PNG, and does the work on
+// single pixels (`pixels`).
+
+import image;
+import inflate;
+import pixels;
+import png;
+import read.bmp;
+import read.gif;
+import read.ico;
+import read.jpeg;
+import read.png as png_file;
+import read.wbmp;
+import read.webp;
+import std.vec;
+import write.jpeg as writer;
+
+// The header only. None when the file is not an image, by the same rules as in Skia. The order of the formats is Skia's too.
+// Of a JPEG file with its end marker at the end, `file` may be only the first bytes, and `length` is that of all. Then None also means that they are too few.
+pub fn read_info(file: &[u8], length: usize) -> Option<image.Info> {
+    if png_file.is_png(file) {
+        let h = png_file.read_head(file)?;
+        return Option.Some(h.info(file));
+    }
+    if jpeg.is_jpeg(file) {
+        let h = jpeg.read_head(file)?;
+        return Option.Some(h.info(file, length));
+    }
+    if webp.is_webp(file) {
+        let h = webp.read_head(file)?;
+        return Option.Some(h.info());
+    }
+    if gif.is_gif(file) {
+        let h = gif.read_head(file)?;
+        return Option.Some(h.info());
+    }
+    if ico.is_ico(file) {
+        return ico.read_info(file);
+    }
+    if bmp.is_bmp(file) {
+        let h = bmp.read_head(file)?;
+        return Option.Some(h.info());
+    }
+    let h = wbmp.read_head(file)?;
+    return Option.Some(image.info(image.Format.Wbmp, h.width, h.height));
+}
+
+pub fn decode(file: &[u8]) -> Result<image.Pixels, image.Fail> {
+    if png_file.is_png(file) {
+        return png_file.decode(file);
+    }
+    if jpeg.is_jpeg(file) {
+        return jpeg.decode(file);
+    }
+    if webp.is_webp(file) {
+        return webp.decode(file);
+    }
+    if gif.is_gif(file) {
+        return gif.decode(file);
+    }
+    if ico.is_ico(file) {
+        return ico.decode(file);
+    }
+    if bmp.is_bmp(file) {
+        let h = bmp.read_head(file).ok_or(image.Fail.Format)?;
+        return bmp.decode(&h, file);
+    }
+    let h = wbmp.read_head(file).ok_or(image.Fail.Format)?;
+    return wbmp.decode(&h, file);
+}
+
+// Rows of R, G, B, A without gaps; alpha is ignored. Quality from 0 to 100.
+pub fn encode_jpeg(rgba: &[u8], width: usize, height: usize, quality: u32) -> Result<vec.Vec<u8>, image.Fail> {
+    return writer.encode(rgba, width, height, quality);
+}
+
+// Rows of R, G, B, A without gaps, which are overwritten. The file has no alpha channel when every pixel is opaque.
+pub fn encode_png(rgba: &mut [u8], width: usize, height: usize) -> vec.Vec<u8> {
+    let n = width * height;
+    let mut opaque = true;
+    for i in 0..n {
+        opaque = opaque && rgba[i * 4 + 3] == 255;
+    }
+    if !opaque {
+        return png.encode_rgba_png(width as% u32, height as% u32, rgba);
+    }
+    for i in 0..n {
+        for c in 0..3usize {
+            rgba[i * 3 + c] = rgba[i * 4 + c];
+        }
+    }
+    return png.encode_rgb_png(width as% u32, height as% u32, &rgba[0..n * 3]);
+}
+
+// The first bytes of a zlib stream, for the tables of a WOFF font. False when the stream does not have so many.
+pub fn inflate_table(data: &[u8], out: &mut [u8]) -> Result<bool, image.Fail> {
+    // The first two bytes are the zlib header.
+    let mut pieces = vec.Vec::<inflate.Piece>.new();
+    if data.len() > 2 {
+        pieces.push(inflate.Piece.{ start: 2, end: data.len() });
+    }
+    let mut stream = inflate.Inflate.new(pieces)?;
+    return Result.Ok(stream.read_all(data, out));
+}

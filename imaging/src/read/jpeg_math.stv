@@ -1,0 +1,238 @@
+// From coefficients to pixels, with the integer arithmetic of libjpeg ("islow" and "fancy upsampling"), which Skia uses:
+// the result is the same bit by bit.
+
+import std.endian;
+
+// Constants of Loeffler, Ligtenberg and Moschytz's transform with 13 bits after the point.
+const F0_298: i32 = 2446;
+const F0_390: i32 = 3196;
+const F0_541: i32 = 4433;
+const F0_765: i32 = 6270;
+const F0_899: i32 = 7373;
+const F1_175: i32 = 9633;
+const F1_501: i32 = 12299;
+const F1_847: i32 = 15137;
+const F1_961: i32 = 16069;
+const F2_053: i32 = 16819;
+const F2_562: i32 = 20995;
+const F3_072: i32 = 25172;
+
+fn mul(a: i32x4, f: i32) -> i32x4 {
+    return a *% i32x4.splat(f);
+}
+
+// Keeps 16 bits, as libjpeg-turbo's vector code does in these places. Only damaged files need more.
+fn short(v: i32x4) -> i32x4 {
+    return (v << 16) >> 16;
+}
+
+// One dimension for 4 columns; the result is divided by 2^shift after adding `bias`.
+fn transform(v: &mut [i32x4; 8], shift: i32, bias: i32) {
+    let z = mul(v[2] +% v[6], F0_541);
+    let even2 = z -% mul(v[6], F1_847);
+    let even3 = z +% mul(v[2], F0_765);
+    let round = i32x4.splat(bias);
+    let sum = (short(v[0] +% v[4]) << i32x4.splat(13)) +% round;
+    let diff = (short(v[0] -% v[4]) << i32x4.splat(13)) +% round;
+    let t10 = sum +% even3;
+    let t13 = sum -% even3;
+    let t11 = diff +% even2;
+    let t12 = diff -% even2;
+
+    let a = short(v[7] +% v[3]);
+    let b = short(v[5] +% v[1]);
+    let z5 = mul(a +% b, F1_175);
+    let z1 = mul(v[7] +% v[1], -F0_899);
+    let z2 = mul(v[5] +% v[3], -F2_562);
+    let z3 = mul(a, -F1_961) +% z5;
+    let z4 = mul(b, -F0_390) +% z5;
+    let o0 = mul(v[7], F0_298) +% z1 +% z3;
+    let o1 = mul(v[5], F2_053) +% z2 +% z4;
+    let o2 = mul(v[3], F3_072) +% z2 +% z3;
+    let o3 = mul(v[1], F1_501) +% z1 +% z4;
+
+    let s = i32x4.splat(shift);
+    v[0] = (t10 +% o3) >>% s;
+    v[7] = (t10 -% o3) >>% s;
+    v[1] = (t11 +% o2) >>% s;
+    v[6] = (t11 -% o2) >>% s;
+    v[2] = (t12 +% o1) >>% s;
+    v[5] = (t12 -% o1) >>% s;
+    v[3] = (t13 +% o0) >>% s;
+    v[4] = (t13 -% o0) >>% s;
+}
+
+fn clamp(v: i32) -> u8 {
+    return v.max(0).min(255) as% u8;
+}
+
+// Writes 8 x 8 samples to `out`, rows `stride` apart.
+pub fn inverse_dct(c: &[i16], q: &[i16; 64], out: &mut [u8], at: usize, stride: usize) {
+    let first = mask16x8.first_n(1).select(i16x8.splat(0), i16x8.load(c, 0));
+    let mut any = first | i16x8.load(c, 8);
+    any = any | i16x8.load(c, 16) | i16x8.load(c, 24);
+    any = any | i16x8.load(c, 32) | i16x8.load(c, 40);
+    any = any | i16x8.load(c, 48) | i16x8.load(c, 56);
+    if any.reduce_or() == 0 {
+        let dc = (c[0] *% q[0]) <<% 2;
+        let v = clamp((((dc as i32) + 16) >> 5) + 128);
+        for y in 0..8usize {
+            out[at + y * stride..at + y * stride + 8].fill(v);
+        }
+        return;
+    }
+    // Columns, left and right half; then rows, upper and lower half.
+    let mut l: [i32x4; 8] = [i32x4.splat(0); 8];
+    let mut r = l;
+    for i in 0..8usize {
+        let v = i16x8.load(c, i * 8) *% i16x8.load(q, i * 8);
+        l[i] = v.widen_lo();
+        r[i] = v.widen_hi();
+    }
+    transform(&mut l, 11, 1024);
+    transform(&mut r, 11, 1024);
+    for i in 0..8usize {
+        l[i] = short(l[i]);
+        r[i] = short(r[i]);
+    }
+    let mut u: [i32x4; 8] = [i32x4.splat(0); 8];
+    let mut d = u;
+    transpose(&l, 0, &mut u, 0);
+    transpose(&r, 0, &mut u, 4);
+    transpose(&l, 4, &mut d, 0);
+    transpose(&r, 4, &mut d, 4);
+    // Rounded in to_sample, where the sum cannot overflow.
+    transform(&mut u, 16, 0);
+    transform(&mut d, 16, 0);
+    let mut t: [i32x4; 8] = [i32x4.splat(0); 8];
+    transpose(&u, 0, &mut t, 0);
+    transpose(&u, 4, &mut t, 4);
+    for y in 0..4usize {
+        put_row(t[y], t[y + 4], out, at + y * stride);
+    }
+    transpose(&d, 0, &mut t, 0);
+    transpose(&d, 4, &mut t, 4);
+    for y in 0..4usize {
+        put_row(t[y], t[y + 4], out, at + (y + 4) * stride);
+    }
+}
+
+fn to_sample(v: i32x4) -> u32x4 {
+    let v = ((v +% i32x4.splat(2)) >> 2) +% i32x4.splat(128);
+    return v.max(i32x4.splat(0)).min(i32x4.splat(255)).bitcast::<u32x4>();
+}
+
+fn put_row(a: i32x4, b: i32x4, out: &mut [u8], at: usize) {
+    let w = to_sample(a).narrow_wrap(to_sample(b));
+    let bytes = w.narrow_wrap(w).bitcast::<u64x2>().extract::<0>();
+    endian.store_u64_le(out, at, bytes);
+}
+
+// Lanes a0 b0 a1 b1 and a2 b2 a3 b3.
+fn weave(a: i32x4, b: i32x4) -> (u64x2, u64x2) {
+    let x = a.bitcast::<u32x4>();
+    let y = b.bitcast::<u32x4>();
+    return (x.widen_lo() | (y.widen_lo() << 32), x.widen_hi() | (y.widen_hi() << 32));
+}
+
+// 4 x 4 numbers from a[from..] with rows and columns exchanged.
+fn transpose(a: &[i32x4; 8], from_row: usize, out: &mut [i32x4; 8], to: usize) {
+    let (p, q) = weave(a[from_row], a[from_row + 1]);
+    let (r, s) = weave(a[from_row + 2], a[from_row + 3]);
+    let first = mask64x2.first_n(1);
+    out[to] = first.select(p, r.permute::<[1, 0]>()).bitcast::<i32x4>();
+    out[to + 1] = first.select(p.permute::<[1, 0]>(), r).bitcast::<i32x4>();
+    out[to + 2] = first.select(q, s.permute::<[1, 0]>()).bitcast::<i32x4>();
+    out[to + 3] = first.select(q.permute::<[1, 0]>(), s).bitcast::<i32x4>();
+}
+
+// ---- Upsampling ----
+// `n` samples are given, a[0] to a[n - 1]; `out` has room for twice as many.
+
+// Weights 3 and 1, with the rounding that libjpeg alternates.
+pub fn double_across(a: &[u8], n: usize, out: &mut [u8]) {
+    out[0] = a[0];
+    for i in 0..n - 1 {
+        let x = a[i] as u32;
+        let y = a[i + 1] as u32;
+        out[i * 2 + 1] = ((x * 3 + y + 2) >> 2) as% u8;
+        out[i * 2 + 2] = ((y * 3 + x + 1) >> 2) as% u8;
+    }
+    out[n * 2 - 1] = a[n - 1];
+}
+
+// Between rows only: `near` counts 3 times.
+pub fn blend_down(near: &[u8], far: &[u8], n: usize, bias: u32, out: &mut [u8]) {
+    let mut i: usize = 0;
+    if bias <= 2 {
+        let b = u16x8.splat(bias as% u16);
+        let three = u16x8.splat(3);
+        let shift2 = u16x8.splat(2);
+        while i + 16 <= n {
+            let a = u8x16.load(near, i);
+            let f = u8x16.load(far, i);
+            let lo = (a.widen_lo() *% three +% f.widen_lo() +% b) >>% shift2;
+            let hi = (a.widen_hi() *% three +% f.widen_hi() +% b) >>% shift2;
+            lo.narrow_wrap(hi).store(out, i);
+            i += 16;
+        }
+    }
+    while i < n {
+        out[i] = (((near[i] as u32) * 3 + (far[i] as u32) + bias) >> 2) as% u8;
+        i += 1;
+    }
+}
+
+pub fn double_both(near: &[u8], far: &[u8], n: usize, out: &mut [u8]) {
+    let mut x = (near[0] as u32) * 3 + (far[0] as u32);
+    out[0] = ((x * 4 + 8) >> 4) as% u8;
+    for i in 0..n - 1 {
+        let y = (near[i + 1] as u32) * 3 + (far[i + 1] as u32);
+        out[i * 2 + 1] = ((x * 3 + y + 7) >> 4) as% u8;
+        out[i * 2 + 2] = ((y * 3 + x + 8) >> 4) as% u8;
+        x = y;
+    }
+    out[n * 2 - 1] = ((x * 4 + 7) >> 4) as% u8;
+}
+
+// ---- Colors ----
+
+// JFIF: R = Y + 1.402 Cr, G = Y - 0.344136286 Cb - 0.714136286 Cr, B = Y + 1.772 Cb, with 16 bits after the point.
+pub fn from_ycc(y: &[u8], cb: &[u8], cr: &[u8], n: usize, out: &mut [u8]) {
+    let half = i32x4.splat(32768);
+    let mut i: usize = 0;
+    while i < n {
+        let k = i.min(n -| 4);
+        if n < 4 {
+            break;
+        }
+        let l = load4(y, k);
+        let u = load4(cb, k) -% i32x4.splat(128);
+        let v = load4(cr, k) -% i32x4.splat(128);
+        let r = l +% ((mul(v, 91881) +% half) >> 16);
+        let g = l +% ((mul(u, -22554) +% mul(v, -46802) +% half) >> 16);
+        let b = l +% ((mul(u, 116130) +% half) >> 16);
+        let p = limit(r) | (limit(g) << 8) | (limit(b) << 16) | i32x4.splat(-16777216);
+        p.bitcast::<u8x16>().store(out, k * 4);
+        i = k + 4;
+    }
+    while i < n {
+        let u = (cb[i] as i32) - 128;
+        let v = (cr[i] as i32) - 128;
+        let l = y[i] as i32;
+        out[i * 4] = clamp(l + ((91881 * v + 32768) >> 16));
+        out[i * 4 + 1] = clamp(l + ((-22554 * u - 46802 * v + 32768) >> 16));
+        out[i * 4 + 2] = clamp(l + ((116130 * u + 32768) >> 16));
+        out[i * 4 + 3] = 255;
+        i += 1;
+    }
+}
+
+fn limit(v: i32x4) -> i32x4 {
+    return v.max(i32x4.splat(0)).min(i32x4.splat(255));
+}
+
+fn load4(s: &[u8], i: usize) -> i32x4 {
+    let w = endian.load_u32_le(s, i);
+    return u32x4.splat(w).bitcast::<u8x16>().widen_lo().widen_lo().bitcast::<i32x4>();
+}

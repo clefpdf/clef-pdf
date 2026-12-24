@@ -1,0 +1,138 @@
+import filter.ascii;
+import std.debug;
+import std.mem;
+import std.vec;
+
+const DEFAULT_RLE_MAX_OUT: usize = 128 * 1024 * 1024;
+
+pub fn rle_decode_with_limit(data: &[u8], max_out: usize) -> Result<vec.Vec<u8>, ascii.FilterError> {
+    let mut out = vec.Vec::<u8>.new();
+    let mut i: usize = 0;
+
+    while i < data.len() {
+        let len_byte = data[i];
+        i = i + 1;
+
+        if len_byte == 128 {
+            break;
+        }
+        if len_byte < 128 {
+            let count = (len_byte as usize) + 1;
+            if count > data.len() - i {
+                return Result.Err(ascii.FilterError.UnexpectedEof);
+            }
+            if count > max_out - out.len() {
+                return Result.Err(ascii.FilterError.InvalidData);
+            }
+            out.extend_from_slice(&data[i..(i + count)]);
+            i = i + count;
+        } else {
+            let count = 257 - (len_byte as usize);
+            if i >= data.len() {
+                return Result.Err(ascii.FilterError.UnexpectedEof);
+            }
+            if count > max_out - out.len() {
+                return Result.Err(ascii.FilterError.InvalidData);
+            }
+            let val = data[i];
+            i = i + 1;
+            out.resize(out.len() + count, val);
+        }
+    }
+
+    return Result.Ok(out);
+}
+
+pub fn rle_decode(data: &[u8]) -> Result<vec.Vec<u8>, ascii.FilterError> {
+    return rle_decode_with_limit(data, DEFAULT_RLE_MAX_OUT);
+}
+
+pub fn rle_encode(data: &[u8]) -> vec.Vec<u8> {
+    let mut out = vec.Vec::<u8>.new();
+    let mut i: usize = 0;
+
+    while i < data.len() {
+        let mut run: usize = 1;
+        while i + run < data.len() && run < 128 && data[i + run] == data[i] {
+            run = run + 1;
+        }
+
+        if run >= 2 {
+            out.push((257 - run) as% u8);
+            out.push(data[i]);
+            i = i + run;
+        } else {
+            let mut lit: usize = 1;
+            while i + lit < data.len() && lit < 128 {
+                if i + lit + 2 < data.len() && data[i + lit] == data[i + lit + 1] && data[i + lit] == data[i + lit + 2] {
+                    break;
+                }
+                lit = lit + 1;
+            }
+            out.push((lit - 1) as% u8);
+            out.extend_from_slice(&data[i..(i + lit)]);
+            i = i + lit;
+        }
+    }
+
+    out.push(128);
+    return out;
+}
+
+test fn rle_roundtrip_literal_run_mixed() {
+    let empty: [u8; 0] = [];
+    let enc_empty = rle_encode(&empty);
+    debug.assert(enc_empty.len() == 1 && enc_empty[0] == 128, "rle empty encode");
+    debug.assert(rle_decode(enc_empty.as_slice()).unwrap().len() == 0, "rle empty decode");
+
+    let lit = mem.str_bytes("ABCDEFGH");
+    let enc_lit = rle_encode(lit);
+    let dec_lit = rle_decode(enc_lit.as_slice()).unwrap();
+    debug.assert(dec_lit.as_slice().eq(lit), "rle literal roundtrip");
+
+    let mut long_run = vec.Vec::<u8>.new();
+    for _ in 0..200usize {
+        long_run.push(0x5A);
+    }
+    let enc_run = rle_encode(long_run.as_slice());
+    debug.assert(enc_run.len() == 5, "rle 200-byte run compresses to 5 bytes");
+    let dec_run = rle_decode(enc_run.as_slice()).unwrap();
+    debug.assert(dec_run.as_slice().eq(long_run.as_slice()), "rle long run roundtrip");
+
+    let mut mixed = vec.Vec::<u8>.new();
+    for k in 0..150usize {
+        mixed.push((k % 251) as% u8);
+    }
+    for _ in 0..20usize {
+        mixed.push(0xAA);
+    }
+    mixed.extend_from_slice(&[1u8, 2, 2, 3]);
+    for _ in 0..5usize {
+        mixed.push(0xFF);
+    }
+    let enc_mixed = rle_encode(mixed.as_slice());
+    let dec_mixed = rle_decode(enc_mixed.as_slice()).unwrap();
+    debug.assert(dec_mixed.as_slice().eq(mixed.as_slice()), "rle mixed roundtrip");
+
+    let with_trailing: [u8; 6] = [1, 0x41, 0x42, 128, 0, 0xFF];
+    let dec_trail = rle_decode(&with_trailing).unwrap();
+    debug.assert(dec_trail.as_slice().eq(mem.str_bytes("AB")), "rle stops at 128 EOD");
+}
+
+test fn rle_truncated_inputs() {
+    let trunc_lit1: [u8; 1] = [0];
+    debug.assert(rle_decode(&trunc_lit1).is_err(), "rle truncated literal 1");
+
+    let trunc_lit2: [u8; 3] = [3, 0x41, 0x42];
+    debug.assert(rle_decode(&trunc_lit2).is_err(), "rle truncated literal 2");
+
+    let trunc_run: [u8; 1] = [255];
+    debug.assert(rle_decode(&trunc_run).is_err(), "rle truncated run");
+
+    let trunc_after_ok: [u8; 4] = [255, 0x41, 2, 0x42];
+    debug.assert(rle_decode(&trunc_after_ok).is_err(), "rle truncated second run");
+
+    let run20: [u8; 3] = [237, 0x41, 128]; // 257 - 237 = 20 copies of 'A'
+    debug.assert(rle_decode_with_limit(&run20, 10).is_err(), "rle_decode_with_limit rejects output > max_out");
+    debug.assert(rle_decode_with_limit(&run20, 20).unwrap().len() == 20, "rle_decode_with_limit accepts exact max_out");
+}

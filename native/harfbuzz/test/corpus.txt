@@ -1,0 +1,79 @@
+# direction|script|language|features|text     direction: ltr, rtl or empty (guess). \uXXXX is one UTF-16 unit.
+||||Hello, World! The quick brown fox jumps over the lazy dog.
+||||AVATAR To Wa Ty Yo LT. P, F. Tr Te We Ve 11 74 “A” r. y, AWAY
+||||office affluent fjord fi fl ff ffi ffl Th ct st
+|||-liga|office affluent fjord fi fl ff ffi ffl
+|||-kern|AVATAR To Wa Ty Yo LT.
+|||smcp,onum|Small Caps 0123456789
+|||c2sc,tnum,zero|CAPS 0123456789
+|||frac|1/2 3/4 355/113 1⁄2
+|||-liga[2:9],kern=0[4:20],salt=2|office affluent AVATAR office
+|||dlig,ss01,ss02,swsh,calt=0|Quick strict wavy & ampersand Qu
+||tr||fi İstanbul ılık ﬁ
+||ro||Ș ș Ț ț Ş ş Ţ ţ
+||sr||бгдпт БГДПТ
+||nl||IJsland ijs ÍJ́
+||pl||ćńóśź ĆŃÓŚŹ
+||||é ê ẵ ộ ǖ e\u0301 e\u0302\u0301 o\u0323\u0302 u\u0308\u0304 A\u030A
+||||q\u0303 x\u0323\u0301 Z\u0351\u036B\u0343\u036A\u0302\u036B g\u0327 i\u0307\u0301 j\u0301
+||||\u0301abc \u25CC\u0301 a \u0301
+||||Tiếng Việt: Trường Đại học Bách khoa Hà Nội
+||||Привет, мир! Съешь же ещё этих мягких французских булок. е\u0301 и\u0306
+||||Ελληνικά: Ἐν ἀρχῇ ἦν ὁ λόγος, ᾧ α\u0313\u0301\u0345
+||||السلام عليكم ورحمة الله وبركاته
+||||بِسْمِ ٱللَّهِ ٱلرَّحْمَٰنِ ٱلرَّحِيمِ
+||||لا لأ لإ لآ محمد ممم ببب ـــ ١٢٣٤ 123
+|Arab|ur||اردو میں لکھا گیا متن ہے ۱۲۳
+|Arab|fa||می‌خواهم کتاب‌ها را ببینم
+|Arab|||\u200Dب\u200D ب\u200C ه\u200D
+ltr||||السلام عليكم
+||||שלום עולם, מה שלומך?
+||||בְּרֵאשִׁית בָּרָא אֱלֹהִים אֵת הַשָּׁמַיִם וְאֵת הָאָרֶץ
+||||שׁ שּׁ וֹ פּ ךּ (סוגריים) [א]
+ltr|Hebr|||שלום abc
+||||क्षत्रिय हिन्दी संस्कृतम् श्रीमान् र्क र्कि द्ध्र्य ट्ट कृ रू
+|Deva|mr||र्‍य ऱ्य ल श पाऱ्या
+||||क्\u200Dष क्\u200Cष ि\u0301 \u093Fक ॐ १२३
+||||বাংলা ক্ষ র্ক কো কৌ স্ত্রী
+||||ਪੰਜਾਬੀ ਗੁਰਮੁਖੀ ਸ੍ਰੀ
+||||ગુજરાતી ક્ષ શ્રી ର୍କ ଓଡ଼ିଆ କ୍ଷ
+||||தமிழ் கொ கோ கௌ ஸ்ரீ க்ஷ
+||||తెలుగు క్ష్మ శ్రీ ಕನ್ನಡ ಕ್ಷ ರ್ಕೊ
+||||മലയാളം ക്ഷ സ്ത്രീ ന്‍ റ്റ
+||||සිංහල ක්‍ෂ ශ්‍රී කො
+||||ภาษาไทย ที่นี่ น้ำ ปู่ ฐิ ญู ก็ เก๊
+||||ภาษา ำ \u0E33 ก\u0E48\u0E33 ป\u0E37\u0E48น
+||||ພາສາລາວ ຫຼ ນ້ຳ
+||||ភាសាខ្មែរ ក្រោម ស្ត្រី ព្រះ
+||||မြန်မာဘာသာ က္က ကြွေး ဿ
+||||བོད་ཡིག སྒྲ རྐྱེན
+||||ꦗꦮ ᬩᬮᬶ ᜊᜌ᜔ᜊᜌᜒᜈ᜔ ᨆ
+||||ܫܠܡܐ ދިވެހި ߒߞߏ ⵜⵉⴼⵉⵏⴰⵖ
+||||አማርኛ ქართული Հայերեն ﬓﬔ
+||||한국어 조합형 \u1112\u1161\u11AB\u1100\u1173\u11AF 가\u11A8
+||||日本語の文章、漢字とカナ。が か\u3099 は\u309A
+|Hani|zh-Hant||直骨返化今 中文，標點。
+|Hani|ja|vert,palt|直骨返化今「引用」ー
+||||葛\uDB40\uDD00 辻\uDB40\uDD01 ︎☺\uFE0F ☺\uFE0E
+||||👨‍👩‍👧‍👦 👍🏽 🇫🇷 🏳️‍🌈 1️⃣
+||||𝔘𝔫𝔦𝔠𝔬𝔡𝔢 𐍈 𠀋 \uD800\uDC00
+||||lone \uD800 high, low \uDC00 end \uDBFF
+||||soft\u00ADhyphen no\u00A0break zero\u200Bwidth \u200E\u200F\u2060\uFEFF x
+||||tab\there \u0001\u001F\u007F\u0085 \u2028 \uFFFF \uFFFD
+||||\u2002en \u2003em \u2009thin \u2007fig \u3000 wide \u2011 ‐ – —
+||||Mixed עברית and العربية with हिन्दी plus ไทย 123
+||||العربية then English 456 ثم
+||||123 עברית abc
+rtl||||Hello, World! (parens) <x> [y] 123
+rtl||||fi AVATAR e\u0301
+rtl||||12:34 + 56%
+ltr||||
+rtl||||
+||||
+|Zzzz|||abc שלום
+|Latn|||שלום سلام
+|Grek|||abc αβγ
+||||.
+||||\u0301
+||||\u200D
+||||(1) 2.5% − 3 × 4 = $5 €6 £7 ¥8 ½ ¼ ² ³ № ™ © ®

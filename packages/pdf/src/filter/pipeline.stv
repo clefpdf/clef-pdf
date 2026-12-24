@@ -1,0 +1,605 @@
+// PDF 1.7 stream filter pipeline connecting flate, fax, ASCIIHex, ASCII85, RLE, LZW, and predictors.
+
+import cos.types;
+import error;
+import fax;
+import filter.ascii;
+import filter.lzw;
+import filter.predictor;
+import filter.rle;
+import flate.deflate;
+import flate.error as flate_error;
+import flate.inflate;
+import jbig2;
+import jpeg;
+import jpx;
+import std.debug;
+import std.idx;
+import std.mem;
+import std.vec;
+
+fn map_filter_err(e: ascii.FilterError) -> error.PdfError {
+    return match e {
+        ascii.FilterError.UnexpectedEof => error.PdfError.UnexpectedEof,
+        ascii.FilterError.UnsupportedPredictor => error.PdfError.UnsupportedFilter,
+        ascii.FilterError.InvalidData
+            | ascii.FilterError.InvalidParams
+            | ascii.FilterError.FlateFailed => error.PdfError.FilterFailed,
+    };
+}
+
+fn map_fax_err(e: fax.FaxError) -> error.PdfError {
+    return match e {
+        fax.FaxError.UnexpectedEof => error.PdfError.UnexpectedEof,
+        _ => error.PdfError.FilterFailed,
+    };
+}
+
+fn map_jbig2_err(e: jbig2.Jbig2Error) -> error.PdfError {
+    return match e {
+        jbig2.Jbig2Error.UnexpectedEof => error.PdfError.UnexpectedEof,
+        _ => error.PdfError.FilterFailed,
+    };
+}
+
+fn map_jpx_err(e: jpx.JpxError) -> error.PdfError {
+    return match e {
+        jpx.JpxError.UnexpectedEof => error.PdfError.UnexpectedEof,
+        _ => error.PdfError.FilterFailed,
+    };
+}
+
+fn map_jpeg_err(e: jpeg.JpegError) -> error.PdfError {
+    return match e {
+        jpeg.JpegError.UnexpectedEof => error.PdfError.UnexpectedEof,
+        _ => error.PdfError.FilterFailed,
+    };
+}
+
+pub fn parse_predictor_params(
+    store: &types.CosStore,
+    parms_id: idx.Id<types.ObjSlot>,
+) -> (predictor.PredictorParams, bool) {
+    let mut params = predictor.DEFAULT_PARAMS;
+    let mut early_change = true;
+
+    match store.dict_get_int(parms_id, "Predictor") {
+        Option.Some(v) => {
+            if v >= 1 && v <= 0xFFFF {
+                params.predictor = v as% u32;
+            }
+        }
+        Option.None => {}
+    }
+    match store.dict_get_int(parms_id, "Colors") {
+        Option.Some(v) => {
+            if v >= 1 && v <= 0xFFFF {
+                params.colors = v as% u32;
+            }
+        }
+        Option.None => {}
+    }
+    match store.dict_get_int(parms_id, "BitsPerComponent") {
+        Option.Some(v) => {
+            if v >= 1 && v <= 32 {
+                params.bits_per_component = v as% u32;
+            }
+        }
+        Option.None => {}
+    }
+    match store.dict_get_int(parms_id, "Columns") {
+        Option.Some(v) => {
+            if v >= 1 && v <= 0xFFFF_FFFF {
+                params.columns = v as% u32;
+            }
+        }
+        Option.None => {}
+    }
+    match store.dict_get_int(parms_id, "EarlyChange") {
+        Option.Some(v) => {
+            early_change = v != 0;
+        }
+        Option.None => {}
+    }
+
+    return (params, early_change);
+}
+
+pub fn parse_fax_params(
+    store: &types.CosStore,
+    parms_id: idx.Id<types.ObjSlot>,
+) -> fax.FaxParams {
+    let mut fp = fax.DEFAULT_PARAMS;
+    if parms_id.is_none() {
+        return fp;
+    }
+    match store.get(parms_id) {
+        types.CosObj.Dict(_) => {}
+        _ => { return fp; }
+    }
+
+    match store.dict_get_int(parms_id, "K") {
+        Option.Some(v) => {
+            if v >= -1000000 && v <= 1000000 {
+                fp.k = v as% i32;
+            }
+        }
+        Option.None => {}
+    }
+    match store.dict_get_bool(parms_id, "EndOfLine") {
+        Option.Some(b) => { fp.end_of_line = b; }
+        Option.None => {}
+    }
+    match store.dict_get_bool(parms_id, "EncodedByteAlign") {
+        Option.Some(b) => { fp.encoded_byte_align = b; }
+        Option.None => {}
+    }
+    match store.dict_get_int(parms_id, "Columns") {
+        Option.Some(v) => {
+            if v >= 0 && v <= 0xFFFF_FFFF {
+                fp.columns = v as% u32;
+            }
+        }
+        Option.None => {}
+    }
+    match store.dict_get_int(parms_id, "Rows") {
+        Option.Some(v) => {
+            if v >= 0 && v <= 0xFFFF_FFFF {
+                fp.rows = v as% u32;
+            }
+        }
+        Option.None => {}
+    }
+    match store.dict_get_bool(parms_id, "EndOfBlock") {
+        Option.Some(b) => { fp.end_of_block = b; }
+        Option.None => {}
+    }
+    match store.dict_get_bool(parms_id, "BlackIs1") {
+        Option.Some(b) => { fp.black_is_1 = b; }
+        Option.None => {}
+    }
+    match store.dict_get_int(parms_id, "DamagedRowsBeforeError") {
+        Option.Some(v) => {
+            if v >= 0 && v <= 0xFFFF_FFFF {
+                fp.damaged_rows_before_error = v as% u32;
+            }
+        }
+        Option.None => {}
+    }
+
+    return fp;
+}
+
+pub const MAX_DECODED_STREAM_BYTES: usize = 128 * 1024 * 1024;
+const MAX_FILTER_CHAIN: usize = 16;
+
+fn is_dct(name: &str) -> bool {
+    return name.eq("DCTDecode") || name.eq("DCT");
+}
+
+/// `/ColorTransform` of a `DCTDecode` parameter dictionary.
+fn dct_color_transform(store: &types.CosStore, parms_dict_id: idx.Id<types.ObjSlot>) -> Option<i8> {
+    if parms_dict_id.is_none() {
+        return Option.None;
+    }
+    let v = store.dict_get_int(parms_dict_id, "ColorTransform")?;
+    return if v >= 0 && v <= 2 then Option.Some(v as% i8) else Option.None;
+}
+
+fn apply_single_filter(
+    data: &[u8],
+    name: &str,
+    store: &types.CosStore,
+    parms_dict_id: idx.Id<types.ObjSlot>,
+    jbig2_globals: &[u8],
+) -> Result<vec.Vec<u8>, error.PdfError> {
+    match name {
+        "FlateDecode" | "Fl" => {
+            let decoded = inflate.zlib_decompress_partial_with_limit(data, MAX_DECODED_STREAM_BYTES).map_err(fn(_e: flate_error.FlateError) -> error.PdfError {
+                return error.PdfError.FilterFailed;
+            })?;
+            if !parms_dict_id.is_none() {
+                let (params, _) = parse_predictor_params(store, parms_dict_id);
+                if params.predictor != 1 {
+                    return predictor.unpredict(decoded, params).map_err(map_filter_err);
+                }
+            }
+            return Result.Ok(decoded);
+        }
+        "LZWDecode" | "LZW" => {
+            let mut params = predictor.DEFAULT_PARAMS;
+            let mut early_change = true;
+            if !parms_dict_id.is_none() {
+                let (p, ec) = parse_predictor_params(store, parms_dict_id);
+                params = p;
+                early_change = ec;
+            }
+            let decoded = lzw.lzw_decode_with_limit(data, early_change, MAX_DECODED_STREAM_BYTES).map_err(map_filter_err)?;
+            if params.predictor != 1 {
+                return predictor.unpredict(decoded, params).map_err(map_filter_err);
+            }
+            return Result.Ok(decoded);
+        }
+        "CCITTFaxDecode" | "CCF" => {
+            let fp = parse_fax_params(store, parms_dict_id);
+            return fax.decode(data, fp).map_err(map_fax_err);
+        }
+        "JBIG2Decode" => {
+            return jbig2.decode_pdf(data, jbig2_globals).map_err(map_jbig2_err);
+        }
+        "JPXDecode" => {
+            let img = jpx.decode(data).map_err(map_jpx_err)?;
+            let jpx.JpxImage.{ info: _, pixels } = img;
+            return Result.Ok(pixels);
+        }
+        "DCTDecode" | "DCT" => {
+            let img = jpeg.decode_with_color_transform(data, dct_color_transform(store, parms_dict_id)).map_err(map_jpeg_err)?;
+            let jpeg.JpegImage.{ info: _, pixels } = img;
+            return Result.Ok(pixels);
+        }
+        "ASCIIHexDecode" | "AHx" => {
+            return ascii.ascii_hex_decode_with_limit(data, MAX_DECODED_STREAM_BYTES).map_err(map_filter_err);
+        }
+        "ASCII85Decode" | "A85" => {
+            return ascii.ascii85_decode_with_limit(data, MAX_DECODED_STREAM_BYTES).map_err(map_filter_err);
+        }
+        "RunLengthDecode" | "RL" => {
+            return rle.rle_decode_with_limit(data, MAX_DECODED_STREAM_BYTES).map_err(map_filter_err);
+        }
+        "Crypt" => {
+            return Result.Ok(vec.Vec::<u8>.from_slice(data));
+        }
+        _ => {
+            return Result.Err(error.PdfError.UnsupportedFilter);
+        }
+    }
+}
+
+fn get_parms_dict_for_index(
+    store: &types.CosStore,
+    parms_obj_id: idx.Id<types.ObjSlot>,
+    index: usize,
+) -> idx.Id<types.ObjSlot> {
+    if parms_obj_id.is_none() {
+        return idx.Id::<types.ObjSlot>.none();
+    }
+    match store.get(parms_obj_id) {
+        types.CosObj.Dict(_) => { return parms_obj_id; }
+        types.CosObj.Array(arr) => {
+            if index < arr.len() {
+                let item = arr[index];
+                match store.get(item) {
+                    types.CosObj.Dict(_) => { return item; }
+                    _ => { return idx.Id::<types.ObjSlot>.none(); }
+                }
+            }
+            return idx.Id::<types.ObjSlot>.none();
+        }
+        _ => { return idx.Id::<types.ObjSlot>.none(); }
+    }
+}
+
+/// A stream whose last filter is `DCTDecode`, for a caller that reads the JPEG by rows instead of decoding it whole.
+pub struct DctStream {
+    /// The JPEG file when other filters wrap it; `None`: the stream's own bytes are the file.
+    pub unwrapped: Option<vec.Vec<u8>>,
+    pub color_transform: Option<i8>,
+}
+
+/// The last filter of the stream dictionary `dict`; empty without one.
+fn last_filter(store: &types.CosStore, dict: &[types.DictEntry]) -> &str from store {
+    let Option.Some(filter_id) = types.entries_get(dict, "Filter") else {
+        return "";
+    };
+    return match store.get(filter_id) {
+        types.CosObj.Name(name) => name.as_str(),
+        types.CosObj.Array(items) => if items.is_empty()
+            then ""
+            else match store.get(items[items.len() - 1]) {
+                types.CosObj.Name(name) => name.as_str(),
+                _ => "",
+            },
+        _ => "",
+    };
+}
+
+/// `true` when the last filter of the stream dictionary `dict` is `DCTDecode`.
+pub fn ends_in_dct(store: &types.CosStore, dict: &[types.DictEntry]) -> bool {
+    return is_dct(last_filter(store, dict));
+}
+
+/// `true` when the last filter of the stream dictionary `dict` is `JPXDecode`.
+pub fn ends_in_jpx(store: &types.CosStore, dict: &[types.DictEntry]) -> bool {
+    return last_filter(store, dict).eq("JPXDecode");
+}
+
+/// Undo every filter of a stream but the last. `None`: there is only one, `raw` is its input.
+fn unwrap_last_filter(raw: &[u8], store: &types.CosStore, dict: &[types.DictEntry]) -> Result<Option<vec.Vec<u8>>, error.PdfError> {
+    let mut unwrapped: Option<vec.Vec<u8>> = Option.None;
+    let Option.Some(filter_id) = types.entries_get(dict, "Filter") else {
+        return Result.Ok(unwrapped);
+    };
+    let types.CosObj.Array(items) = store.get(filter_id) else {
+        return Result.Ok(unwrapped);
+    };
+    if items.is_empty() || items.len() > MAX_FILTER_CHAIN {
+        return Result.Err(error.PdfError.FilterFailed);
+    }
+    let parms_id = types.entries_get(dict, "DecodeParms").unwrap_or(idx.Id::<types.ObjSlot>.none());
+    let empty: [u8; 0] = [];
+    for i in 0..(items.len() - 1) {
+        let types.CosObj.Name(s) = store.get(items[i]) else {
+            return Result.Err(error.PdfError.InvalidStream);
+        };
+        let src = match &unwrapped {
+            Option.Some(b) => b.as_slice(),
+            Option.None => raw,
+        };
+        let out = apply_single_filter(src, s.as_str(), store, get_parms_dict_for_index(store, parms_id, i), &empty)?;
+        unwrapped = Option.Some(out);
+    }
+    return Result.Ok(unwrapped);
+}
+
+/// Undo the filters before the final `DCTDecode` of a stream (`ends_in_dct`).
+pub fn open_dct_stream(raw: &[u8], store: &types.CosStore, dict: &[types.DictEntry]) -> Result<DctStream, error.PdfError> {
+    if !ends_in_dct(store, dict) {
+        return Result.Err(error.PdfError.UnsupportedFilter);
+    }
+    let filter_id = types.entries_get(dict, "Filter").unwrap();
+    let parms_id = types.entries_get(dict, "DecodeParms").unwrap_or(idx.Id::<types.ObjSlot>.none());
+    let last: usize = match store.get(filter_id) {
+        types.CosObj.Array(items) => items.len() - 1,
+        _ => 0,
+    };
+    let unwrapped = unwrap_last_filter(raw, store, dict)?;
+    return Result.Ok(DctStream.{
+        unwrapped: unwrapped,
+        color_transform: dct_color_transform(store, get_parms_dict_for_index(store, parms_id, last)),
+    });
+}
+
+/// The header of the JPEG 2000 image in a stream (`ends_in_jpx`). The filter gives one byte per sample whatever
+/// `bits_per_component` is, see `jpx.scale_sample`.
+pub fn jpx_stream_info(raw: &[u8], store: &types.CosStore, dict: &[types.DictEntry]) -> Result<jpx.JpxInfo, error.PdfError> {
+    let unwrapped = unwrap_last_filter(raw, store, dict)?;
+    let file = match &unwrapped {
+        Option.Some(b) => b.as_slice(),
+        Option.None => raw,
+    };
+    return jpx.parse_header(file).map_err(map_jpx_err);
+}
+
+pub fn decode_stream_filters_with_globals(
+    raw: &[u8],
+    store: &types.CosStore,
+    dict: &[types.DictEntry],
+    jbig2_globals: &[u8],
+) -> Result<vec.Vec<u8>, error.PdfError> {
+    let Option.Some(filter_id) = types.entries_get(dict, "Filter") else {
+        return Result.Ok(vec.Vec::<u8>.from_slice(raw));
+    };
+
+    let parms_id = match types.entries_get(dict, "DecodeParms") {
+        Option.Some(id) => id,
+        Option.None => idx.Id::<types.ObjSlot>.none(),
+    };
+
+    match store.get(filter_id) {
+        types.CosObj.Name(name) => {
+            let dp_id = get_parms_dict_for_index(store, parms_id, 0);
+            return apply_single_filter(raw, name.as_str(), store, dp_id, jbig2_globals);
+        }
+        types.CosObj.Array(items) => {
+            if items.len() > MAX_FILTER_CHAIN {
+                return Result.Err(error.PdfError.FilterFailed);
+            }
+            if items.is_empty() {
+                return Result.Ok(vec.Vec::<u8>.from_slice(raw));
+            }
+            let mut buf = vec.Vec::<u8>.new();
+            for i in 0..items.len() {
+                let types.CosObj.Name(s) = store.get(items[i]) else {
+                    return Result.Err(error.PdfError.InvalidStream);
+                };
+                let dp_id = get_parms_dict_for_index(store, parms_id, i);
+                let src_sl = if i == 0 then raw else buf.as_slice();
+                buf = apply_single_filter(src_sl, s.as_str(), store, dp_id, jbig2_globals)?;
+            }
+            return Result.Ok(buf);
+        }
+        _ => {
+            return Result.Err(error.PdfError.InvalidStream);
+        }
+    }
+}
+
+pub fn decode_stream_filters(
+    raw: &[u8],
+    store: &types.CosStore,
+    dict: &[types.DictEntry],
+) -> Result<vec.Vec<u8>, error.PdfError> {
+    let empty: [u8; 0] = [];
+    return decode_stream_filters_with_globals(raw, store, dict, &empty);
+}
+
+test fn pipeline_flate_plus_predictor_and_ascii85() {
+    let mut store = types.CosStore.new();
+
+    // 2 rows x 5 columns raw xref data encoded with PNG Up (Predictor 12), compressed with zlib,
+    // then wrapped in ASCII85.
+    let raw_rows: [u8; 10] = [
+        0x01, 0x00, 0x00, 0x10, 0x00,
+        0x01, 0x00, 0x01, 0x00, 0x00,
+    ];
+    let predicted = predictor.predict_png_up(&raw_rows, 5);
+    let compressed = deflate.zlib_compress(predicted.as_slice());
+    let encoded = ascii.ascii85_encode(compressed.as_slice());
+
+    let mut f_arr = vec.Vec::<idx.Id<types.ObjSlot>>.new();
+    f_arr.push(store.add_name("ASCII85Decode"));
+    f_arr.push(store.add_name("FlateDecode"));
+    let filter_id = store.add_array(f_arr);
+
+    let mut dp_entries = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut dp_entries, "Predictor", store.add_int(12));
+    types.entries_set(&mut dp_entries, "Columns", store.add_int(5));
+    let dp_dict = store.add_dict(dp_entries);
+
+    let mut dp_arr = vec.Vec::<idx.Id<types.ObjSlot>>.new();
+    dp_arr.push(store.add_null());
+    dp_arr.push(dp_dict);
+    let parms_id = store.add_array(dp_arr);
+
+    let mut dict = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut dict, "Filter", filter_id);
+    types.entries_set(&mut dict, "DecodeParms", parms_id);
+
+    let out = decode_stream_filters(encoded.as_slice(), &store, dict.as_slice()).unwrap();
+    debug.assert(out.len() == 10, "decoded pipeline len");
+    debug.assert(out.as_slice().eq(&raw_rows), "decoded pipeline bytes match");
+}
+
+test fn pipeline_ccitt_fax_g4_and_chained_ccf() {
+    let mut store = types.CosStore.new();
+    // 16x4 bitmap (2 bytes per row = 8 bytes total)
+    let raw: [u8; 8] = [
+        0xF0, 0x0F,
+        0x0F, 0xF0,
+        0xAA, 0x55,
+        0x00, 0xFF,
+    ];
+    let enc_g4 = fax.encode_g4(&raw, 16, 4, true).unwrap();
+
+    let mut dp = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut dp, "K", store.add_int(-1));
+    types.entries_set(&mut dp, "Columns", store.add_int(16));
+    types.entries_set(&mut dp, "Rows", store.add_int(4));
+    types.entries_set(&mut dp, "BlackIs1", store.add_bool(true));
+    let dp_id = store.add_dict(dp);
+
+    let mut dict1 = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut dict1, "Filter", store.add_name("CCITTFaxDecode"));
+    types.entries_set(&mut dict1, "DecodeParms", dp_id);
+    let out1 = decode_stream_filters(enc_g4.as_slice(), &store, dict1.as_slice()).unwrap();
+    debug.assert(out1.as_slice().eq(&raw), "CCITTFaxDecode G4 roundtrip");
+
+    // Chained [ASCII85Decode CCF] with G3 1D + EndOfLine true
+    let mut fp = fax.DEFAULT_PARAMS;
+    fp.k = 0;
+    fp.columns = 16;
+    fp.rows = 4;
+    fp.end_of_line = true;
+    fp.black_is_1 = false;
+    let enc_g3 = fax.encode_g3_1d(&raw, 16, 4, fp).unwrap();
+    let a85 = ascii.ascii85_encode(enc_g3.as_slice());
+
+    let mut f_arr = vec.Vec::<idx.Id<types.ObjSlot>>.new();
+    f_arr.push(store.add_name("ASCII85Decode"));
+    f_arr.push(store.add_name("CCF"));
+    let f_arr_id = store.add_array(f_arr);
+
+    let mut dp2 = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut dp2, "K", store.add_int(0));
+    types.entries_set(&mut dp2, "Columns", store.add_int(16));
+    types.entries_set(&mut dp2, "Rows", store.add_int(4));
+    types.entries_set(&mut dp2, "EndOfLine", store.add_bool(true));
+    let dp2_id = store.add_dict(dp2);
+
+    let mut dp_arr = vec.Vec::<idx.Id<types.ObjSlot>>.new();
+    dp_arr.push(store.add_null());
+    dp_arr.push(dp2_id);
+    let dp_arr_id = store.add_array(dp_arr);
+
+    let mut dict2 = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut dict2, "Filter", f_arr_id);
+    types.entries_set(&mut dict2, "DecodeParms", dp_arr_id);
+    let out2 = decode_stream_filters(a85.as_slice(), &store, dict2.as_slice()).unwrap();
+    debug.assert(out2.as_slice().eq(&raw), "chained [ASCII85Decode CCF] roundtrip");
+}
+
+test fn pipeline_jbig2_jpx_and_dct() {
+    let mut store = types.CosStore.new();
+
+    // 1. JBIG2Decode without globals (generic MQ)
+    let raw_bmp: [u8; 8] = [0xAA, 0x55, 0xF0, 0x0F, 0xFF, 0x00, 0x18, 0x81];
+    let jb2_mq = jbig2.encode_generic_mq(&raw_bmp, 16, 4, 0).unwrap();
+    let mut d_jb2 = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut d_jb2, "Filter", store.add_name("JBIG2Decode"));
+    let dec_jb2 = decode_stream_filters(jb2_mq.as_slice(), &store, d_jb2.as_slice()).unwrap();
+    for i in 0..8usize {
+        // PDF polarity is inverted (0=black, 1=white) relative to raw JBIG2 (1=black, 0=white)
+        debug.assert(dec_jb2[i] == (raw_bmp[i] ^ 0xFF), "JBIG2Decode PDF polarity");
+    }
+
+    // 2. JBIG2Decode with JBIG2Globals text page
+    let mut g_pixels = vec.Vec::<u8>.new();
+    for _ in 0..16usize {
+        g_pixels.push(1);
+    }
+    let glyph = jbig2.GlyphDef.{ width: 4, height: 4, pixels: g_pixels };
+    let place = jbig2.GlyphPlacement.{ sym_id: 0, x: 2, y: 4 };
+    let (globals_bytes, page_bytes) = jbig2.encode_text_page(16, 8, &[glyph], &[place]).unwrap();
+    let dec_jb2_txt = decode_stream_filters_with_globals(
+        page_bytes.as_slice(),
+        &store,
+        d_jb2.as_slice(),
+        globals_bytes.as_slice(),
+    ).unwrap();
+    let expected_raw = jbig2.decode_pdf(page_bytes.as_slice(), globals_bytes.as_slice()).unwrap();
+    debug.assert(dec_jb2_txt.as_slice().eq(expected_raw.as_slice()), "JBIG2Decode with globals");
+
+    // 3. JPXDecode (J2K and JP2 lossless roundtrip)
+    let mut rgb = vec.Vec::<u8>.with_capacity(8 * 8 * 3);
+    for i in 0usize..(8 * 8 * 3) {
+        rgb.push(((i * 19) & 255) as% u8);
+    }
+    let j2k = jpx.encode_lossless_j2k(rgb.as_slice(), 8, 8, 3, 1).unwrap();
+    let jp2 = jpx.encode_lossless_jp2(rgb.as_slice(), 8, 8, 3, 1).unwrap();
+    let mut d_jpx = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut d_jpx, "Filter", store.add_name("JPXDecode"));
+    let dec_j2k = decode_stream_filters(j2k.as_slice(), &store, d_jpx.as_slice()).unwrap();
+    let dec_jp2 = decode_stream_filters(jp2.as_slice(), &store, d_jpx.as_slice()).unwrap();
+    debug.assert(dec_j2k.as_slice().eq(rgb.as_slice()), "JPXDecode J2K exact");
+    debug.assert(dec_jp2.as_slice().eq(rgb.as_slice()), "JPXDecode JP2 exact");
+
+    // 4. DCTDecode / DCT baseline JPEG
+    let mut gray = vec.Vec::<u8>.with_capacity(64);
+    for i in 0..64usize {
+        gray.push(((i * 4) & 255) as% u8);
+    }
+    let jpg = jpeg.encode_gray(gray.as_slice(), 8, 8, 95).unwrap();
+    let mut d_dct = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut d_dct, "Filter", store.add_name("DCT"));
+    let dec_dct = decode_stream_filters(jpg.as_slice(), &store, d_dct.as_slice()).unwrap();
+    debug.assert(dec_dct.len() == 64, "DCTDecode gray 8x8 len");
+}
+
+test fn open_dct_stream_undoes_the_filters_before_the_jpeg() {
+    let mut store = types.CosStore.new();
+    let jpg = jpeg.encode_gray(&([90u8; 64]), 8, 8, 95).unwrap();
+    let wrapped = deflate.zlib_compress(jpg.as_slice());
+
+    let mut parms = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut parms, "ColorTransform", store.add_int(0));
+    let parms_items = vec.Vec.from_slice(&[store.add_null(), store.add_dict(parms)]);
+    let filters = vec.Vec.from_slice(&[store.add_name("FlateDecode"), store.add_name("DCTDecode")]);
+    let mut dict = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut dict, "Filter", store.add_array(filters));
+    types.entries_set(&mut dict, "DecodeParms", store.add_array(parms_items));
+    let DctStream.{ unwrapped, color_transform } = open_dct_stream(wrapped.as_slice(), &store, dict.as_slice()).unwrap();
+    debug.assert(unwrapped.unwrap().as_slice().eq(jpg.as_slice()), "the JPEG file");
+    debug.assert(color_transform.unwrap() == 0, "its own parameters");
+
+    let mut plain = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut plain, "Filter", store.add_name("DCTDecode"));
+    let p = open_dct_stream(jpg.as_slice(), &store, plain.as_slice()).unwrap();
+    debug.assert(p.unwrapped.is_none() && p.color_transform.is_none(), "nothing to undo");
+
+    // Another filter last.
+    let turned = vec.Vec.from_slice(&[store.add_name("DCTDecode"), store.add_name("FlateDecode")]);
+    let mut other = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut other, "Filter", store.add_array(turned));
+    debug.assert(!ends_in_dct(&store, other.as_slice()), "not a JPEG");
+    debug.assert(open_dct_stream(jpg.as_slice(), &store, other.as_slice()).is_err(), "refused");
+}

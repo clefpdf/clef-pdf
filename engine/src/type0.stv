@@ -1,0 +1,742 @@
+// Type0 font embedding addressed by glyph id. clef-pdf's own writer (pdf.text.embed_font) is addressed by
+// codepoint, so it cannot embed ligatures, alternates or other glyphs that only shaping reaches.
+//
+// Content streams use the original glyph id as the CID, so a page can be finished before the subset is known:
+// TrueType maps CID to subset glyph id through a /CIDToGIDMap stream.
+
+import file;
+import font;
+import font.cff_outline;
+import font.cmap;
+import font.outline;
+import font.outline_types;
+import font.sfnt;
+import font.subset;
+import num;
+import part;
+import pdf.cos.writer;
+import std.map;
+import std.math;
+import std.mem;
+import std.string;
+import std.vec;
+
+// A private-use-free codepoint range that stands for glyph ids while subsetting.
+const GID_CP_BASE: u32 = 0x10000;
+
+// A font as pages see it. Workers have only this, and without the file unless they draw outlines.
+pub struct Face {
+    // Advance in 1/1000 em, exactly as written to /W, so that TJ corrections cancel its rounding.
+    widths: vec.Vec<f64>,
+    // Only for CID-keyed CFF, where a CID selects a glyph through the charset.
+    gid_to_cid: vec.Vec<u16>,
+    cmap: cmap.Cmap,
+    upem: f64,
+    // The file. Empty for a late font.
+    raw: vec.Vec<u8>,
+    outlines: Option<outline.OutlineFontIndex>,
+    // What the page in work took from the font, in the order of first use. `slots` finds a glyph in `uses`, where it is only when
+    // that place has this glyph.
+    pub numbered: bool,
+    uses: vec.Vec<Use>,
+    slots: vec.Vec<u32>,
+    texts: vec.Vec<u8>,
+}
+
+struct Use {
+    gid: u16,
+    shown: bool,
+    // UTF-16BE hex text for /ToUnicode, in `texts`.
+    at: u32,
+    len: u32,
+}
+
+impl Copy for Use {}
+
+// A font as the document sees it.
+pub struct FontRes {
+    face: font.FontFace,
+    // Object number, 0 until a page uses the font. Unused fonts are not written.
+    pub num: u32,
+    late: bool,
+    // What to embed instead, from the caller.
+    given: vec.Vec<u8>,
+    used: vec.Vec<bool>,
+    // gid -> UTF-16BE hex text for /ToUnicode, first use wins.
+    uni: map.HashMap<u16, string.String>,
+    has_uni: vec.Vec<bool>,
+}
+
+// Largest /ToUnicode text of one glyph, in UTF-16 units. PDF allows 512 bytes.
+const MAX_UNICODE: usize = 256;
+
+fn bad(text: &str) -> file.Fail {
+    return file.fail(file.ERR_FORMAT, text);
+}
+
+// What a CFF font needs besides its glyph ids.
+fn read_cids(bytes: &[u8], dir: &sfnt.SfntDirectory, n: usize) -> Result<vec.Vec<u16>, file.Fail> {
+    let mut gid_to_cid = vec.Vec::<u16>.new();
+    let Result.Ok(cff) = sfnt.require_table(bytes, dir, "CFF ") else {
+        return Result.Err(bad("the CFF table is damaged"));
+    };
+    let Result.Ok(gm) = cff_outline.parse_cff_glyph_map(cff) else {
+        return Result.Err(bad("the CFF table is damaged"));
+    };
+    if gm.is_cid_cff {
+        gid_to_cid.resize(n, 0);
+        gm.cid_to_gid.for_each(fn(cid: &u16, gid: &u16) {
+            if (*gid as usize) < n {
+                gid_to_cid[*gid as usize] = *cid;
+            }
+        });
+    }
+    return Result.Ok(gid_to_cid);
+}
+
+// `late`: do not keep the file, `give` brings one. `color`: accept a font with color glyphs. `raster`: the outlines are needed.
+pub fn load(bytes: &[u8], late: bool, color: bool, raster: bool) -> Result<(Face, FontRes), file.Fail> {
+    let Result.Ok(dir) = sfnt.parse_directory(bytes) else {
+        return Result.Err(bad("not a TrueType or OpenType font with one face"));
+    };
+    let outlines = if dir.is_cff then sfnt.find_table(&dir, "CFF ").is_some()
+        else sfnt.find_table(&dir, "glyf").is_some() && sfnt.find_table(&dir, "loca").is_some();
+    if !outlines {
+        return Result.Err(bad("the font has no glyf or CFF outlines"));
+    }
+    // Their outlines are empty or a plain stand-in; drawing them would lose the picture without a warning.
+    for tag in ["CBDT", "sbix", "COLR"] {
+        if !color && sfnt.find_table(&dir, tag).is_some() {
+            return Result.Err(bad("the font has color glyphs, which cannot be embedded"));
+        }
+    }
+    let Result.Ok(mut face) = font.parse_font_for_pdf(bytes) else {
+        return Result.Err(bad("the font has a missing or damaged table"));
+    };
+    let n = face.num_glyphs as usize;
+    let gid_to_cid = if face.is_cff then read_cids(bytes, &dir, n)? else vec.Vec::<u16>.new();
+    let keep = !late || raster;
+    let Result.Ok(raw) = vec.Vec.try_from_slice(if keep then bytes else &bytes[0..0]) else {
+        return Result.Err(file.fail(file.ERR_MEMORY, "no memory for the font"));
+    };
+    let upem = (if face.units_per_em == 0 then 1000u16 else face.units_per_em) as f64;
+    let mut widths = vec.Vec::<f64>.with_capacity(n);
+    for g in 0..n {
+        widths.push(math.round((face.advance_width(g as% u16) as f64) * 1000.0 / upem));
+    }
+    let codes = mem.replace(&mut face.cmap, cmap.empty_cmap());
+    let outlines = if raster then outline.parse_outline_font_index(bytes).ok() else Option.None;
+    let res = FontRes.{
+        face: face,
+        num: 0,
+        late: !keep,
+        given: vec.Vec::<u8>.new(),
+        used: vec.Vec.filled(n, false),
+        uni: map.HashMap::<u16, string.String>.new(),
+        has_uni: vec.Vec.filled(n, false),
+    };
+    return Result.Ok((new_face(widths, gid_to_cid, codes, upem, raw, outlines), res));
+}
+
+fn new_face(widths: vec.Vec<f64>, gid_to_cid: vec.Vec<u16>, codes: cmap.Cmap, upem: f64, raw: vec.Vec<u8>, outlines: Option<outline.OutlineFontIndex>) -> Face {
+    let n = widths.len();
+    return Face.{
+        widths: widths,
+        gid_to_cid: gid_to_cid,
+        cmap: codes,
+        upem: upem,
+        raw: raw,
+        outlines: outlines,
+        numbered: false,
+        uses: vec.Vec::<Use>.new(),
+        slots: vec.Vec.filled(n, 0),
+        texts: vec.Vec::<u8>.new(),
+    };
+}
+
+// Stands for a font that a worker does not have.
+pub fn no_face() -> Face {
+    return new_face(vec.Vec::<f64>.new(), vec.Vec::<u16>.new(), cmap.empty_cmap(), 1000.0, vec.Vec::<u8>.new(), Option.None);
+}
+
+fn put_u16s(out: &mut vec.Vec<u8>, v: &[u16]) {
+    part.put_u32(out, v.len() as% u32);
+    for x in v {
+        part.put_u32(out, *x as u32);
+    }
+}
+
+fn put_segments(out: &mut vec.Vec<u8>, v: &[cmap.CmapSeg4]) {
+    part.put_u32(out, v.len() as% u32);
+    for s in v {
+        part.put_u32(out, (s.start_code as u32) | ((s.end_code as u32) << 16));
+        part.put_u32(out, ((s.id_delta as% u16) as u32) | ((s.id_range_offset as u32) << 16));
+    }
+}
+
+// For `read_face` in a worker of the same document. `whole`: with the file, for documents that are only drawn.
+pub fn write_face(f: &Face, whole: bool) -> vec.Vec<u8> {
+    let c = &f.cmap;
+    let mut out = vec.Vec::<u8>.new();
+    part.put_f64(&mut out, f.upem);
+    part.put_u32(&mut out, f.widths.len() as% u32);
+    for w in &f.widths {
+        part.put_u32(&mut out, *w as| u32);
+    }
+    put_u16s(&mut out, f.gid_to_cid.as_slice());
+    let mut flags: u32 = 0;
+    let has = [c.has_format4, c.has_format12, c.has_unicode_format6, c.has_symbol_format4, c.has_symbol_format6, c.has_mac_roman];
+    for i in 0..has.len() {
+        flags = flags | (if has[i] then 1u32 <<% (i as% u32) else 0u32);
+    }
+    part.put_u32(&mut out, flags);
+    put_segments(&mut out, c.segments.as_slice());
+    put_u16s(&mut out, c.glyph_ids.as_slice());
+    part.put_u32(&mut out, c.groups.len() as% u32);
+    for g in &c.groups {
+        part.put_u32(&mut out, g.start_char);
+        part.put_u32(&mut out, g.end_char);
+        part.put_u32(&mut out, g.start_glyph);
+    }
+    part.put_u32(&mut out, (c.unicode_f6_first as u32) | ((c.sym_f6_first as u32) << 16));
+    put_u16s(&mut out, c.unicode_f6_gids.as_slice());
+    put_segments(&mut out, c.sym_segments.as_slice());
+    put_u16s(&mut out, c.sym_glyph_ids.as_slice());
+    put_u16s(&mut out, c.sym_f6_gids.as_slice());
+    put_u16s(&mut out, &c.mac_roman);
+    part.put_bytes(&mut out, if whole then f.raw.as_slice() else &f.raw.as_slice()[0..0]);
+    return out;
+}
+
+fn get_u16s(r: &mut part.Reader) -> vec.Vec<u16> {
+    let n = r.u32();
+    let mut out = vec.Vec::<u16>.new();
+    for _ in 0..n {
+        if r.bad {
+            break;
+        }
+        out.push(r.u32() as% u16);
+    }
+    return out;
+}
+
+fn get_segments(r: &mut part.Reader) -> vec.Vec<cmap.CmapSeg4> {
+    let n = r.u32();
+    let mut out = vec.Vec::<cmap.CmapSeg4>.new();
+    for _ in 0..n {
+        if r.bad {
+            break;
+        }
+        let a = r.u32();
+        let b = r.u32();
+        out.push(cmap.CmapSeg4.{ start_code: a as% u16, end_code: (a >> 16) as% u16, id_delta: (b as% u16) as% i16, id_range_offset: (b >> 16) as% u16 });
+    }
+    return out;
+}
+
+pub fn read_face(b: &[u8]) -> Option<Face> {
+    let mut r = part.Reader.new(b, 0);
+    let upem = r.f64();
+    let n = r.u32();
+    let mut widths = vec.Vec::<f64>.new();
+    for _ in 0..n {
+        if r.bad {
+            break;
+        }
+        widths.push(r.u32() as f64);
+    }
+    let gid_to_cid = get_u16s(&mut r);
+    let mut c = cmap.empty_cmap();
+    let flags = r.u32();
+    c.has_format4 = (flags & 1) != 0;
+    c.has_format12 = (flags & 2) != 0;
+    c.has_unicode_format6 = (flags & 4) != 0;
+    c.has_symbol_format4 = (flags & 8) != 0;
+    c.has_symbol_format6 = (flags & 16) != 0;
+    c.has_mac_roman = (flags & 32) != 0;
+    c.segments = get_segments(&mut r);
+    c.glyph_ids = get_u16s(&mut r);
+    let groups = r.u32();
+    for _ in 0..groups {
+        if r.bad {
+            break;
+        }
+        let start = r.u32();
+        let end = r.u32();
+        c.groups.push(cmap.CmapGroup12.{ start_char: start, end_char: end, start_glyph: r.u32() });
+    }
+    let first = r.u32();
+    c.unicode_f6_first = first as% u16;
+    c.sym_f6_first = (first >> 16) as% u16;
+    c.unicode_f6_gids = get_u16s(&mut r);
+    c.sym_segments = get_segments(&mut r);
+    c.sym_glyph_ids = get_u16s(&mut r);
+    c.sym_f6_gids = get_u16s(&mut r);
+    let mac = get_u16s(&mut r);
+    r.is(mac.len() == 256);
+    if mac.len() == 256 {
+        c.mac_roman[0..256].copy_from(mac.as_slice());
+    }
+    let raw = r.bytes();
+    if r.bad || r.at != b.len() {
+        return Option.None;
+    }
+    let bytes = vec.Vec.from_slice(&b[raw.at..raw.at + raw.len]);
+    let outlines = if raw.len != 0 then outline.parse_outline_font_index(bytes.as_slice()).ok() else Option.None;
+    return Option.Some(new_face(widths, gid_to_cid, c, upem, bytes, outlines));
+}
+
+impl Face {
+    pub fn glyph_count(&self) -> u32 {
+        return self.widths.len() as% u32;
+    }
+
+    pub fn glyph_id(&self, code_point: u32) -> u16 {
+        return cmap.glyph_id(&self.cmap, code_point);
+    }
+
+    pub fn cid(&self, gid: u16) -> u16 {
+        return if (gid as usize) < self.gid_to_cid.len() then self.gid_to_cid[gid as usize] else gid;
+    }
+
+    pub fn width1000(&self, gid: u16) -> f64 {
+        return self.widths[gid as usize];
+    }
+
+    fn slot(&mut self, gid: u16) -> usize {
+        let i = self.slots[gid as usize] as usize;
+        if i < self.uses.len() && self.uses[i].gid == gid {
+            return i;
+        }
+        let n = self.uses.len();
+        self.slots[gid as usize] = n as% u32;
+        self.uses.push(Use.{ gid: gid, shown: false, at: 0, len: 0 });
+        return n;
+    }
+
+    // Whether `set_unicode` would change nothing.
+    pub fn has_unicode(&self, gid: u16) -> bool {
+        let i = self.slots[gid as usize] as usize;
+        return gid == 0 || (i < self.uses.len() && self.uses[i].gid == gid && self.uses[i].len != 0);
+    }
+
+    // The glyphs of a run, clefw_glyph records that passed the check, are drawn.
+    pub fn mark(&mut self, run: &[u8]) {
+        let mut at: usize = 0;
+        while at < run.len() {
+            let i = self.slot(num.read_u32(run, at) as% u16);
+            self.uses[i].shown = true;
+            at = at + 16;
+        }
+    }
+
+    // Advances and CIDs by glyph id; no CIDs when they are the glyph ids.
+    pub fn tables(&self) -> (&[f64], &[u16]) from self {
+        return (self.widths.as_slice(), self.gid_to_cid.as_slice());
+    }
+
+    // `text` is UTF-16LE. Lone surrogates become U+FFFD.
+    pub fn set_unicode(&mut self, gid: u16, text: &[u8]) {
+        let n = text.len() / 2;
+        // Glyph 0 stands for every character that the font does not have.
+        if gid == 0 || n == 0 {
+            return;
+        }
+        let slot = self.slot(gid);
+        if self.uses[slot].len != 0 {
+            return;
+        }
+        let start = self.texts.len();
+        let hex = &mut self.texts;
+        let mut i: usize = 0;
+        while i < n {
+            if i + 8 <= n && i + 8 <= MAX_UNICODE {
+                let v = u8x16.load(text, i * 2).bitcast::<u16x8>();
+                if ((v >> u16x8.splat(11)) == u16x8.splat(0x1B)).to_bits() == 0 {
+                    for k in 0..8usize {
+                        num.push_hex16(hex, num.read_u16(text, (i + k) * 2));
+                    }
+                    i = i + 8;
+                    continue;
+                }
+            }
+            let len = char_len(text, i);
+            if i + len > MAX_UNICODE {
+                break;
+            }
+            let u = num.read_u16(text, i * 2);
+            if len == 2 {
+                num.push_hex16(hex, u);
+                num.push_hex16(hex, num.read_u16(text, i * 2 + 2));
+            } else {
+                num.push_hex16(hex, if (u & 0xF800) == 0xD800 then 0xFFFD else u);
+            }
+            i = i + len;
+        }
+        self.uses[slot].at = start as% u32;
+        self.uses[slot].len = (self.texts.len() - start) as% u32;
+    }
+
+    // Writes what the page took, if anything, and forgets it.
+    pub fn take_uses(&mut self, id: u32, out: &mut vec.Vec<u8>) -> bool {
+        self.numbered = false;
+        if self.uses.is_empty() {
+            return false;
+        }
+        part.put_u32(out, id);
+        part.put_u32(out, self.uses.len() as% u32);
+        for u in &self.uses {
+            part.put_u32(out, (u.gid as u32) | (if u.shown then 0x1_0000u32 else 0u32));
+            part.put_bytes(out, &self.texts.as_slice()[u.at as usize..(u.at + u.len) as usize]);
+        }
+        self.uses.clear();
+        self.texts.clear();
+        return true;
+    }
+
+    pub fn upem(&self) -> f64 {
+        return self.upem;
+    }
+
+    pub fn file(&self) -> &[u8] from self {
+        return self.raw.as_slice();
+    }
+
+    // Only in documents that are drawn.
+    pub fn outline(&self, gid: u16) -> Option<outline_types.GlyphOutline> {
+        return match &self.outlines {
+            Option.Some(idx) => outline.extract_glyph_outline_indexed(self.raw.as_slice(), idx, gid).ok(),
+            Option.None => Option.None,
+        };
+    }
+}
+
+impl FontRes {
+    // Glyph ids that pages used, rising.
+    pub fn used_glyphs(&self) -> vec.Vec<u32> {
+        let mut out = vec.Vec::<u32>.new();
+        for g in 0..self.used.len() {
+            if self.used[g] {
+                out.push(g as% u32);
+            }
+        }
+        return out;
+    }
+
+    pub fn needs_file(&self) -> bool {
+        return self.late && self.num != 0 && self.given.is_empty();
+    }
+
+    // The file would be embedded as it is although a smaller one could be made.
+    pub fn embeds_whole(&self) -> bool {
+        return self.face.is_cff && self.num != 0 && self.given.is_empty();
+    }
+
+    // Embeds this file in place of the font's own. Pages stay as they are, so it must number and measure the used glyphs alike.
+    pub fn give(&mut self, own: &Face, bytes: &[u8]) -> Result<(), file.Fail> {
+        let Result.Ok(dir) = sfnt.parse_directory(bytes) else {
+            return Result.Err(bad("not a TrueType or OpenType font with one face"));
+        };
+        let Result.Ok(face) = font.parse_font_for_pdf(bytes) else {
+            return Result.Err(bad("the font has a missing or damaged table"));
+        };
+        if face.is_cff != self.face.is_cff || face.units_per_em != self.face.units_per_em {
+            return Result.Err(bad("the font has another kind of outlines or another size than the one it replaces"));
+        }
+        if !face.is_cff && (sfnt.find_table(&dir, "glyf").is_none() || sfnt.find_table(&dir, "loca").is_none()) {
+            return Result.Err(bad("the font has no outlines"));
+        }
+        let n = face.num_glyphs as usize;
+        let cids = if face.is_cff then read_cids(bytes, &dir, n)? else vec.Vec::<u16>.new();
+        for g in 0..self.used.len() {
+            if !self.used[g] {
+                continue;
+            }
+            let gid = g as% u16;
+            // Without CIDs, viewers take the code for the glyph id.
+            let cid = if cids.is_empty() then gid else if g < cids.len() then cids[g] else 0;
+            if g >= n || cid != own.cid(gid) || face.advance_width(gid) != self.face.advance_width(gid) {
+                return Result.Err(bad("the font numbers or measures a used glyph differently"));
+            }
+        }
+        let Result.Ok(kept) = vec.Vec.try_from_slice(bytes) else {
+            return Result.Err(file.fail(file.ERR_MEMORY, "no memory for the font"));
+        };
+        self.given = kept;
+        return Result.Ok(());
+    }
+
+    // What `Face.take_uses` wrote for one glyph. The first text of a glyph stays.
+    pub fn take(&mut self, gid: u16, shown: bool, text: &[u8]) {
+        self.used[gid as usize] = self.used[gid as usize] || shown;
+        if text.len() == 0 || self.has_uni[gid as usize] {
+            return;
+        }
+        let Result.Ok(s) = string.String.from_utf8(vec.Vec.from_slice(text)) else {
+            return;
+        };
+        self.has_uni[gid as usize] = true;
+        let _ = self.uni.insert(gid, s);
+    }
+}
+
+// 2 when a surrogate pair starts at unit `i` of the UTF-16LE text, else 1.
+pub fn char_len(text: &[u8], i: usize) -> usize {
+    if (num.read_u16(text, i * 2) & 0xFC00) != 0xD800 || i * 2 + 4 > text.len() {
+        return 1;
+    }
+    return if (num.read_u16(text, i * 2 + 2) & 0xFC00) == 0xDC00 then 2 else 1;
+}
+
+fn push_be2(out: &mut vec.Vec<u8>, v: u16) {
+    let b = v.bswap();
+    out.extend_from_slice(&unsafe("a u16 has 2 bytes, and bytes have no alignment") *(&b as *const u16 as *const [u8; 2]));
+}
+
+fn push_be4(out: &mut vec.Vec<u8>, v: u32) {
+    let b = v.bswap();
+    out.extend_from_slice(&unsafe("a u32 has 4 bytes, and bytes have no alignment") *(&b as *const u32 as *const [u8; 4]));
+}
+
+fn put_be4(dst: &mut [u8], at: usize, v: u32) {
+    let b = v.bswap();
+    dst[at..at + 4].copy_from(&unsafe("a u32 has 4 bytes, and bytes have no alignment") *(&b as *const u32 as *const [u8; 4]));
+}
+
+// A copy of the font whose cmap maps GID_CP_BASE + gid to gid, for every used glyph. `subset_truetype` selects
+// glyphs by codepoint only; through this cmap it subsets by glyph id.
+fn with_gid_cmap(fr: &FontRes, raw: &[u8], cps: &mut vec.Vec<u32>) -> vec.Vec<u8> {
+    let mut data = vec.Vec.from_slice(raw);
+    while (data.len() & 3) != 0 {
+        data.push(0);
+    }
+    for g in 1..fr.used.len() {
+        if fr.used[g] {
+            cps.push(GID_CP_BASE + (g as% u32));
+        }
+    }
+    let at = data.len();
+    let sub_len = 16 + 12 * cps.len();
+    push_be2(&mut data, 0);
+    push_be2(&mut data, 1);
+    push_be2(&mut data, 3);
+    push_be2(&mut data, 10);
+    push_be4(&mut data, 12);
+    push_be2(&mut data, 12);
+    push_be2(&mut data, 0);
+    push_be4(&mut data, sub_len as% u32);
+    push_be4(&mut data, 0);
+    push_be4(&mut data, cps.len() as% u32);
+    for cp in &*cps {
+        push_be4(&mut data, *cp);
+        push_be4(&mut data, *cp);
+        push_be4(&mut data, *cp - GID_CP_BASE);
+    }
+    let count = ((data[4] as usize) << 8) | (data[5] as usize);
+    for t in 0..count {
+        let entry_at = 12 + t * 16;
+        if (&data[entry_at..entry_at + 4]).eq(mem.str_bytes("cmap")) {
+            put_be4(data.as_mut_slice(), entry_at + 8, at as% u32);
+            put_be4(data.as_mut_slice(), entry_at + 12, (12 + sub_len) as% u32);
+        }
+    }
+    return data;
+}
+
+fn build_tounicode(fr: &FontRes, own: &Face) -> vec.Vec<u8> {
+    let mut rows = vec.Vec::<u16>.new();
+    for g in 0..fr.used.len() {
+        if fr.used[g] && fr.uni.contains_key(&(g as% u16)) {
+            rows.push(g as% u16);
+        }
+    }
+    let mut out = vec.Vec::<u8>.new();
+    num.push_str(
+        &mut out,
+        "/CIDInit /ProcSet findresource begin\n12 dict begin\nbegincmap\n/CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def\n/CMapName /Adobe-Identity-UCS def\n/CMapType 2 def\n1 begincodespacerange\n<0000> <FFFF>\nendcodespacerange\n",
+    );
+    let mut i: usize = 0;
+    while i < rows.len() {
+        let n = (rows.len() - i).min(100);
+        num.push_uint(&mut out, n as u64);
+        num.push_str(&mut out, " beginbfchar\n");
+        for k in i..i + n {
+            match fr.uni.get(&rows[k]) {
+                Option.Some(s) => {
+                    out.push(60);
+                    num.push_hex16(&mut out, own.cid(rows[k]) as u32);
+                    num.push_str(&mut out, "> <");
+                    num.push_str(&mut out, s.as_str());
+                    num.push_str(&mut out, ">\n");
+                }
+                Option.None => {}
+            }
+        }
+        num.push_str(&mut out, "endbfchar\n");
+        i = i + n;
+    }
+    num.push_str(&mut out, "endcmap\nCMapName currentdict /CMap defineresource pop\nend\nend\n");
+    return out;
+}
+
+// Six letters that stand for the subset, as PDF wants before the name of a font of which only a part is embedded.
+fn subset_tag(bytes: &[u8]) -> string.String {
+    let hash = file.hex_hash(bytes);
+    let mut out = string.String.new();
+    for i in 0..6usize {
+        out.push_str(TAG_LETTERS[(hash.as_bytes()[i] & 15) as usize]);
+    }
+    return out;
+}
+
+const TAG_LETTERS: [&str; 16] = ["A", "B", "C", "D", "E", "F", "G", "H", "J", "K", "L", "M", "N", "P", "R", "S"];
+
+// Writes every object of the font.
+pub fn write(f: &mut file.File, fr: &FontRes, own: &Face) {
+    let n = fr.num;
+    let face = &fr.face;
+    let whole = if fr.given.is_empty() then own.raw.as_slice() else fr.given.as_slice();
+    let upem = (if face.units_per_em == 0 then 1000u16 else face.units_per_em) as f64;
+    let mut program = vec.Vec::<u8>.new();
+    let mut cid_to_gid = vec.Vec::<u8>.new();
+    let mut tag = string.String.new();
+    if !fr.given.is_empty() {
+        tag = subset_tag(whole);
+    } else if !face.is_cff {
+        let mut cps = vec.Vec::<u32>.new();
+        let tagged = with_gid_cmap(fr, own.raw.as_slice(), &mut cps);
+        match subset.subset_truetype(tagged.as_slice(), cps.as_slice()) {
+            Result.Ok(sub) => {
+                let subset.SubsetFont.{ bytes, gid_map, new_to_old: _, tag_prefix } = sub;
+                let last = if cps.is_empty() then 0u32 else cps[cps.len() - 1] - GID_CP_BASE;
+                cid_to_gid.resize(((last as usize) + 1) * 2, 0);
+                for cp in &cps {
+                    let old = (*cp - GID_CP_BASE) as% u16;
+                    let new_gid = match gid_map.get(&old) {
+                        Option.Some(g) => *g,
+                        Option.None => 0,
+                    };
+                    cid_to_gid[(old as usize) * 2] = (new_gid >> 8) as% u8;
+                    cid_to_gid[(old as usize) * 2 + 1] = (new_gid & 0xFF) as% u8;
+                }
+                tag.push_str(tag_prefix.as_str());
+                program = bytes;
+            }
+            Result.Err(_) => {}
+        }
+    }
+    // CFF (clef-pdf has no CFF subsetter) or a font the subsetter rejects: the whole file.
+    let mut bytes = if program.is_empty() then whole else program.as_slice();
+    let mut bare_cff = false;
+    // Only the outlines of a CFF font, without layout tables. clef-pdf's renderer also needs this: inside an OpenType
+    // file it takes CIDs for glyph ids. But it assumes 1000 units per em for bare CFF.
+    if face.is_cff && face.units_per_em == 1000 {
+        match sfnt.parse_directory(whole) {
+            Result.Ok(dir) => {
+                match sfnt.require_table(whole, &dir, "CFF ") {
+                    Result.Ok(cff) => {
+                        bytes = cff;
+                        bare_cff = true;
+                    }
+                    Result.Err(_) => {}
+                }
+            }
+            Result.Err(_) => {}
+        }
+    }
+    let len1 = bytes.len();
+    let file_dict = if bare_cff then string.String.from_str("/Subtype/CIDFontType0C")
+        else if face.is_cff then string.String.from_str("/Subtype/OpenType")
+        else f"/Length1 {len1}";
+    let file_num = f.reserve();
+    f.flate(file_num, file_dict.as_str(), bytes);
+
+    let ps: &str = if face.ps_name.is_empty() then "EmbeddedFont" else face.ps_name.as_str();
+    let base = if tag.is_empty() then string.String.from_str(ps) else f"{tag}+{ps}";
+    let ascent = math.round((face.ascender as f64) * 1000.0 / upem) as| i64;
+    let descent = math.round((face.descender as f64) * 1000.0 / upem) as| i64;
+    let cap = math.round((face.cap_height as f64) * 1000.0 / upem) as| i64;
+    let flags: i64 = 4
+        + (if face.is_fixed_pitch then 1i64 else 0i64)
+        + (if face.italic_angle != 0 then 64i64 else 0i64);
+    let desc_num = f.reserve();
+    f.begin(desc_num);
+    f.str("<</Type/FontDescriptor/FontName");
+    writer.write_pdf_name(base.as_str(), &mut f.out);
+    f.str("/Flags ");
+    f.int(flags);
+    f.str("/FontBBox[");
+    for v in &[face.bbox.x_min, face.bbox.y_min, face.bbox.x_max, face.bbox.y_max] {
+        f.int(math.round((*v as f64) * 1000.0 / upem) as| i64);
+        f.str(" ");
+    }
+    f.str("]/ItalicAngle ");
+    num.push_num(&mut f.out, (face.italic_angle as f64) / 65536.0, 4);
+    f.str("/Ascent ");
+    f.int(ascent);
+    f.str("/Descent ");
+    f.int(descent);
+    f.str("/CapHeight ");
+    f.int(if cap != 0 then cap else ascent);
+    f.str("/StemV 80");
+    f.str(if face.is_cff then "/FontFile3 " else "/FontFile2 ");
+    f.reference(file_num);
+    f.str(">>");
+    f.end();
+
+    let mut map_num: u32 = 0;
+    if !cid_to_gid.is_empty() {
+        map_num = f.reserve();
+        f.flate(map_num, "", cid_to_gid.as_slice());
+    }
+    let cid_num = f.reserve();
+    f.begin(cid_num);
+    f.str("<</Type/Font/Subtype");
+    f.str(if face.is_cff then "/CIDFontType0" else "/CIDFontType2");
+    f.str("/BaseFont");
+    writer.write_pdf_name(base.as_str(), &mut f.out);
+    f.str("/CIDSystemInfo<</Registry(Adobe)/Ordering(Identity)/Supplement 0>>/FontDescriptor ");
+    f.reference(desc_num);
+    if !face.is_cff {
+        f.str("/CIDToGIDMap");
+        if map_num == 0 {
+            f.str("/Identity");
+        } else {
+            f.str(" ");
+            f.reference(map_num);
+        }
+    }
+    f.str("/W[");
+    // Runs of consecutive CIDs share one array.
+    let mut next: usize = 0x10000;
+    for g in 0..fr.used.len() {
+        if fr.used[g] {
+            let gid = g as% u16;
+            let c = own.cid(gid) as usize;
+            if c != next {
+                f.str(if next == 0x10000 then "" else "]");
+                f.uint(c as% u64);
+                f.str("[");
+            } else {
+                f.str(" ");
+            }
+            f.int(own.width1000(gid) as| i64);
+            next = c + 1;
+        }
+    }
+    f.str(if next == 0x10000 then "]>>" else "]]>>");
+    f.end();
+
+    let uni_num = f.reserve();
+    f.flate(uni_num, "", build_tounicode(fr, own).as_slice());
+
+    f.begin(n);
+    f.str("<</Type/Font/Subtype/Type0/BaseFont");
+    writer.write_pdf_name(base.as_str(), &mut f.out);
+    f.str("/Encoding/Identity-H/DescendantFonts[");
+    f.reference(cid_num);
+    f.str("]/ToUnicode ");
+    f.reference(uni_num);
+    f.str(">>");
+    f.end();
+}

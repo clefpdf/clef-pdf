@@ -1,0 +1,509 @@
+// PDF 1.7 document font inventory (/Resources /Font + Form XObject recursion).
+
+import chars;
+import cos.doc;
+import cos.encrypt;
+import cos.types;
+import cos.writer;
+import doc.ops;
+import error;
+import std.debug;
+import std.idx;
+import std.map;
+import std.mem;
+import std.string;
+import std.vec;
+
+pub struct FontInfo {
+    pub name: string.String,
+    pub subtype: string.String,
+    pub encoding: string.String,
+    pub embedded: bool,
+    pub subset: bool,
+    pub has_tounicode: bool,
+    pub first_page: usize,
+    pub page_count: usize,
+}
+
+struct FontAccum {
+    info: FontInfo,
+    last_page: usize,
+}
+
+fn is_subset_font_name(name: &str) -> bool {
+    let b = mem.str_bytes(name);
+    if b.len() <= 7 {
+        return false;
+    }
+    if b[6] != chars.PLUS {
+        return false;
+    }
+    for i in 0..6usize {
+        if b[i] < 0x41 || b[i] > 0x5A {
+            return false;
+        }
+    }
+    return true;
+}
+
+fn has_font_stream(
+    d: &mut doc.PdfDocument,
+    fd_id: idx.Id<types.ObjSlot>,
+    key: &str,
+) -> Result<bool, error.PdfError> {
+    let Option.Some(raw) = d.store.dict_get(fd_id, key) else {
+        return Result.Ok(false);
+    };
+    let rid = d.resolve_obj_id(raw)?;
+    return match d.store.get(rid) {
+        types.CosObj.Stream(_) => Result.Ok(true),
+        _ => Result.Ok(false),
+    };
+}
+
+fn check_font_embedded(
+    d: &mut doc.PdfDocument,
+    fid: idx.Id<types.ObjSlot>,
+    subtype: &str,
+) -> Result<bool, error.PdfError> {
+    let mut fd_raw_opt: Option<idx.Id<types.ObjSlot>> = Option.None;
+    if subtype.eq("Type0") {
+        match d.store.dict_get(fid, "DescendantFonts") {
+            Option.Some(df_raw) => {
+                let df_id = d.resolve_obj_id(df_raw)?;
+                let mut first_desc: Option<idx.Id<types.ObjSlot>> = Option.None;
+                match d.store.get(df_id) {
+                    types.CosObj.Array(arr) => {
+                        if !arr.is_empty() {
+                            first_desc = Option.Some(arr[0]);
+                        }
+                    }
+                    _ => {}
+                }
+                match first_desc {
+                    Option.Some(desc_raw) => {
+                        let desc_id = d.resolve_obj_id(desc_raw)?;
+                        fd_raw_opt = d.store.dict_get(desc_id, "FontDescriptor");
+                    }
+                    Option.None => {}
+                }
+            }
+            Option.None => {}
+        }
+    } else {
+        fd_raw_opt = d.store.dict_get(fid, "FontDescriptor");
+    }
+
+    let Option.Some(fd_raw) = fd_raw_opt else {
+        return Result.Ok(false);
+    };
+    let fd_id = d.resolve_obj_id(fd_raw)?;
+    if has_font_stream(d, fd_id, "FontFile")? {
+        return Result.Ok(true);
+    }
+    if has_font_stream(d, fd_id, "FontFile2")? {
+        return Result.Ok(true);
+    }
+    if has_font_stream(d, fd_id, "FontFile3")? {
+        return Result.Ok(true);
+    }
+    return Result.Ok(false);
+}
+
+fn inspect_font_encoding(
+    d: &mut doc.PdfDocument,
+    fid: idx.Id<types.ObjSlot>,
+) -> Result<string.String, error.PdfError> {
+    let Option.Some(enc_raw) = d.store.dict_get(fid, "Encoding") else {
+        return Result.Ok(string.String.from_str("Default"));
+    };
+    let enc_id = d.resolve_obj_id(enc_raw)?;
+    return match d.store.get(enc_id) {
+        types.CosObj.Name(s) => Result.Ok(string.String.from_str(s.as_str())),
+        types.CosObj.Dict(_) => Result.Ok(string.String.from_str("Custom")),
+        _ => Result.Ok(string.String.from_str("Default")),
+    };
+}
+
+fn record_font_occurrence(
+    accum: &mut vec.Vec<FontAccum>,
+    page_index: usize,
+    name: string.String,
+    subtype: string.String,
+    encoding: string.String,
+    embedded: bool,
+    subset: bool,
+    has_tounicode: bool,
+) {
+    for a in accum {
+        if a.info.name.as_str().eq(name.as_str())
+            && a.info.subtype.as_str().eq(subtype.as_str())
+            && a.info.encoding.as_str().eq(encoding.as_str()) {
+            if a.last_page != page_index {
+                a.info.page_count = a.info.page_count + 1;
+                a.last_page = page_index;
+            }
+            if embedded {
+                a.info.embedded = true;
+            }
+            if has_tounicode {
+                a.info.has_tounicode = true;
+            }
+            return;
+        }
+    }
+    accum.push(FontAccum.{
+        info: FontInfo.{
+            name: name,
+            subtype: subtype,
+            encoding: encoding,
+            embedded: embedded,
+            subset: subset,
+            has_tounicode: has_tounicode,
+            first_page: page_index,
+            page_count: 1,
+        },
+        last_page: page_index,
+    });
+}
+
+fn inspect_font_entry(
+    d: &mut doc.PdfDocument,
+    page_index: usize,
+    res_key: &str,
+    raw_font: idx.Id<types.ObjSlot>,
+    accum: &mut vec.Vec<FontAccum>,
+) -> Result<(), error.PdfError> {
+    let fid = d.resolve_obj_id(raw_font)?;
+    match d.store.get(fid) {
+        types.CosObj.Dict(_) => {}
+        _ => { return Result.Ok(()); }
+    }
+
+    let name = match d.dict_get_name_resolved(fid, "BaseFont")? {
+        Option.Some(s) => s,
+        Option.None => string.String.from_str(res_key),
+    };
+    let subtype = match d.dict_get_name_resolved(fid, "Subtype")? {
+        Option.Some(s) => s,
+        Option.None => string.String.from_str("Unknown"),
+    };
+    let encoding = inspect_font_encoding(d, fid)?;
+    let has_tounicode = d.store.dict_get(fid, "ToUnicode").is_some();
+    let subset = is_subset_font_name(name.as_str());
+    let embedded = check_font_embedded(d, fid, subtype.as_str())?;
+
+    record_font_occurrence(
+        accum,
+        page_index,
+        name,
+        subtype,
+        encoding,
+        embedded,
+        subset,
+        has_tounicode,
+    );
+    return Result.Ok(());
+}
+
+rec fn collect_fonts_in_resources_rec(
+    d: &mut doc.PdfDocument,
+    page_index: usize,
+    res_opt: Option<idx.Id<types.ObjSlot>>,
+    visited_forms: &mut map.HashMap<u32, bool>,
+    accum: &mut vec.Vec<FontAccum>,
+    depth: u32,
+) -> Result<(), error.PdfError> {
+    if depth > 16 {
+        return Result.Ok(());
+    }
+    let Option.Some(res_raw) = res_opt else {
+        return Result.Ok(());
+    };
+    let res_id = d.resolve_obj_id(res_raw)?;
+
+    // 1. Inspect /Font entries in this /Resources dict.
+    match d.store.dict_get(res_id, "Font") {
+        Option.Some(font_dict_raw) => {
+            let font_dict_id = d.resolve_obj_id(font_dict_raw)?;
+            let mut font_entries = vec.Vec::<(string.String, idx.Id<types.ObjSlot>)>.new();
+            match d.store.get(font_dict_id) {
+                types.CosObj.Dict(es) => {
+                    for e in es {
+                        font_entries.push((string.String.from_str(e.key.as_str()), e.val));
+                    }
+                }
+                _ => {}
+            }
+            for fe in &font_entries {
+                inspect_font_entry(d, page_index, fe.0.as_str(), fe.1, accum)?;
+            }
+        }
+        Option.None => {}
+    }
+
+    // 2. Recurse into /XObject Form XObjects with cycle & depth guard.
+    match d.store.dict_get(res_id, "XObject") {
+        Option.Some(xobj_raw) => {
+            let xobj_dict_id = d.resolve_obj_id(xobj_raw)?;
+            let mut xobj_entries = vec.Vec::<idx.Id<types.ObjSlot>>.new();
+            match d.store.get(xobj_dict_id) {
+                types.CosObj.Dict(es) => {
+                    for e in es {
+                        xobj_entries.push(e.val);
+                    }
+                }
+                _ => {}
+            }
+            for rv in &xobj_entries {
+                let raw_val = *rv;
+                let obj_num = match d.store.get(raw_val) {
+                    types.CosObj.Ref(r) => r.num,
+                    _ => 0,
+                };
+                let xobj_id = d.resolve_obj_id(raw_val)?;
+                match d.dict_get_name_resolved(xobj_id, "Subtype")? {
+                    Option.Some(st) => {
+                        if st.as_str().eq("Form") {
+                            let can_visit = if obj_num == 0 then true else !visited_forms.contains_key(&obj_num);
+                            if can_visit {
+                                if obj_num != 0 {
+                                    let _ = visited_forms.insert(obj_num, true);
+                                }
+                                let form_res = d.store.dict_get(xobj_id, "Resources");
+                                if form_res.is_some() {
+                                    collect_fonts_in_resources_rec(
+                                        d,
+                                        page_index,
+                                        form_res,
+                                        visited_forms,
+                                        accum,
+                                        depth + 1,
+                                    )?;
+                                }
+                            }
+                        }
+                    }
+                    Option.None => {}
+                }
+            }
+        }
+        Option.None => {}
+    }
+
+    return Result.Ok(());
+}
+
+pub fn list_fonts_from_doc(
+    d: &mut doc.PdfDocument,
+) -> Result<vec.Vec<FontInfo>, error.PdfError> {
+    let pages = ops.collect_doc_pages(d)?;
+    let mut accum = vec.Vec::<FontAccum>.new();
+
+    for pi in 0..pages.len() {
+        let page_id = d.get_object(pages[pi].page_num)?;
+        let res_opt = match d.store.dict_get(page_id, "Resources") {
+            Option.Some(r) => Option.Some(r),
+            Option.None => pages[pi].inherited_resources,
+        };
+        if res_opt.is_some() {
+            let mut visited_forms = map.HashMap::<u32, bool>.new();
+            collect_fonts_in_resources_rec(
+                d,
+                pi,
+                res_opt,
+                &mut visited_forms,
+                &mut accum,
+                0,
+            )?;
+        }
+    }
+
+    let mut out = vec.Vec::<FontInfo>.with_capacity(accum.len());
+    for a in &accum {
+        let info = &a.info;
+        out.push(FontInfo.{
+            name: string.String.from_str(info.name.as_str()),
+            subtype: string.String.from_str(info.subtype.as_str()),
+            encoding: string.String.from_str(info.encoding.as_str()),
+            embedded: info.embedded,
+            subset: info.subset,
+            has_tounicode: info.has_tounicode,
+            first_page: info.first_page,
+            page_count: info.page_count,
+        });
+    }
+    return Result.Ok(out);
+}
+
+pub fn list_fonts_maybe_pw(
+    bytes: &[u8],
+    pw_opt: Option<&[u8]>,
+) -> Result<vec.Vec<FontInfo>, error.PdfError> {
+    let mut d = doc.open_maybe_with_password(vec.Vec.from_slice(bytes), pw_opt)?;
+    return list_fonts_from_doc(&mut d);
+}
+
+pub fn list_fonts(bytes: &[u8]) -> Result<vec.Vec<FontInfo>, error.PdfError> {
+    return list_fonts_maybe_pw(bytes, Option.None);
+}
+
+test fn fonts_info_lists_standard_embedded_subset_and_encrypted() {
+    let mut s = types.CosStore.new();
+    let mut objs = vec.Vec::<writer.IndirectObj>.new();
+
+    let r_cat = types.ObjRef.{ num: 1, gen: 0 };
+    let r_pages = types.ObjRef.{ num: 2, gen: 0 };
+    let r_p0 = types.ObjRef.{ num: 3, gen: 0 };
+    let r_p1 = types.ObjRef.{ num: 4, gen: 0 };
+    let r_f_helv = types.ObjRef.{ num: 5, gen: 0 };
+    let r_f_sub = types.ObjRef.{ num: 6, gen: 0 };
+    let r_cid = types.ObjRef.{ num: 7, gen: 0 };
+    let r_fd = types.ObjRef.{ num: 8, gen: 0 };
+    let r_ff2 = types.ObjRef.{ num: 9, gen: 0 };
+    let r_tu = types.ObjRef.{ num: 10, gen: 0 };
+    let r_xform = types.ObjRef.{ num: 11, gen: 0 };
+    let r_f_tt = types.ObjRef.{ num: 12, gen: 0 };
+
+    // Catalog
+    let mut cat = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut cat, "Type", s.add_name("Catalog"));
+    types.entries_set(&mut cat, "Pages", s.add_ref(r_pages));
+    objs.push(writer.IndirectObj.{ obj_ref: r_cat, id: s.add_dict(cat) });
+
+    // Pages
+    let mut kids = vec.Vec::<idx.Id<types.ObjSlot>>.new();
+    kids.push(s.add_ref(r_p0));
+    kids.push(s.add_ref(r_p1));
+    let mut pages_d = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut pages_d, "Type", s.add_name("Pages"));
+    types.entries_set(&mut pages_d, "Kids", s.add_array(kids));
+    types.entries_set(&mut pages_d, "Count", s.add_int(2));
+    objs.push(writer.IndirectObj.{ obj_ref: r_pages, id: s.add_dict(pages_d) });
+
+    // Standard Type1 Helvetica (non-embedded, Default encoding)
+    let mut f_helv = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut f_helv, "Type", s.add_name("Font"));
+    types.entries_set(&mut f_helv, "Subtype", s.add_name("Type1"));
+    types.entries_set(&mut f_helv, "BaseFont", s.add_name("Helvetica"));
+    objs.push(writer.IndirectObj.{ obj_ref: r_f_helv, id: s.add_dict(f_helv) });
+
+    // Embedded + Subset Type0 font with ToUnicode and Identity-H
+    let mut desc_arr = vec.Vec::<idx.Id<types.ObjSlot>>.new();
+    desc_arr.push(s.add_ref(r_cid));
+    let mut f_sub = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut f_sub, "Type", s.add_name("Font"));
+    types.entries_set(&mut f_sub, "Subtype", s.add_name("Type0"));
+    types.entries_set(&mut f_sub, "BaseFont", s.add_name("ABCDEF+ClefSans"));
+    types.entries_set(&mut f_sub, "Encoding", s.add_name("Identity-H"));
+    types.entries_set(&mut f_sub, "DescendantFonts", s.add_array(desc_arr));
+    types.entries_set(&mut f_sub, "ToUnicode", s.add_ref(r_tu));
+    objs.push(writer.IndirectObj.{ obj_ref: r_f_sub, id: s.add_dict(f_sub) });
+
+    let mut f_cid = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut f_cid, "Type", s.add_name("Font"));
+    types.entries_set(&mut f_cid, "Subtype", s.add_name("CIDFontType2"));
+    types.entries_set(&mut f_cid, "BaseFont", s.add_name("ABCDEF+ClefSans"));
+    types.entries_set(&mut f_cid, "FontDescriptor", s.add_ref(r_fd));
+    objs.push(writer.IndirectObj.{ obj_ref: r_cid, id: s.add_dict(f_cid) });
+
+    let mut f_fd = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut f_fd, "Type", s.add_name("FontDescriptor"));
+    types.entries_set(&mut f_fd, "FontName", s.add_name("ABCDEF+ClefSans"));
+    types.entries_set(&mut f_fd, "FontFile2", s.add_ref(r_ff2));
+    objs.push(writer.IndirectObj.{ obj_ref: r_fd, id: s.add_dict(f_fd) });
+
+    objs.push(writer.IndirectObj.{
+        obj_ref: r_ff2,
+        id: s.add_stream(vec.Vec::<types.DictEntry>.new(), vec.Vec.from_slice(mem.str_bytes("FAKEFONT"))),
+    });
+    objs.push(writer.IndirectObj.{
+        obj_ref: r_tu,
+        id: s.add_stream(vec.Vec::<types.DictEntry>.new(), vec.Vec.from_slice(mem.str_bytes("FAKECMAP"))),
+    });
+
+    // TrueType font inside Form XObject on page 1 with Custom dict encoding
+    let mut enc_d = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut enc_d, "Type", s.add_name("Encoding"));
+    let mut f_tt = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut f_tt, "Type", s.add_name("Font"));
+    types.entries_set(&mut f_tt, "Subtype", s.add_name("TrueType"));
+    types.entries_set(&mut f_tt, "BaseFont", s.add_name("TimesNewRoman"));
+    types.entries_set(&mut f_tt, "Encoding", s.add_dict(enc_d));
+    objs.push(writer.IndirectObj.{ obj_ref: r_f_tt, id: s.add_dict(f_tt) });
+
+    let mut xf_fmap = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut xf_fmap, "FX1", s.add_ref(r_f_tt));
+    let mut xf_res = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut xf_res, "Font", s.add_dict(xf_fmap));
+    // Self-referential XObject entry to exercise cycle guard
+    let mut xf_xobj = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut xf_xobj, "Loop", s.add_ref(r_xform));
+    types.entries_set(&mut xf_res, "XObject", s.add_dict(xf_xobj));
+    let mut xf_dict = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut xf_dict, "Type", s.add_name("XObject"));
+    types.entries_set(&mut xf_dict, "Subtype", s.add_name("Form"));
+    types.entries_set(&mut xf_dict, "Resources", s.add_dict(xf_res));
+    objs.push(writer.IndirectObj.{
+        obj_ref: r_xform,
+        id: s.add_stream(xf_dict, vec.Vec::<u8>.new()),
+    });
+
+    // Page 0: Helvetica (twice under F1 & F1_dup -> still 1 distinct page!)
+    let mut p0_fmap = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut p0_fmap, "F1", s.add_ref(r_f_helv));
+    types.entries_set(&mut p0_fmap, "F1b", s.add_ref(r_f_helv));
+    let mut p0_res = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut p0_res, "Font", s.add_dict(p0_fmap));
+    let mut p0 = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut p0, "Type", s.add_name("Page"));
+    types.entries_set(&mut p0, "Parent", s.add_ref(r_pages));
+    types.entries_set(&mut p0, "Resources", s.add_dict(p0_res));
+    objs.push(writer.IndirectObj.{ obj_ref: r_p0, id: s.add_dict(p0) });
+
+    // Page 1: Helvetica + ABCDEF+ClefSans + Form XObject (TimesNewRoman)
+    let mut p1_fmap = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut p1_fmap, "F1", s.add_ref(r_f_helv));
+    types.entries_set(&mut p1_fmap, "F2", s.add_ref(r_f_sub));
+    let mut p1_xmap = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut p1_xmap, "Fm1", s.add_ref(r_xform));
+    let mut p1_res = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut p1_res, "Font", s.add_dict(p1_fmap));
+    types.entries_set(&mut p1_res, "XObject", s.add_dict(p1_xmap));
+    let mut p1 = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut p1, "Type", s.add_name("Page"));
+    types.entries_set(&mut p1, "Parent", s.add_ref(r_pages));
+    types.entries_set(&mut p1, "Resources", s.add_dict(p1_res));
+    objs.push(writer.IndirectObj.{ obj_ref: r_p1, id: s.add_dict(p1) });
+
+    let pdf_bytes = writer.write_pdf(&s, objs.as_slice(), r_cat, Option.None);
+    let fonts = list_fonts(pdf_bytes.as_slice()).unwrap();
+    debug.assert(fonts.len() == 3, "3 distinct fonts across 2 pages");
+
+    // Font 0: Helvetica (first_page=0, page_count=2)
+    debug.assert(fonts[0].name.as_str().eq("Helvetica"), "font 0 name Helvetica");
+    debug.assert(fonts[0].subtype.as_str().eq("Type1"), "font 0 subtype Type1");
+    debug.assert(fonts[0].encoding.as_str().eq("Default"), "font 0 encoding Default");
+    debug.assert(!fonts[0].embedded && !fonts[0].subset && !fonts[0].has_tounicode, "font 0 flags");
+    debug.assert(fonts[0].first_page == 0 && fonts[0].page_count == 2, "font 0 pages");
+
+    // Font 1: ABCDEF+ClefSans (first_page=1, page_count=1, embedded, subset, has_tounicode)
+    debug.assert(fonts[1].name.as_str().eq("ABCDEF+ClefSans"), "font 1 name");
+    debug.assert(fonts[1].subtype.as_str().eq("Type0"), "font 1 subtype Type0");
+    debug.assert(fonts[1].encoding.as_str().eq("Identity-H"), "font 1 encoding Identity-H");
+    debug.assert(fonts[1].embedded && fonts[1].subset && fonts[1].has_tounicode, "font 1 flags");
+    debug.assert(fonts[1].first_page == 1 && fonts[1].page_count == 1, "font 1 pages");
+
+    // Font 2: TimesNewRoman from Form XObject (first_page=1, page_count=1, Custom encoding)
+    debug.assert(fonts[2].name.as_str().eq("TimesNewRoman"), "font 2 name");
+    debug.assert(fonts[2].subtype.as_str().eq("TrueType"), "font 2 subtype TrueType");
+    debug.assert(fonts[2].encoding.as_str().eq("Custom"), "font 2 encoding Custom");
+    debug.assert(!fonts[2].embedded && !fonts[2].subset && !fonts[2].has_tounicode, "font 2 flags");
+    debug.assert(fonts[2].first_page == 1 && fonts[2].page_count == 1, "font 2 pages");
+
+    // Encrypted roundtrip
+    let pw = mem.str_bytes("font-pw");
+    let enc_pdf = encrypt.encrypt_pdf(pdf_bytes.as_slice(), pw, pw, -4, true).unwrap();
+    let enc_fonts = list_fonts_maybe_pw(enc_pdf.as_slice(), Option.Some(pw)).unwrap();
+    debug.assert(enc_fonts.len() == 3 && enc_fonts[1].embedded && enc_fonts[1].subset, "encrypted list_fonts_maybe_pw");
+}

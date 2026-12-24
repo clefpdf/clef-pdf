@@ -1,0 +1,2832 @@
+import crypto.sha256;
+import fax;
+import flate.checksum;
+import flate.deflate;
+import flate.inflate;
+import jbig2;
+import jpeg;
+import jpx;
+import pdf;
+import pdf.abi;
+import pdf.doc.annot;
+import pdf.doc.attach;
+import pdf.doc.builder;
+import pdf.cos.doc;
+import pdf.cos.encrypt;
+import pdf.error as pdf_error;
+import pdf.render.eval;
+import pdf.doc.extract_images;
+import pdf.doc.fonts_info;
+import pdf.doc.form;
+import pdf.doc.form_data;
+import pdf.doc.grayscale as pdf_grayscale;
+import pdf.doc.labels;
+import pdf.doc.ocg;
+import pdf.doc.ops;
+import pdf.doc.optimize;
+import pdf.doc.page_boxes;
+import pdf.render.display_list as dl;
+import pdf.render.raster;
+import pdf.doc.redact;
+import pdf.doc.sanitize;
+import pdf.doc.security_info;
+import pdf.doc.sig;
+import pdf.doc.tagged;
+import pdf.doc.transform;
+import png;
+import std.debug;
+import std.env;
+import std.io;
+import std.mem;
+import std.num;
+import std.string;
+import std.time;
+import std.vec;
+
+const GOLDEN_RATIO_64: u64 = 0x9E37_79B9_7F4A_7C15;
+
+fn read_bytes_or_report(path: &str) -> Option<vec.Vec<u8>> {
+    match io.read_file(path) {
+        Result.Ok(b) => {
+            return Option.Some(b);
+        }
+        Result.Err(_) => {
+            io.eprint(f"error: failed to read '{path}'\n");
+            return Option.None;
+        }
+    }
+}
+
+fn write_bytes_or_report(path: &str, data: &[u8]) -> bool {
+    match io.write_file(path, data) {
+        Result.Ok(()) => { return true; }
+        Result.Err(_) => {
+            io.eprint(f"error: failed to write '{path}'\n");
+            return false;
+        }
+    }
+}
+
+fn unwrap_or_report<T>(res: Result<T, pdf.PdfError>, context: &str) -> Option<T> {
+    match res {
+        Result.Ok(v) => { return Option.Some(v); }
+        Result.Err(e) => {
+            let ename = pdf_error.name(e);
+            io.eprint(f"error: {context}: {ename}\n");
+            return Option.None;
+        }
+    }
+}
+
+fn unwrap_path_or_report<T>(res: Result<T, pdf.PdfError>, verb: &str, path: &str) -> Option<T> {
+    match res {
+        Result.Ok(v) => { return Option.Some(v); }
+        Result.Err(e) => {
+            let ename = pdf_error.name(e);
+            io.eprint(f"error: failed to {verb} '{path}': {ename}\n");
+            return Option.None;
+        }
+    }
+}
+
+fn call_maybe_pw<T>(pw: &str, f: fn(Option<&[u8]>) -> Result<T, pdf.PdfError>) -> Result<T, pdf.PdfError> {
+    let pw_opt: Option<&[u8]> = if pw.len() > 0 then Option.Some(mem.str_bytes(pw)) else Option.None;
+    let res = f(pw_opt);
+    match res {
+        Result.Err(pdf.PdfError.UnsupportedEncryption) => {
+            if pw.len() == 0 {
+                return f(Option.Some(mem.str_bytes("")));
+            }
+            return Result.Err(pdf.PdfError.UnsupportedEncryption);
+        }
+        _ => { return res; }
+    }
+}
+
+fn open_session_doc_or_report(sess: &mut abi.Session, bytes: &[u8], in_path: &str, pw: &str) -> u32 {
+    let mut doc_id = if pw.len() > 0 then sess.doc_open_with_password(
+        bytes,
+        mem.str_bytes(pw),
+    ) else sess.doc_open(bytes);
+    if doc_id == 0 && pw.len() == 0 && sess.last_error_code() == 4 {
+        doc_id = sess.doc_open_with_password(bytes, mem.str_bytes(""));
+    }
+    if doc_id == 0 {
+        let emsg = sess.last_error_msg();
+        io.eprint(f"error: failed to open '{in_path}': {emsg}\n");
+    }
+    return doc_id;
+}
+
+fn yes_no(b: bool) -> &str {
+    return if b then "yes" else "no";
+}
+
+fn arg_or_empty(i: usize) -> string.String {
+    return env.arg(i).unwrap_or(string.String.new());
+}
+
+fn run_inspect_with_pw(path: &str, pw: &str) {
+    let Option.Some(bytes) = read_bytes_or_report(path) else {
+        return;
+    };
+    let Option.Some(sum0) = unwrap_path_or_report(pdf.inspect(bytes.as_slice()), "parse", path) else {
+        return;
+    };
+    let mut sum = sum0;
+    if sum.encrypted && pw.len() > 0 {
+        let mut sess = abi.Session.new();
+        let doc_id = sess.doc_open_with_password(bytes.as_slice(), mem.str_bytes(pw));
+        if doc_id == 0 {
+            let emsg = sess.last_error_msg();
+            io.eprint(f"error: failed to open encrypted '{path}': {emsg}\n");
+            return;
+        }
+        sum.page_count = sess.doc_page_count(doc_id) as usize;
+        sess.doc_close(doc_id);
+    }
+    io.print(f"PDF {sum.version.major}.{sum.version.minor} | xref={sum.xref_count} | encrypted={sum.encrypted} | has_root={sum.has_root} | pages={sum.page_count}\n");
+}
+
+fn run_text_with_pw(path: &str, pw: &str) {
+    let Option.Some(bytes) = read_bytes_or_report(path) else {
+        return;
+    };
+    let res = call_maybe_pw(
+        pw,
+        fn(pw_opt: Option<&[u8]>) -> Result<string.String, pdf.PdfError> {
+            return match pw_opt {
+                Option.Some(p) => pdf.extract_all_text_with_password(bytes.as_slice(), p),
+                Option.None => pdf.extract_all_text(bytes.as_slice()),
+            };
+        },
+    );
+    let Option.Some(txt) = unwrap_path_or_report(res, "extract text from", path) else {
+        return;
+    };
+    if !txt.is_empty() {
+        io.print(&txt);
+        let raw = txt.as_bytes();
+        if raw[raw.len() - 1] != 0x0A {
+            io.print("\n");
+        }
+    }
+}
+
+fn run_merge(path_a: &str, path_b: &str, out_path: &str) {
+    let Option.Some(a) = read_bytes_or_report(path_a) else {
+        return;
+    };
+    let Option.Some(b) = read_bytes_or_report(path_b) else {
+        return;
+    };
+    let Option.Some(merged) = unwrap_or_report(
+        builder.merge_two(a.as_slice(), b.as_slice()),
+        "failed to merge PDFs",
+    ) else {
+        return;
+    };
+    if write_bytes_or_report(out_path, merged.as_slice()) {
+        let n = merged.len();
+        io.print(f"merged {n} bytes to {out_path}\n");
+    }
+}
+
+fn run_demo(out_path: &str) {
+    let bytes = pdf.create_showcase_pdf();
+    if write_bytes_or_report(out_path, bytes.as_slice()) {
+        let n = bytes.len();
+        io.print(f"wrote {n} bytes to {out_path}\n");
+    }
+}
+
+fn run_split(path: &str, out_prefix: &str) {
+    let Option.Some(bytes) = read_bytes_or_report(path) else {
+        return;
+    };
+    let Option.Some(parts) = unwrap_path_or_report(ops.split_pdf(bytes.as_slice()), "split", path) else {
+        return;
+    };
+    for i in 0..parts.len() {
+        let page_num = i + 1;
+        let out_path = f"{out_prefix}_{page_num}.pdf";
+        if !write_bytes_or_report(&out_path, parts[i].as_slice()) {
+            return;
+        }
+    }
+    let count = parts.len();
+    io.print(f"split {count} pages with prefix {out_prefix}\n");
+}
+
+fn run_rotate(path: &str, deg_str: &str, out_path: &str) {
+    let Option.Some(deg) = num.parse_i32(deg_str) else {
+        io.eprint(f"error: invalid degrees '{deg_str}'\n");
+        return;
+    };
+    let Option.Some(bytes) = read_bytes_or_report(path) else {
+        return;
+    };
+    let Option.Some(sum) = unwrap_path_or_report(pdf.inspect(bytes.as_slice()), "inspect", path) else {
+        return;
+    };
+    let page_count = sum.page_count;
+    let mut idxs = vec.Vec::<usize>.with_capacity(page_count);
+    for i in 0..page_count {
+        idxs.push(i);
+    }
+    let Option.Some(rotated) = unwrap_path_or_report(
+        ops.rotate_pages(bytes.as_slice(), idxs.as_slice(), deg),
+        "rotate",
+        path,
+    ) else {
+        return;
+    };
+    if write_bytes_or_report(out_path, rotated.as_slice()) {
+        let n = rotated.len();
+        io.print(f"rotated {page_count} pages by {deg} deg ({n} bytes) to {out_path}\n");
+    }
+}
+
+fn run_outlines(path: &str) {
+    let Option.Some(bytes) = read_bytes_or_report(path) else {
+        return;
+    };
+    let Option.Some(items) = unwrap_path_or_report(ops.read_outlines(bytes.as_slice()), "read outlines from", path) else {
+        return;
+    };
+    if items.is_empty() {
+        io.print("(no outlines)\n");
+        return;
+    }
+    for item in &items {
+        for _ in 0..item.level {
+            io.print("  ");
+        }
+        let page1 = item.page_index + 1;
+        io.print(f"{item.title} -> page {page1}\n");
+    }
+}
+
+fn run_annots(path: &str) {
+    let Option.Some(bytes) = read_bytes_or_report(path) else {
+        return;
+    };
+    let Option.Some(items) = unwrap_path_or_report(annot.read_annotations(bytes.as_slice()), "read annotations from", path) else {
+        return;
+    };
+    if items.is_empty() {
+        io.print("(no annotations)\n");
+        return;
+    }
+    for a in &items {
+        let p1 = a.page_index + 1;
+        let info = pdf.annot_description(a);
+        io.print(f"page {p1} [{a.rect.llx} {a.rect.lly} {a.rect.urx} {a.rect.ury}]: {info}\n");
+    }
+}
+
+fn run_forms(path: &str) {
+    let Option.Some(bytes) = read_bytes_or_report(path) else {
+        return;
+    };
+    let Option.Some(fields) = unwrap_path_or_report(form.read_form_fields(bytes.as_slice()), "read form fields from", path) else {
+        return;
+    };
+    if fields.is_empty() {
+        io.print("(no form fields)\n");
+        return;
+    }
+    for f in &fields {
+        let p1 = f.page_index + 1;
+        let kind_name = pdf.field_kind_name(&f.kind);
+        io.print(f"{f.name} ({kind_name}, page {p1}) = '{f.value}'\n");
+    }
+}
+
+fn run_layers(path: &str) {
+    let Option.Some(bytes) = read_bytes_or_report(path) else {
+        return;
+    };
+    let Option.Some(cfg) = unwrap_path_or_report(ocg.read_ocgs(bytes.as_slice()), "read layers from", path) else {
+        return;
+    };
+    if cfg.groups.is_empty() {
+        io.print("(no layers)\n");
+        return;
+    }
+    for g in &cfg.groups {
+        let vis = if g.visible then "visible" else "hidden";
+        let lock_str = if g.locked then ", locked" else "";
+        io.print(f"{g.name} ({vis}, intent={g.intent}{lock_str})\n");
+    }
+}
+
+rec fn print_struct_node(tree: &tagged.StructTree, idx: usize, depth: u32) {
+    if idx >= tree.elems.len() || depth > 64 {
+        return;
+    }
+    for _ in 0..depth {
+        io.print("  ");
+    }
+    let el = &tree.elems[idx];
+    io.print(el.role.as_str());
+    match el.page_index {
+        Option.Some(pi) => {
+            let p1 = pi + 1;
+            io.print(f" [page {p1}]");
+        }
+        Option.None => {}
+    }
+    if !el.mcids.is_empty() {
+        io.print(" mcids=[");
+        for mi in 0..el.mcids.len() {
+            if mi > 0 {
+                io.print(",");
+            }
+            let m = el.mcids[mi];
+            io.print(f"{m}");
+        }
+        io.print("]");
+    }
+    if !el.alt.is_empty() {
+        io.print(f" alt=\"{el.alt}\"");
+    }
+    if !el.title.is_empty() {
+        io.print(f" title=\"{el.title}\"");
+    }
+    io.print("\n");
+    for child_idx in &el.children {
+        print_struct_node(tree, *child_idx, depth + 1);
+    }
+}
+
+fn run_tags_with_pw(path: &str, pw: &str) {
+    let Option.Some(bytes) = read_bytes_or_report(path) else {
+        return;
+    };
+    let res = call_maybe_pw(
+        pw,
+        fn(pw_opt: Option<&[u8]>) -> Result<tagged.StructTree, pdf.PdfError> {
+            return tagged.read_struct_tree_maybe_pw(bytes.as_slice(), pw_opt);
+        },
+    );
+    let Option.Some(tree) = unwrap_path_or_report(res, "read structure tree from", path) else {
+        return;
+    };
+    io.print(f"marked={tree.is_marked}\n");
+    if tree.roots.is_empty() {
+        io.print("(no structure tree)\n");
+        return;
+    }
+    for root_idx in &tree.roots {
+        print_struct_node(&tree, *root_idx, 0);
+    }
+}
+
+fn run_redact_text_with_pw(in_path: &str, query: &str, out_path: &str, mode_str: &str, pw: &str) {
+    if query.len() == 0 {
+        io.eprint("error: redact-text query must be non-empty\n");
+        return;
+    }
+    let case_insensitive: bool;
+    match mode_str {
+        "" | "cs" => { case_insensitive = false; }
+        "ci" => { case_insensitive = true; }
+        _ => {
+            io.eprint(f"error: invalid match mode '{mode_str}' (expected ci|cs)\n");
+            return;
+        }
+    }
+
+    let Option.Some(bytes) = read_bytes_or_report(in_path) else {
+        return;
+    };
+
+    let res = call_maybe_pw(
+        pw,
+        fn(pw_opt: Option<&[u8]>) -> Result<(vec.Vec<u8>, usize), pdf.PdfError> {
+            return redact.redact_text_maybe_pw(
+                bytes.as_slice(),
+                pw_opt,
+                Option.None,
+                query,
+                case_insensitive,
+                0.0,
+                0.0,
+                0.0,
+            );
+        },
+    );
+
+    let Option.Some((out_bytes, count)) = unwrap_path_or_report(res, "redact text in", in_path) else {
+        return;
+    };
+
+    if write_bytes_or_report(out_path, out_bytes.as_slice()) {
+        let out_len = out_bytes.len();
+        io.print(f"redacted {count} match(es) ({out_len} bytes) -> {out_path}\n");
+    }
+}
+
+fn print_bench_line(label: &str, bytes: u64, ns_in: u64) {
+    let ns = if ns_in > 0 then ns_in else 1;
+    let ms = ns / 1000000;
+    let mbps = (bytes * 1000) / ns;
+    io.print(f"{label}: {ms} ms ({mbps} MB/s)\n");
+}
+
+fn run_bench_flate() {
+    let size: usize = 1048576;
+    let pattern = mem.str_bytes("0 0 obj << /Type /Page /Filter /FlateDecode >> BT /F1 12 Tf (clef-pdf) Tj ET\n");
+    let mut buf = vec.Vec::<u8>.with_capacity(size);
+    for i in 0..size {
+        buf.push(pattern[i % pattern.len()]);
+    }
+    let slice = buf.as_slice();
+
+    let iters: u64 = 16;
+    let t0 = time.now_ns();
+    let mut s_simd: u32 = 0;
+    for _ in 0..iters {
+        s_simd = checksum.adler32(slice);
+    }
+    let t1 = time.now_ns();
+
+    let mut s_scalar: u32 = 0;
+    for _ in 0..iters {
+        s_scalar = checksum.adler32_scalar(slice);
+    }
+    let t2 = time.now_ns();
+    debug.assert(s_simd == s_scalar, "SIMD vs scalar Adler-32 parity");
+
+    let simd_ns = if t1 > t0 then t1 - t0 else 1;
+    let scalar_ns = if t2 > t1 then t2 - t1 else 1;
+    let simd_ms = simd_ns / 1000000;
+    let scalar_ms = scalar_ns / 1000000;
+    let total_mb = iters;
+    let simd_mbps = (total_mb * 1000000000) / simd_ns;
+    let scalar_mbps = (total_mb * 1000000000) / scalar_ns;
+
+    let tc0 = time.now_ns();
+    let compressed = deflate.zlib_compress(slice);
+    let tc1 = time.now_ns();
+    let decompressed = inflate.zlib_decompress(compressed.as_slice()).unwrap();
+    let tc2 = time.now_ns();
+    debug.assert(decompressed.len() == size, "roundtrip 1 MiB flate");
+
+    let tcrc0 = time.now_ns();
+    let mut c_fast: u32 = 0;
+    for _ in 0..iters {
+        c_fast = checksum.crc32(slice);
+    }
+    let tcrc1 = time.now_ns();
+    let mut c_scalar: u32 = 0;
+    for _ in 0..iters {
+        c_scalar = checksum.crc32_scalar(slice);
+    }
+    let tcrc2 = time.now_ns();
+    debug.assert(c_fast == c_scalar, "slice-by-4 vs scalar CRC-32 parity");
+
+    let crc_fast_ns = if tcrc1 > tcrc0 then tcrc1 - tcrc0 else 1;
+    let crc_scalar_ns = if tcrc2 > tcrc1 then tcrc2 - tcrc1 else 1;
+    let crc_fast_ms = crc_fast_ns / 1000000;
+    let crc_scalar_ms = crc_scalar_ns / 1000000;
+    let crc_fast_mbps = (total_mb * 1000000000) / crc_fast_ns;
+    let crc_scalar_mbps = (total_mb * 1000000000) / crc_scalar_ns;
+
+    let comp_ms = (tc1 - tc0) / 1000000;
+    let decomp_ms = (tc2 - tc1) / 1000000;
+    let clen = compressed.len();
+
+    io.print(f"adler32 SIMD   (16 MiB): {simd_ms} ms ({simd_mbps} MB/s)\n");
+    io.print(f"adler32 scalar (16 MiB): {scalar_ms} ms ({scalar_mbps} MB/s)\n");
+    io.print(f"crc32 slice4   (16 MiB): {crc_fast_ms} ms ({crc_fast_mbps} MB/s)\n");
+    io.print(f"crc32 scalar   (16 MiB): {crc_scalar_ms} ms ({crc_scalar_mbps} MB/s)\n");
+    io.print(f"zlib_compress   (1 MiB): {comp_ms} ms -> {clen} bytes\n");
+    io.print(f"zlib_decompress (1 MiB): {decomp_ms} ms -> {size} bytes\n");
+
+    // Mixed-entropy ~2:1 compressible 1 MiB payload (realistic PDF object/image stream mix)
+    let mut mix = vec.Vec::<u8>.with_capacity(size);
+    let mut prng: u64 = GOLDEN_RATIO_64;
+    for i in 0..size {
+        if (i & 15) < 8 {
+            mix.push(pattern[i % pattern.len()]);
+        } else {
+            prng = prng ^ (prng << 13);
+            prng = prng ^ (prng >> 7);
+            prng = prng ^ (prng << 17);
+            mix.push(((prng & 0x3F) + 0x20) as% u8);
+        }
+    }
+    let tm0 = time.now_ns();
+    let mix_comp = deflate.zlib_compress(mix.as_slice());
+    let tm1 = time.now_ns();
+    let mix_dec = inflate.zlib_decompress(mix_comp.as_slice()).unwrap();
+    let tm2 = time.now_ns();
+    debug.assert(mix_dec.len() == size, "roundtrip 1 MiB mixed flate");
+    let mclen = mix_comp.len();
+    print_bench_line("zlib_comp_mix   (1 MiB)", size as u64, tm1 - tm0);
+    print_bench_line("zlib_decomp_mix (1 MiB)", size as u64, tm2 - tm1);
+    io.print(f"  mix compressed size={mclen} bytes\n");
+}
+
+fn run_bench_codecs() {
+    // 1. CCITT G4 A4 bilevel page (1728 x 2200 = 475200 bytes)
+    let fax_w: u32 = 1728;
+    let fax_h: u32 = 2200;
+    let fax_row_bytes: usize = 216;
+    let fax_total: usize = fax_row_bytes * (fax_h as usize);
+    let mut fax_bmp = vec.Vec::<u8>.with_capacity(fax_total);
+    for y in 0..(fax_h as usize) {
+        let is_band = (y % 24) < 12;
+        for x in 0..fax_row_bytes {
+            if is_band && (x % 3) != 0 {
+                fax_bmp.push(0x3C);
+            } else {
+                fax_bmp.push(0x00);
+            }
+        }
+    }
+    let tf0 = time.now_ns();
+    let fax_enc = fax.encode_g4(fax_bmp.as_slice(), fax_w, fax_h, true).unwrap();
+    let tf1 = time.now_ns();
+    let mut fp = fax.DEFAULT_PARAMS;
+    fp.k = -1;
+    fp.columns = fax_w;
+    fp.rows = fax_h;
+    fp.black_is_1 = true;
+    let fax_dec = fax.decode(fax_enc.as_slice(), fp).unwrap();
+    let tf2 = time.now_ns();
+    debug.assert(fax_dec.len() == fax_total, "bench fax g4 len");
+    print_bench_line("fax G4 encode  (1728x2200)", fax_total as u64, tf1 - tf0);
+    print_bench_line("fax G4 decode  (1728x2200)", fax_total as u64, tf2 - tf1);
+
+    // 2. JBIG2 MQ generic (512 x 512) + text region with JBIG2Globals
+    let jb_w: u32 = 512;
+    let jb_h: u32 = 512;
+    let jb_bytes: usize = 64 * 512;
+    let mut jb_bmp = vec.Vec::<u8>.with_capacity(jb_bytes);
+    for i in 0..jb_bytes {
+        jb_bmp.push(if (i % 17) < 5 then 0x5A else 0x00);
+    }
+    let tj0 = time.now_ns();
+    let jb_enc = jbig2.encode_generic_mq(jb_bmp.as_slice(), jb_w, jb_h, 0).unwrap();
+    let tj1 = time.now_ns();
+    let empty_jb2: [u8; 0] = [];
+    let jb_dec = jbig2.decode_pdf(jb_enc.as_slice(), &empty_jb2).unwrap();
+    let tj2 = time.now_ns();
+    debug.assert(jb_dec.len() == jb_bytes, "bench jbig2 generic len");
+    print_bench_line("jbig2 MQ enc   (512x512)", jb_bytes as u64, tj1 - tj0);
+    print_bench_line("jbig2 MQ dec   (512x512)", jb_bytes as u64, tj2 - tj1);
+
+    let mut gpix = vec.Vec::<u8>.new();
+    for gy in 0..12usize {
+        for gx in 0..8usize {
+            gpix.push(if gx == 0 || gx == 7 || gy == 0 || gy == 6 then 1 else 0);
+        }
+    }
+    let gdef = jbig2.GlyphDef.{ width: 8, height: 12, pixels: gpix };
+    let mut places = vec.Vec::<jbig2.GlyphPlacement>.new();
+    for p in 0..64usize {
+        places.push(jbig2.GlyphPlacement.{
+            sym_id: 0,
+            x: ((p % 16) * 24 + 8) as% i32,
+            y: ((p / 16) * 40 + 24) as% i32,
+        });
+    }
+    let (jb_glob, jb_page) = jbig2.encode_text_page(jb_w, jb_h, &[gdef], places.as_slice()).unwrap();
+    let tjt0 = time.now_ns();
+    let jb_tdec = jbig2.decode_pdf(jb_page.as_slice(), jb_glob.as_slice()).unwrap();
+    let tjt1 = time.now_ns();
+    debug.assert(jb_tdec.len() == jb_bytes, "bench jbig2 text len");
+    print_bench_line("jbig2 text dec (512x512)", jb_bytes as u64, tjt1 - tjt0);
+
+    // 3. JPEG baseline DCT (512 x 512 RGB) + PNG RGB (512 x 512)
+    let rgb512_len: usize = 512 * 512 * 3;
+    let mut rgb512 = vec.Vec::<u8>.with_capacity(rgb512_len);
+    for y in 0..512usize {
+        for x in 0..512usize {
+            rgb512.extend_from_slice(&[((x * 3 + y) & 255) as% u8, ((y * 5 + 40) & 255) as% u8, (((x ^ y) * 2) & 255) as% u8]);
+        }
+    }
+    let td0 = time.now_ns();
+    let jpg_enc = jpeg.encode_rgb(rgb512.as_slice(), 512, 512, 85).unwrap();
+    let td1 = time.now_ns();
+    let jpg_dec = jpeg.decode(jpg_enc.as_slice()).unwrap();
+    let td2 = time.now_ns();
+    debug.assert(jpg_dec.pixels.len() == rgb512_len, "bench jpeg len");
+    print_bench_line("jpeg DCT enc   (512x512 RGB)", rgb512_len as u64, td1 - td0);
+    print_bench_line("jpeg DCT dec   (512x512 RGB)", rgb512_len as u64, td2 - td1);
+
+    let tp0 = time.now_ns();
+    let png_enc = png.encode_rgb_png(512, 512, rgb512.as_slice());
+    let tp1 = time.now_ns();
+    let png_dec = png.decode_png(png_enc.as_slice()).unwrap();
+    let tp2 = time.now_ns();
+    debug.assert(png_dec.pixels.len() == rgb512_len, "bench png len");
+    print_bench_line("png RGB enc    (512x512 RGB)", rgb512_len as u64, tp1 - tp0);
+    print_bench_line("png RGB dec    (512x512 RGB)", rgb512_len as u64, tp2 - tp1);
+
+    // 4. JPX 5/3 lossless (256 x 256 RGB, 2 DWT levels)
+    let rgb256_len: usize = 256 * 256 * 3;
+    let tx0 = time.now_ns();
+    let jpx_enc = jpx.encode_lossless_j2k(&rgb512.as_slice()[0..rgb256_len], 256, 256, 3, 2).unwrap();
+    let tx1 = time.now_ns();
+    let jpx_dec = jpx.decode(jpx_enc.as_slice()).unwrap();
+    let tx2 = time.now_ns();
+    debug.assert(jpx_dec.pixels.len() == rgb256_len, "bench jpx len");
+    print_bench_line("jpx 5/3 enc    (256x256 RGB)", rgb256_len as u64, tx1 - tx0);
+    print_bench_line("jpx 5/3 dec    (256x256 RGB)", rgb256_len as u64, tx2 - tx1);
+}
+
+fn run_bench_pdf() {
+    // 1. Build + inspect + extract_all_text on a 100-page PDF
+    let tb0 = time.now_ns();
+    let mut db = builder.DocumentBuilder.new();
+    let page_ops = mem.str_bytes("BT /F1 12 Tf 72 720 Td (Benchmark page text line) Tj ET\n");
+    for _ in 0..100usize {
+        let _ = db.add_page(612.0, 792.0, page_ops);
+    }
+    let pdf_100 = db.build();
+    let tb1 = time.now_ns();
+    let sum_100 = pdf.inspect(pdf_100.as_slice()).unwrap();
+    let tb2 = time.now_ns();
+    let txt_100 = pdf.extract_all_text(pdf_100.as_slice()).unwrap();
+    let tb3 = time.now_ns();
+    debug.assert(sum_100.page_count == 100 && !txt_100.is_empty(), "100-page bench");
+    let plen = pdf_100.len() as u64;
+    print_bench_line("pdf build      (100 pages)", plen, tb1 - tb0);
+    print_bench_line("pdf inspect    (100 pages)", plen, tb2 - tb1);
+    print_bench_line("pdf text       (100 pages)", plen, tb3 - tb2);
+
+    // 2. Real-world PDF 1.7 spec xref/lexer stress bench (if readable)
+    let mut spec_bytes = vec.Vec::<u8>.new();
+    let mut has_spec = false;
+    match io.read_file("spec/PDF32000_2008.pdf") {
+        Result.Ok(b) => {
+            spec_bytes = b;
+            has_spec = true;
+        }
+        Result.Err(_) => {}
+    }
+    if has_spec {
+        let slen = spec_bytes.len() as u64;
+        let ts0 = time.now_ns();
+        let ssum = pdf.inspect_owned(spec_bytes).unwrap();
+        let ts1 = time.now_ns();
+        print_bench_line("pdf spec xref  (22 MiB)", slen, ts1 - ts0);
+        io.print(f"  spec xrefs={ssum.xref_count}\n");
+    }
+}
+
+fn run_render_with_pw(in_path: &str, page_str: &str, out_path: &str, scale_str: &str, pw: &str) {
+    let Option.Some(page_1based) = num.parse_usize(page_str) else {
+        io.eprint(f"error: invalid page number '{page_str}'\n");
+        return;
+    };
+    if page_1based < 1 {
+        io.eprint("error: page number must be >= 1\n");
+        return;
+    }
+
+    let scale: f32;
+    if scale_str.len() > 0 {
+        let Option.Some(s) = num.parse_f32(scale_str) else {
+            io.eprint(f"error: invalid scale '{scale_str}'\n");
+            return;
+        };
+        if !s.is_finite() || s <= 0.05 || s > 16.0 {
+            io.eprint("error: scale must be in (0.05, 16.0]\n");
+            return;
+        }
+        scale = s;
+    } else {
+        scale = 1.0;
+    }
+
+    let Option.Some(bytes) = read_bytes_or_report(in_path) else {
+        return;
+    };
+
+    let t0 = time.now_ns();
+    let page_idx = page_1based - 1;
+    let res = call_maybe_pw(
+        pw,
+        fn(pw_opt: Option<&[u8]>) -> Result<raster.TileBuffer, pdf.PdfError> {
+            return match pw_opt {
+                Option.Some(p) => pdf.render_page_rgba_with_password(bytes.as_slice(), p, page_idx, scale),
+                Option.None => pdf.render_page_rgba(bytes.as_slice(), page_idx, scale),
+            };
+        },
+    );
+    let render_ctx = f"failed to render page {page_1based} of '{in_path}'";
+    let Option.Some(tile) = unwrap_or_report(res, &render_ctx) else {
+        return;
+    };
+    let png_bytes = png.encode_rgba_png(tile.width, tile.height, tile.rgba.as_slice());
+    let t1 = time.now_ns();
+
+    if write_bytes_or_report(out_path, png_bytes.as_slice()) {
+        let ms = (t1 - t0) / 1_000_000;
+        let n = png_bytes.len();
+        io.print(f"rendered page {page_1based} ({tile.width}x{tile.height}) -> {out_path} ({n} bytes PNG, {ms} ms)\n");
+    }
+}
+
+fn os_random_32() -> Option<[u8; 32]> {
+    let Result.Ok(u1) = io.read_file("/proc/sys/kernel/random/uuid") else {
+        return Option.None;
+    };
+    let Result.Ok(u2) = io.read_file("/proc/sys/kernel/random/uuid") else {
+        return Option.None;
+    };
+    let Result.Ok(u3) = io.read_file("/proc/sys/kernel/random/uuid") else {
+        return Option.None;
+    };
+    if u1.len() < 36 || u2.len() < 36 || u3.len() < 36 {
+        return Option.None;
+    }
+    if u1.as_slice().eq(u2.as_slice()) || u2.as_slice().eq(u3.as_slice()) || u1.as_slice().eq(u3.as_slice()) {
+        return Option.None;
+    }
+    let mut h = sha256.Sha256.new();
+    h.update(mem.str_bytes("clef-cli-rng-v1"));
+    h.update(u1.as_slice());
+    h.update(u2.as_slice());
+    h.update(u3.as_slice());
+    let t = time.now_ns();
+    let t_le: [u8; 8] = [
+        (t & 0xFF) as% u8,
+        ((t >> 8) & 0xFF) as% u8,
+        ((t >> 16) & 0xFF) as% u8,
+        ((t >> 24) & 0xFF) as% u8,
+        ((t >> 32) & 0xFF) as% u8,
+        ((t >> 40) & 0xFF) as% u8,
+        ((t >> 48) & 0xFF) as% u8,
+        ((t >> 56) & 0xFF) as% u8,
+    ];
+    h.update(&t_le);
+    let out = h.finalize();
+    let mut non_zero: u8 = 0;
+    for i in 0..32usize {
+        non_zero = non_zero | out[i];
+    }
+    if non_zero == 0 {
+        return Option.None;
+    }
+    return Option.Some(out);
+}
+
+fn run_encrypt(in_path: &str, user_pw: &str, out_path: &str, mode_str: &str) {
+    // 0=rc4, 1=aes128, 2=aes256
+    let mode: u8;
+    match mode_str {
+        "" | "aes" => { mode = 1; }
+        "rc4" => { mode = 0; }
+        "aes256" => { mode = 2; }
+        _ => {
+            io.eprint(f"error: unknown encryption mode '{mode_str}' (use 'rc4', 'aes', or 'aes256')\n");
+            return;
+        }
+    }
+
+    let Option.Some(bytes) = read_bytes_or_report(in_path) else {
+        return;
+    };
+
+    let Option.Some(entropy) = os_random_32() else {
+        io.eprint("error: failed to obtain OS CSPRNG entropy\n");
+        return;
+    };
+
+    let pw_bytes = mem.str_bytes(user_pw);
+    let res = if mode == 2 then encrypt.encrypt_pdf_aes256_with_entropy(
+        bytes.as_slice(),
+        pw_bytes,
+        pw_bytes,
+        -4,
+        &entropy,
+    ) else encrypt.encrypt_pdf_with_entropy(
+        bytes.as_slice(),
+        pw_bytes,
+        pw_bytes,
+        -4,
+        mode == 1,
+        &entropy,
+    );
+    let Option.Some(enc_bytes) = unwrap_path_or_report(res, "encrypt", in_path) else {
+        return;
+    };
+
+    if write_bytes_or_report(out_path, enc_bytes.as_slice()) {
+        let n = enc_bytes.len();
+        let mode_name = if mode == 2 then "AES-256 (R=6)" else if mode == 1 then "AES-128 (R=4)" else "RC4-128 (R=3)";
+        io.print(f"encrypted {n} bytes -> {out_path} ({mode_name})\n");
+    }
+}
+
+fn run_bench_render() {
+    let showcase = pdf.create_showcase_pdf();
+    let tr0 = time.now_ns();
+    let dl = eval.build_display_list_from_bytes(showcase.as_slice(), 0).unwrap();
+    let tr1 = time.now_ns();
+    let mut rgba_bytes: u64 = 0;
+    let iters: usize = 5;
+    for _ in 0..iters {
+        let mut sess = abi.Session.new();
+        let did = sess.doc_open(showcase.as_slice());
+        let dlid = sess.page_build_dl(did, 0);
+        let (pw, ph) = dl.pixel_dimensions(1.0);
+        let needed = (pw as usize) * (ph as usize) * 4;
+        let mut buf = vec.Vec::<u8>.filled(needed, 0);
+        let _ = sess.tile_render(dlid, 1.0, 0, 0, pw, ph, buf.as_mut_slice());
+        rgba_bytes = rgba_bytes + (needed as u64);
+        sess.page_release_dl(dlid);
+        sess.doc_close(did);
+    }
+    let tr2 = time.now_ns();
+    let dl_ms = (tr1 - tr0) / 1_000_000;
+    io.print(f"display list   (showcase): {dl_ms} ms\n");
+    print_bench_line("render rgba 1x (5 pages)", rgba_bytes, tr2 - tr1);
+}
+
+fn write_abi_blob(out_prefix: &str, ext: &str, blob: Option<vec.Vec<u8>>, err_msg: &str) -> bool {
+    let out_path = f"{out_prefix}.{ext}";
+    let Option.Some(data) = blob else {
+        io.eprint(f"error: failed to encode '{out_path}': {err_msg}\n");
+        return false;
+    };
+    return write_bytes_or_report(&out_path, data.as_slice());
+}
+
+fn run_abi_dump_with_pw(in_path: &str, page_str: &str, out_prefix: &str, pw: &str) {
+    let Option.Some(page_1based) = num.parse_u32(page_str) else {
+        io.eprint(f"error: invalid page number '{page_str}'\n");
+        return;
+    };
+    if page_1based < 1 {
+        io.eprint("error: page number must be >= 1\n");
+        return;
+    }
+
+    let Option.Some(bytes) = read_bytes_or_report(in_path) else {
+        return;
+    };
+
+    let mut sess = abi.Session.new();
+    let doc_id = open_session_doc_or_report(&mut sess, bytes.as_slice(), in_path, pw);
+    if doc_id == 0 {
+        return;
+    }
+
+    let page_idx = page_1based - 1;
+    let dl_id = sess.page_build_dl(doc_id, page_idx);
+    if dl_id == 0 {
+        let emsg = sess.last_error_msg();
+        io.eprint(f"error: failed to build display list for page {page_1based} of '{in_path}': {emsg}\n");
+        sess.doc_close(doc_id);
+        return;
+    }
+
+    let mut ok = write_abi_blob(out_prefix, "cldi", sess.doc_info_bin(doc_id), sess.last_error_msg());
+    if ok { ok = write_abi_blob(out_prefix, "cldl", sess.page_dl_bytes(dl_id), sess.last_error_msg()); }
+    if ok { ok = write_abi_blob(out_prefix, "clht", sess.page_hit_test_bin(dl_id, 100.0, 720.0), sess.last_error_msg()); }
+    if ok { ok = write_abi_blob(out_prefix, "clan", sess.doc_annotations_bin(doc_id), sess.last_error_msg()); }
+    if ok { ok = write_abi_blob(out_prefix, "clff", sess.doc_form_fields_bin(doc_id), sess.last_error_msg()); }
+    if ok { ok = write_abi_blob(out_prefix, "clol", sess.doc_outlines_bin(doc_id), sess.last_error_msg()); }
+    if ok { ok = write_abi_blob(out_prefix, "cloc", sess.doc_ocgs_bin(doc_id), sess.last_error_msg()); }
+    if ok { ok = write_abi_blob(out_prefix, "clmd", sess.doc_metadata_bin(doc_id), sess.last_error_msg()); }
+    if ok { ok = write_abi_blob(out_prefix, "clsg", sess.doc_signatures_bin(doc_id), sess.last_error_msg()); }
+    if ok { ok = write_abi_blob(out_prefix, "clat", sess.doc_attachments_bin(doc_id), sess.last_error_msg()); }
+    if ok { ok = write_abi_blob(out_prefix, "clpl", sess.doc_page_labels_bin(doc_id), sess.last_error_msg()); }
+    if ok { ok = write_abi_blob(out_prefix, "clim", sess.doc_images_bin(doc_id), sess.last_error_msg()); }
+    if ok { ok = write_abi_blob(out_prefix, "clst", sess.doc_struct_tree_bin(doc_id), sess.last_error_msg()); }
+    if ok { ok = write_abi_blob(out_prefix, "clfn", sess.doc_fonts_bin(doc_id), sess.last_error_msg()); }
+    if ok { ok = write_abi_blob(out_prefix, "clsc", sess.doc_security_bin(doc_id), sess.last_error_msg()); }
+    if ok { ok = write_abi_blob(out_prefix, "clbx", sess.doc_page_boxes_bin(doc_id), sess.last_error_msg()); }
+
+    sess.page_release_dl(dl_id);
+    sess.doc_close(doc_id);
+    if ok {
+        io.print(f"dumped ABI blobs for page {page_1based} to {out_prefix}.(cldi|cldl|clht|clan|clff|clol|cloc|clmd|clsg|clat|clpl|clim|clst|clfn|clsc|clbx)\n");
+    }
+}
+
+fn run_meta_with_pw(path: &str, pw: &str) {
+    let Option.Some(bytes) = read_bytes_or_report(path) else {
+        return;
+    };
+    let res = call_maybe_pw(
+        pw,
+        fn(pw_opt: Option<&[u8]>) -> Result<ops.DocMetadata, pdf.PdfError> {
+            return ops.read_metadata_maybe_pw(bytes.as_slice(), pw_opt);
+        },
+    );
+    let Option.Some(meta) = unwrap_path_or_report(res, "read metadata from", path) else {
+        return;
+    };
+    io.print(f"Title:    {meta.title}\nAuthor:   {meta.author}\nSubject:  {meta.subject}\nKeywords: {meta.keywords}\nCreator:  {meta.creator}\nProducer: {meta.producer}\n");
+}
+
+fn run_sigs_with_pw(path: &str, pw: &str) {
+    let Option.Some(bytes) = read_bytes_or_report(path) else {
+        return;
+    };
+    let res = call_maybe_pw(
+        pw,
+        fn(pw_opt: Option<&[u8]>) -> Result<vec.Vec<sig.PdfSignatureInfo>, pdf.PdfError> {
+            return sig.read_signatures_maybe_pw(bytes.as_slice(), pw_opt);
+        },
+    );
+    let Option.Some(sigs) = unwrap_path_or_report(res, "read signatures from", path) else {
+        return;
+    };
+    if sigs.is_empty() {
+        io.print("(no signatures)\n");
+        return;
+    }
+    for s in &sigs {
+        let br0 = s.byte_range[0];
+        let br1 = s.byte_range[1];
+        let br2 = s.byte_range[2];
+        let br3 = s.byte_range[3];
+        io.print(f"field={s.field_name} signer={s.signer_name} subfilter={s.sub_filter} byte_range=[{br0},{br1},{br2},{br3}] valid={s.byte_range_valid} whole_doc={s.covers_whole_doc} contents_len={s.contents_len} sha256={s.sha256_hex} reason='{s.reason}' location='{s.location}' time='{s.signing_time}'\n");
+    }
+}
+
+fn run_apply_ops(in_path: &str, ops_path: &str, out_pdf_path: &str, dirty_path: &str, pw: &str) {
+    let Option.Some(pdf_bytes) = read_bytes_or_report(in_path) else {
+        return;
+    };
+    let Option.Some(ops_bytes) = read_bytes_or_report(ops_path) else {
+        return;
+    };
+
+    let mut sess = abi.Session.new();
+    let doc_id = open_session_doc_or_report(&mut sess, pdf_bytes.as_slice(), in_path, pw);
+    if doc_id == 0 {
+        return;
+    }
+
+    let Option.Some(dirty_bytes) = sess.doc_apply_ops_bin(doc_id, ops_bytes.as_slice()) else {
+        let emsg = sess.last_error_msg();
+        io.eprint(f"error: apply-ops failed: {emsg}\n");
+        sess.doc_close(doc_id);
+        return;
+    };
+
+    let Option.Some(out_pdf) = sess.doc_save(doc_id) else {
+        let emsg = sess.last_error_msg();
+        io.eprint(f"error: failed to save modified pdf: {emsg}\n");
+        sess.doc_close(doc_id);
+        return;
+    };
+    sess.doc_close(doc_id);
+
+    if !write_bytes_or_report(out_pdf_path, out_pdf.as_slice()) {
+        return;
+    }
+    if write_bytes_or_report(dirty_path, dirty_bytes.as_slice()) {
+        let n = out_pdf.len();
+        io.print(f"applied ops -> {out_pdf_path} ({n} bytes), dirty report -> {dirty_path}\n");
+    }
+}
+
+fn parse_1based_csv_pages(csv: &str) -> Option<vec.Vec<usize>> {
+    let b = mem.str_bytes(csv);
+    if b.len() == 0 {
+        return Option.None;
+    }
+    let mut out = vec.Vec::<usize>.new();
+    let mut start: usize = 0;
+    for pos in 0..=b.len() {
+        if pos == b.len() || b[pos] == 0x2C {
+            if pos == start {
+                return Option.None;
+            }
+            let mut acc: usize = 0;
+            for k in start..pos {
+                let c = b[k];
+                if c < 0x30 || c > 0x39 {
+                    return Option.None;
+                }
+                acc = acc * 10 + ((c - 0x30) as usize);
+                if acc > 1_000_000 {
+                    return Option.None;
+                }
+            }
+            if acc == 0 {
+                return Option.None;
+            }
+            out.push(acc - 1);
+            start = pos + 1;
+        }
+    }
+    if out.is_empty() {
+        return Option.None;
+    }
+    return Option.Some(out);
+}
+
+fn run_extract_pages(in_path: &str, csv_pages: &str, out_path: &str, pw: &str) {
+    let Option.Some(indices) = parse_1based_csv_pages(csv_pages) else {
+        io.eprint(f"error: invalid 1-based page list '{csv_pages}'\n");
+        return;
+    };
+    let Option.Some(bytes) = read_bytes_or_report(in_path) else {
+        return;
+    };
+
+    let res = call_maybe_pw(
+        pw,
+        fn(pw_opt: Option<&[u8]>) -> Result<vec.Vec<u8>, pdf.PdfError> {
+            return ops.extract_pages_maybe_pw(bytes.as_slice(), pw_opt, indices.as_slice());
+        },
+    );
+
+    let Option.Some(extracted) = unwrap_path_or_report(res, "extract pages from", in_path) else {
+        return;
+    };
+
+    if write_bytes_or_report(out_path, extracted.as_slice()) {
+        let cnt = indices.len();
+        let n = extracted.len();
+        io.print(f"extracted {cnt} pages ({n} bytes) -> {out_path}\n");
+    }
+}
+
+fn run_watermark(in_path: &str, text: &str, out_path: &str, opacity_str: &str, angle_str: &str, pw: &str) {
+    let opacity: f64;
+    if opacity_str.len() > 0 {
+        let Option.Some(v) = num.parse_f64(opacity_str) else {
+            io.eprint(f"error: invalid opacity '{opacity_str}'\n");
+            return;
+        };
+        if !v.is_finite() || v < 0.0 || v > 1.0 {
+            io.eprint("error: opacity must be finite and in [0.0, 1.0]\n");
+            return;
+        }
+        opacity = v;
+    } else {
+        opacity = 0.25;
+    }
+    let angle_deg: f64;
+    if angle_str.len() > 0 {
+        let Option.Some(v) = num.parse_f64(angle_str) else {
+            io.eprint(f"error: invalid angle '{angle_str}'\n");
+            return;
+        };
+        if !v.is_finite() {
+            io.eprint("error: angle must be finite\n");
+            return;
+        }
+        angle_deg = v;
+    } else {
+        angle_deg = 45.0;
+    }
+
+    let Option.Some(bytes) = read_bytes_or_report(in_path) else {
+        return;
+    };
+
+    let res = call_maybe_pw(
+        pw,
+        fn(pw_opt: Option<&[u8]>) -> Result<vec.Vec<u8>, pdf.PdfError> {
+            return transform.add_watermark_maybe_pw(
+                bytes.as_slice(),
+                pw_opt,
+                Option.None,
+                text,
+                48.0,
+                0.5,
+                0.5,
+                0.5,
+                opacity,
+                angle_deg,
+            );
+        },
+    );
+
+    let Option.Some(out_bytes) = unwrap_path_or_report(res, "watermark", in_path) else {
+        return;
+    };
+
+    if write_bytes_or_report(out_path, out_bytes.as_slice()) {
+        let n = out_bytes.len();
+        io.print(f"watermarked ({n} bytes) -> {out_path}\n");
+    }
+}
+
+fn run_flatten(in_path: &str, out_path: &str, pw: &str) {
+    let Option.Some(bytes) = read_bytes_or_report(in_path) else {
+        return;
+    };
+
+    let res = call_maybe_pw(
+        pw,
+        fn(pw_opt: Option<&[u8]>) -> Result<vec.Vec<u8>, pdf.PdfError> {
+            return transform.flatten_annotations_maybe_pw(bytes.as_slice(), pw_opt, Option.None);
+        },
+    );
+
+    let Option.Some(out_bytes) = unwrap_path_or_report(res, "flatten", in_path) else {
+        return;
+    };
+
+    if write_bytes_or_report(out_path, out_bytes.as_slice()) {
+        let n = out_bytes.len();
+        io.print(f"flattened ({n} bytes) -> {out_path}\n");
+    }
+}
+
+fn run_header_footer(in_path: &str, header_center: &str, footer_center: &str, out_path: &str, pw: &str) {
+    let Option.Some(bytes) = read_bytes_or_report(in_path) else {
+        return;
+    };
+
+    let cfg = transform.HeaderFooterConfig.{
+        header_left: string.String.new(),
+        header_center: string.String.from_str(header_center),
+        header_right: string.String.new(),
+        footer_left: string.String.new(),
+        footer_center: string.String.from_str(footer_center),
+        footer_right: string.String.new(),
+        font_size: 10.0,
+        margin_pt: 24.0,
+        r: 0.3,
+        g: 0.3,
+        b: 0.3,
+    };
+
+    let res = call_maybe_pw(
+        pw,
+        fn(pw_opt: Option<&[u8]>) -> Result<vec.Vec<u8>, pdf.PdfError> {
+            return transform.add_header_footer_maybe_pw(bytes.as_slice(), pw_opt, &cfg);
+        },
+    );
+
+    let Option.Some(out_bytes) = unwrap_path_or_report(res, "add header/footer to", in_path) else {
+        return;
+    };
+
+    if write_bytes_or_report(out_path, out_bytes.as_slice()) {
+        let n = out_bytes.len();
+        io.print(f"header-footer ({n} bytes) -> {out_path}\n");
+    }
+}
+
+fn basename_of(path: &str) -> string.String {
+    let b = mem.str_bytes(path);
+    let mut start: usize = 0;
+    for i in 0..b.len() {
+        if b[i] == 0x2F || b[i] == 0x5C {
+            start = i + 1;
+        }
+    }
+    let out = vec.Vec.from_slice(&b[start..b.len()]);
+    return match string.String.from_utf8(out) {
+        Result.Ok(s) => s,
+        Result.Err(_) => string.String.from_str(path),
+    };
+}
+
+fn mime_for_filename(name: &str) -> &str {
+    let b = mem.str_bytes(name);
+    let mut dot_pos: usize = b.len();
+    for i in 0..b.len() {
+        if b[i] == 0x2E {
+            dot_pos = i;
+        }
+    }
+    if dot_pos + 1 >= b.len() {
+        return "application/octet-stream";
+    }
+    let mut ext = vec.Vec::<u8>.with_capacity(b.len() - dot_pos - 1);
+    for i in (dot_pos + 1)..b.len() {
+        ext.push(string.to_ascii_lowercase(b[i]));
+    }
+    let Result.Ok(ext_s) = string.String.from_utf8(ext) else {
+        return "application/octet-stream";
+    };
+    return match ext_s.as_str() {
+        "pdf" => "application/pdf",
+        "txt" => "text/plain",
+        "json" => "application/json",
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "csv" => "text/csv",
+        "xml" => "application/xml",
+        _ => "application/octet-stream",
+    };
+}
+
+fn run_attachments_with_pw(path: &str, pw: &str) {
+    let Option.Some(bytes) = read_bytes_or_report(path) else {
+        return;
+    };
+    let res = call_maybe_pw(
+        pw,
+        fn(pw_opt: Option<&[u8]>) -> Result<vec.Vec<attach.EmbeddedFile>, pdf.PdfError> {
+            return attach.read_attachments_maybe_pw(bytes.as_slice(), pw_opt);
+        },
+    );
+    let Option.Some(items) = unwrap_path_or_report(res, "read attachments from", path) else {
+        return;
+    };
+    if items.is_empty() {
+        io.print("(no attachments)\n");
+        return;
+    }
+    for it in &items {
+        let sz = it.data.len();
+        io.print(f"{it.name}\t{sz} bytes\t{it.mime_type}\t{it.description}\n");
+    }
+}
+
+fn run_attach_with_pw(in_path: &str, file_path: &str, out_path: &str, desc: &str, pw: &str) {
+    let Option.Some(pdf_bytes) = read_bytes_or_report(in_path) else {
+        return;
+    };
+    let Option.Some(file_bytes) = read_bytes_or_report(file_path) else {
+        return;
+    };
+    let name_s = basename_of(file_path);
+    let mime = mime_for_filename(&name_s);
+
+    let res = call_maybe_pw(
+        pw,
+        fn(pw_opt: Option<&[u8]>) -> Result<vec.Vec<u8>, pdf.PdfError> {
+            return attach.add_attachment_maybe_pw(
+                pdf_bytes.as_slice(),
+                pw_opt,
+                &name_s,
+                mime,
+                desc,
+                file_bytes.as_slice(),
+            );
+        },
+    );
+
+    let attach_ctx = f"failed to attach '{file_path}' to '{in_path}'";
+    let Option.Some(out_bytes) = unwrap_or_report(res, &attach_ctx) else {
+        return;
+    };
+    if write_bytes_or_report(out_path, out_bytes.as_slice()) {
+        let fl = file_bytes.len();
+        let ol = out_bytes.len();
+        io.print(f"attached '{name_s}' ({fl} bytes, {mime}) -> {out_path} ({ol} bytes)\n");
+    }
+}
+
+fn run_extract_attachment_with_pw(in_path: &str, name: &str, out_file: &str, pw: &str) {
+    let Option.Some(bytes) = read_bytes_or_report(in_path) else {
+        return;
+    };
+    let res = call_maybe_pw(
+        pw,
+        fn(pw_opt: Option<&[u8]>) -> Result<vec.Vec<attach.EmbeddedFile>, pdf.PdfError> {
+            return attach.read_attachments_maybe_pw(bytes.as_slice(), pw_opt);
+        },
+    );
+    let Option.Some(items) = unwrap_path_or_report(res, "read attachments from", in_path) else {
+        return;
+    };
+    for it in &items {
+        if it.name.as_str().eq(name) {
+            if write_bytes_or_report(out_file, it.data.as_slice()) {
+                let sz = it.data.len();
+                io.print(f"extracted '{name}' ({sz} bytes) -> {out_file}\n");
+            }
+            return;
+        }
+    }
+    io.eprint(f"error: attachment '{name}' not found in '{in_path}'\n");
+}
+
+fn run_optimize_with_pw(in_path: &str, out_path: &str, pw: &str) {
+    let Option.Some(bytes) = read_bytes_or_report(in_path) else {
+        return;
+    };
+    let res = call_maybe_pw(
+        pw,
+        fn(pw_opt: Option<&[u8]>) -> Result<(vec.Vec<u8>, optimize.OptimizeStats), pdf.PdfError> {
+            return optimize.optimize_pdf_maybe_pw(bytes.as_slice(), pw_opt);
+        },
+    );
+
+    let Option.Some((out_bytes, stats)) = unwrap_path_or_report(res, "optimize", in_path) else {
+        return;
+    };
+
+    if write_bytes_or_report(out_path, out_bytes.as_slice()) {
+        io.print(f"optimized: {stats.orig_bytes} -> {stats.opt_bytes} bytes (objects {stats.objects_before} -> {stats.objects_after}, streams compressed {stats.streams_compressed})\n");
+    }
+}
+
+fn run_page_labels_with_pw(path: &str, pw: &str) {
+    let Option.Some(bytes) = read_bytes_or_report(path) else {
+        return;
+    };
+    let mut eff_pw_opt: Option<&[u8]> = if pw.len() > 0 then Option.Some(mem.str_bytes(pw)) else Option.None;
+
+    let mut open_res = match eff_pw_opt {
+        Option.Some(p) => doc.open_with_password(vec.Vec.from_slice(bytes.as_slice()), p),
+        Option.None => doc.open(vec.Vec.from_slice(bytes.as_slice())),
+    };
+    match open_res {
+        Result.Err(pdf.PdfError.UnsupportedEncryption) => {
+            if pw.len() == 0 {
+                eff_pw_opt = Option.Some(mem.str_bytes(""));
+                open_res = doc.open_with_password(vec.Vec.from_slice(bytes.as_slice()), mem.str_bytes(""));
+            }
+        }
+        _ => {}
+    }
+
+    let Option.Some(mut d) = unwrap_path_or_report(open_res, "open", path) else {
+        return;
+    };
+    let Option.Some(page_count) = unwrap_path_or_report(d.page_count(), "count pages in", path) else {
+        return;
+    };
+
+    let Option.Some(ranges) = unwrap_path_or_report(
+        labels.read_page_labels_maybe_pw(bytes.as_slice(), eff_pw_opt),
+        "read page labels from",
+        path,
+    ) else {
+        return;
+    };
+
+    if ranges.is_empty() {
+        io.print("ranges: (none)\n");
+    } else {
+        for i in 0..ranges.len() {
+            let r = &ranges[i];
+            let sp1 = r.start_page + 1;
+            let st_name = labels.style_name(r.style);
+            io.print(f"range[{i}]: start_page={r.start_page} (page {sp1}) style={st_name} start_num={r.start_num} prefix='{r.prefix}'\n");
+        }
+    }
+
+    let resolved = labels.resolve_page_labels(ranges.as_slice(), page_count);
+    for p in 0..resolved.len() {
+        let p1 = p + 1;
+        let lbl = &resolved[p];
+        io.print(f"page {p1}: {lbl}\n");
+    }
+}
+
+fn run_resize(in_path: &str, w_str: &str, h_str: &str, out_path: &str, mode_str: &str, pw: &str) {
+    let Option.Some(target_w) = num.parse_f64(w_str) else {
+        io.eprint(f"error: invalid width '{w_str}'\n");
+        return;
+    };
+    let Option.Some(target_h) = num.parse_f64(h_str) else {
+        io.eprint(f"error: invalid height '{h_str}'\n");
+        return;
+    };
+    if !target_w.is_finite() || !target_h.is_finite() || target_w <= 0.0 || target_h <= 0.0 {
+        io.eprint("error: target width and height must be > 0\n");
+        return;
+    }
+
+    let stretch: bool;
+    match mode_str {
+        "" | "fit" => { stretch = false; }
+        "stretch" => { stretch = true; }
+        _ => {
+            io.eprint(f"error: invalid resize mode '{mode_str}' (expected stretch|fit)\n");
+            return;
+        }
+    }
+
+    let Option.Some(bytes) = read_bytes_or_report(in_path) else {
+        return;
+    };
+
+    let res = call_maybe_pw(
+        pw,
+        fn(pw_opt: Option<&[u8]>) -> Result<vec.Vec<u8>, pdf.PdfError> {
+            return transform.resize_pages_maybe_pw(bytes.as_slice(), pw_opt, Option.None, target_w, target_h, stretch);
+        },
+    );
+
+    let Option.Some(out_bytes) = unwrap_path_or_report(res, "resize", in_path) else {
+        return;
+    };
+
+    if write_bytes_or_report(out_path, out_bytes.as_slice()) {
+        let n = out_bytes.len();
+        io.print(f"resized ({n} bytes) -> {out_path}\n");
+    }
+}
+
+fn run_nup(
+    in_path: &str,
+    cols_str: &str,
+    rows_str: &str,
+    out_path: &str,
+    sw_str: &str,
+    sh_str: &str,
+    pw: &str,
+) {
+    let Option.Some(cols) = num.parse_usize(cols_str) else {
+        io.eprint(f"error: invalid cols '{cols_str}'\n");
+        return;
+    };
+    let Option.Some(rows) = num.parse_usize(rows_str) else {
+        io.eprint(f"error: invalid rows '{rows_str}'\n");
+        return;
+    };
+    if cols < 1 || cols > 8 || rows < 1 || rows > 8 {
+        io.eprint("error: cols and rows must be in 1..=8\n");
+        return;
+    }
+
+    let sheet_w: f64;
+    if sw_str.len() > 0 {
+        let Option.Some(v) = num.parse_f64(sw_str) else {
+            io.eprint(f"error: invalid sheet_w '{sw_str}'\n");
+            return;
+        };
+        sheet_w = v;
+    } else {
+        sheet_w = 612.0;
+    }
+    let sheet_h: f64;
+    if sh_str.len() > 0 {
+        let Option.Some(v) = num.parse_f64(sh_str) else {
+            io.eprint(f"error: invalid sheet_h '{sh_str}'\n");
+            return;
+        };
+        sheet_h = v;
+    } else {
+        sheet_h = 792.0;
+    }
+    if !sheet_w.is_finite() || !sheet_h.is_finite() || sheet_w <= 0.0 || sheet_h <= 0.0 {
+        io.eprint("error: sheet width and height must be > 0\n");
+        return;
+    }
+
+    let Option.Some(bytes) = read_bytes_or_report(in_path) else {
+        return;
+    };
+
+    let res = call_maybe_pw(
+        pw,
+        fn(pw_opt: Option<&[u8]>) -> Result<vec.Vec<u8>, pdf.PdfError> {
+            return transform.impose_nup_maybe_pw(bytes.as_slice(), pw_opt, cols, rows, sheet_w, sheet_h, 18.0, false);
+        },
+    );
+
+    let Option.Some(out_bytes) = unwrap_path_or_report(res, "impose nup", in_path) else {
+        return;
+    };
+
+    if write_bytes_or_report(out_path, out_bytes.as_slice()) {
+        let n = out_bytes.len();
+        io.print(f"imposed {cols}x{rows} ({n} bytes) -> {out_path}\n");
+    }
+}
+
+fn parse_bates_position(pos_str: &str) -> Option<u32> {
+    if pos_str.len() == 0 {
+        return Option.Some(5);
+    }
+    match num.parse_u32(pos_str) {
+        Option.Some(v) => {
+            if v <= 5 {
+                return Option.Some(v);
+            }
+            return Option.None;
+        }
+        Option.None => {}
+    }
+    return match pos_str {
+        "top-left" => Option.Some(0),
+        "top-center" => Option.Some(1),
+        "top-right" => Option.Some(2),
+        "bottom-left" => Option.Some(3),
+        "bottom-center" => Option.Some(4),
+        "bottom-right" => Option.Some(5),
+        _ => Option.None,
+    };
+}
+
+fn run_bates(
+    in_path: &str,
+    prefix: &str,
+    start_str: &str,
+    digits_str: &str,
+    out_path: &str,
+    pos_str: &str,
+    pw: &str,
+) {
+    let Option.Some(start_num) = num.parse_u32(start_str) else {
+        io.eprint(f"error: invalid start_num '{start_str}'\n");
+        return;
+    };
+
+    let Option.Some(digits) = num.parse_u32(digits_str) else {
+        io.eprint(f"error: invalid digits '{digits_str}'\n");
+        return;
+    };
+    if digits > 12 {
+        io.eprint("error: digits must be in 0..=12\n");
+        return;
+    }
+
+    let Option.Some(pos) = parse_bates_position(pos_str) else {
+        io.eprint(f"error: invalid position '{pos_str}'\n");
+        return;
+    };
+
+    let Option.Some(bytes) = read_bytes_or_report(in_path) else {
+        return;
+    };
+
+    let cfg = transform.BatesConfig.{
+        prefix: string.String.from_str(prefix),
+        suffix: string.String.new(),
+        start_num: start_num,
+        digits: digits,
+        position: pos,
+        font_size: 10.0,
+        margin_pt: 24.0,
+        r: 0.2,
+        g: 0.2,
+        b: 0.2,
+    };
+
+    let res = call_maybe_pw(
+        pw,
+        fn(pw_opt: Option<&[u8]>) -> Result<vec.Vec<u8>, pdf.PdfError> {
+            return transform.add_bates_numbering_maybe_pw(bytes.as_slice(), pw_opt, &cfg);
+        },
+    );
+
+    let Option.Some(out_bytes) = unwrap_path_or_report(res, "bates-number", in_path) else {
+        return;
+    };
+
+    if write_bytes_or_report(out_path, out_bytes.as_slice()) {
+        let n = out_bytes.len();
+        io.print(f"bates ({n} bytes) -> {out_path}\n");
+    }
+}
+
+fn run_images_with_pw(path: &str, pw: &str) {
+    let Option.Some(bytes) = read_bytes_or_report(path) else {
+        return;
+    };
+    let res = call_maybe_pw(
+        pw,
+        fn(pw_opt: Option<&[u8]>) -> Result<vec.Vec<extract_images.ExtractedImageInfo>, pdf.PdfError> {
+            return extract_images.list_images_maybe_pw(bytes.as_slice(), pw_opt);
+        },
+    );
+    let Option.Some(items) = unwrap_path_or_report(res, "list images in", path) else {
+        return;
+    };
+    if items.is_empty() {
+        io.print("(no images)\n");
+        return;
+    }
+    for i in 0..items.len() {
+        let it = &items[i];
+        let p1 = it.page_index + 1;
+        io.print(f"[{i}] page={p1} obj={it.obj_num} name={it.name} {it.width}x{it.height} {it.bpc}bpc {it.color_space} {it.filter} ({it.encoded_len} bytes)\n");
+    }
+}
+
+fn parse_u32_flag(s: &str) -> Option<u32> {
+    let b = mem.str_bytes(s);
+    if b.len() == 0 {
+        return Option.None;
+    }
+    if b.len() >= 3 && b[0] == 0x30 && (b[1] == 0x78 || b[1] == 0x58) {
+        let mut acc: u64 = 0;
+        for cb in &b[2..b.len()] {
+            let d = parse_hex_nibble(*cb)? as u64;
+            acc = acc * 16 + d;
+            if acc > 0xFFFF_FFFF {
+                return Option.None;
+            }
+        }
+        return Option.Some(acc as% u32);
+    }
+    return num.parse_u32(s);
+}
+
+fn run_fonts_with_pw(path: &str, pw: &str) {
+    let Option.Some(bytes) = read_bytes_or_report(path) else {
+        return;
+    };
+    let res = call_maybe_pw(
+        pw,
+        fn(pw_opt: Option<&[u8]>) -> Result<vec.Vec<fonts_info.FontInfo>, pdf.PdfError> {
+            return fonts_info.list_fonts_maybe_pw(bytes.as_slice(), pw_opt);
+        },
+    );
+    let Option.Some(items) = unwrap_path_or_report(res, "list fonts in", path) else {
+        return;
+    };
+    if items.is_empty() {
+        io.print("(no fonts)\n");
+        return;
+    }
+    for i in 0..items.len() {
+        let it = &items[i];
+        let emb_s = yes_no(it.embedded);
+        let sub_s = yes_no(it.subset);
+        let tu_s = yes_no(it.has_tounicode);
+        let fp1 = it.first_page + 1;
+        io.print(f"[{i}] name={it.name} subtype={it.subtype} encoding={it.encoding} embedded={emb_s} subset={sub_s} tounicode={tu_s} first_page={fp1} pages={it.page_count}\n");
+    }
+}
+
+fn run_sanitize_with_pw(in_path: &str, out_path: &str, flags_str: &str, pw: &str) {
+    let flags: u32;
+    if flags_str.len() > 0 {
+        let Option.Some(v) = parse_u32_flag(flags_str) else {
+            io.eprint(f"error: invalid sanitize flags '{flags_str}'\n");
+            return;
+        };
+        flags = v;
+    } else {
+        flags = 0;
+    }
+
+    let Option.Some(bytes) = read_bytes_or_report(in_path) else {
+        return;
+    };
+    let res = call_maybe_pw(
+        pw,
+        fn(pw_opt: Option<&[u8]>) -> Result<(vec.Vec<u8>, sanitize.SanitizeStats), pdf.PdfError> {
+            return sanitize.sanitize_pdf_maybe_pw(bytes.as_slice(), pw_opt, flags);
+        },
+    );
+
+    let Option.Some((out_bytes, stats)) = unwrap_path_or_report(res, "sanitize", in_path) else {
+        return;
+    };
+
+    if write_bytes_or_report(out_path, out_bytes.as_slice()) {
+        let m_s = yes_no(stats.metadata_removed);
+        let att_s = yes_no(stats.attachments_removed);
+        let st_s = yes_no(stats.struct_tree_removed);
+        io.print(f"sanitized: {stats.orig_bytes} -> {stats.out_bytes} bytes (metadata={m_s}, attachments={att_s}, annots={stats.annots_removed}, actions={stats.actions_removed}, struct_tree={st_s})\n");
+    }
+}
+
+fn parse_hex_nibble(c: u8) -> Option<u8> {
+    if c >= 0x30 && c <= 0x39 {
+        return Option.Some(c - 0x30);
+    }
+    if c >= 0x61 && c <= 0x66 {
+        return Option.Some(c - 0x61 + 10);
+    }
+    if c >= 0x41 && c <= 0x46 {
+        return Option.Some(c - 0x41 + 10);
+    }
+    return Option.None;
+}
+
+fn parse_hex_rgb(s: &str) -> Option<(f64, f64, f64)> {
+    let b = mem.str_bytes(s);
+    let mut start: usize = 0;
+    if b.len() == 7 && b[0] == 0x23 {
+        start = 1;
+    } else if b.len() != 6 {
+        return Option.None;
+    }
+    let mut vals: [u8; 6] = [0; 6];
+    for i in 0..6usize {
+        vals[i] = parse_hex_nibble(b[start + i])?;
+    }
+    let r = ((vals[0] << 4) | vals[1]) as f64;
+    let g = ((vals[2] << 4) | vals[3]) as f64;
+    let bl = ((vals[4] << 4) | vals[5]) as f64;
+    return Option.Some((r / 255.0, g / 255.0, bl / 255.0));
+}
+
+fn run_security_with_pw(path: &str, pw: &str) {
+    let Option.Some(bytes) = read_bytes_or_report(path) else {
+        return;
+    };
+    let res = call_maybe_pw(
+        pw,
+        fn(pw_opt: Option<&[u8]>) -> Result<security_info.SecurityInfo, pdf.PdfError> {
+            return security_info.inspect_security_maybe_pw(bytes.as_slice(), pw_opt);
+        },
+    );
+    let Option.Some(info) = unwrap_path_or_report(res, "inspect security of", path) else {
+        return;
+    };
+    let df = info.doc_flags;
+    let enc_s = yes_no((df & security_info.DOC_FLAG_ENCRYPTED) != 0);
+    let lin_s = yes_no((df & security_info.DOC_FLAG_LINEARIZED) != 0);
+    let af_s = yes_no((df & security_info.DOC_FLAG_ACROFORM) != 0);
+    let xfa_s = yes_no((df & security_info.DOC_FLAG_XFA) != 0);
+    let js_s = yes_no((df & security_info.DOC_FLAG_JAVASCRIPT) != 0);
+    let em_s = yes_no((df & security_info.DOC_FLAG_ENCRYPT_METADATA) != 0);
+    io.print(f"PDF {info.pdf_version} ({info.file_size} bytes) encrypted={enc_s} cipher={info.cipher_name} V={info.encrypt_v} R={info.encrypt_r} bits={info.key_bits} P={info.permissions_p} perm_flags={info.perm_flags} doc_flags={df} (linearized={lin_s}, acroform={af_s}, xfa={xfa_s}, js={js_s}, encrypt_metadata={em_s})\n");
+}
+
+fn run_background_with_pw(in_path: &str, hex_rgb: &str, out_path: &str, opacity_str: &str, pw: &str) {
+    let Option.Some((r, g, b)) = parse_hex_rgb(hex_rgb) else {
+        io.eprint(f"error: invalid hex RGB '{hex_rgb}' (expected RRGGBB or #RRGGBB)\n");
+        return;
+    };
+    let opacity: f64;
+    if opacity_str.len() > 0 {
+        let Option.Some(v) = num.parse_f64(opacity_str) else {
+            io.eprint(f"error: invalid opacity '{opacity_str}'\n");
+            return;
+        };
+        if !v.is_finite() || v < 0.0 || v > 1.0 {
+            io.eprint(f"error: opacity must be in 0.0..=1.0, got '{opacity_str}'\n");
+            return;
+        }
+        opacity = v;
+    } else {
+        opacity = 1.0;
+    }
+
+    let Option.Some(bytes) = read_bytes_or_report(in_path) else {
+        return;
+    };
+    let res = call_maybe_pw(
+        pw,
+        fn(pw_opt: Option<&[u8]>) -> Result<vec.Vec<u8>, pdf.PdfError> {
+            return transform.add_page_background_maybe_pw(bytes.as_slice(), pw_opt, -1, r, g, b, opacity);
+        },
+    );
+
+    let Option.Some(out_bytes) = unwrap_path_or_report(res, "add background to", in_path) else {
+        return;
+    };
+    if write_bytes_or_report(out_path, out_bytes.as_slice()) {
+        let n = out_bytes.len();
+        io.print(f"background {hex_rgb} (opacity={opacity}) ({n} bytes) -> {out_path}\n");
+    }
+}
+
+fn run_poster_with_pw(
+    in_path: &str,
+    cols_str: &str,
+    rows_str: &str,
+    out_path: &str,
+    overlap_str: &str,
+    marks_str: &str,
+    pw: &str,
+) {
+    let Option.Some(cols) = num.parse_usize(cols_str) else {
+        io.eprint(f"error: invalid cols '{cols_str}'\n");
+        return;
+    };
+    let Option.Some(rows) = num.parse_usize(rows_str) else {
+        io.eprint(f"error: invalid rows '{rows_str}'\n");
+        return;
+    };
+    if cols < 1 || cols > 8 || rows < 1 || rows > 8 {
+        io.eprint("error: cols and rows must be in 1..=8\n");
+        return;
+    }
+
+    let overlap_pt: f64;
+    if overlap_str.len() > 0 {
+        let Option.Some(v) = num.parse_f64(overlap_str) else {
+            io.eprint(f"error: invalid overlap_pt '{overlap_str}'\n");
+            return;
+        };
+        if !v.is_finite() || v < 0.0 {
+            io.eprint(f"error: overlap_pt must be >= 0, got '{overlap_str}'\n");
+            return;
+        }
+        overlap_pt = v;
+    } else {
+        overlap_pt = 0.0;
+    }
+
+    let draw_crop_marks: bool;
+    match marks_str {
+        "" | "nomarks" => { draw_crop_marks = false; }
+        "marks" => { draw_crop_marks = true; }
+        _ => {
+            io.eprint(f"error: expected 'marks' or 'nomarks', got '{marks_str}'\n");
+            return;
+        }
+    }
+
+    let Option.Some(bytes) = read_bytes_or_report(in_path) else {
+        return;
+    };
+    let res = call_maybe_pw(
+        pw,
+        fn(pw_opt: Option<&[u8]>) -> Result<vec.Vec<u8>, pdf.PdfError> {
+            return transform.poster_tile_pages_maybe_pw(bytes.as_slice(), pw_opt, cols, rows, overlap_pt, draw_crop_marks);
+        },
+    );
+
+    let Option.Some(out_bytes) = unwrap_path_or_report(res, "poster-tile", in_path) else {
+        return;
+    };
+    if write_bytes_or_report(out_path, out_bytes.as_slice()) {
+        let n = out_bytes.len();
+        io.print(f"poster {cols}x{rows} overlap={overlap_pt} ({n} bytes) -> {out_path}\n");
+    }
+}
+
+fn run_boxes_with_pw(path: &str, pw: &str) {
+    let Option.Some(bytes) = read_bytes_or_report(path) else {
+        return;
+    };
+    let res = call_maybe_pw(
+        pw,
+        fn(pw_opt: Option<&[u8]>) -> Result<vec.Vec<page_boxes.PageBoxes>, pdf.PdfError> {
+            return page_boxes.read_page_boxes_maybe_pw(bytes.as_slice(), pw_opt);
+        },
+    );
+    let Option.Some(boxes) = unwrap_path_or_report(res, "read page boxes from", path) else {
+        return;
+    };
+    if boxes.is_empty() {
+        io.print("(no pages)\n");
+        return;
+    }
+    for i in 0..boxes.len() {
+        let p1 = i + 1;
+        let b = boxes[i];
+        io.print(f"page {p1}: rot={b.rotation} user_unit={b.user_unit} flags={b.present_flags} media=[{b.media_box.llx} {b.media_box.lly} {b.media_box.urx} {b.media_box.ury}] crop=[{b.crop_box.llx} {b.crop_box.lly} {b.crop_box.urx} {b.crop_box.ury}] bleed=[{b.bleed_box.llx} {b.bleed_box.lly} {b.bleed_box.urx} {b.bleed_box.ury}] trim=[{b.trim_box.llx} {b.trim_box.lly} {b.trim_box.urx} {b.trim_box.ury}] art=[{b.art_box.llx} {b.art_box.lly} {b.art_box.urx} {b.art_box.ury}]\n");
+    }
+}
+
+fn run_auto_crop_with_pw(
+    in_path: &str,
+    out_path: &str,
+    margin_str: &str,
+    box_mode_str: &str,
+    scope_mode_str: &str,
+    pw: &str,
+) {
+    let margin_pt: f64;
+    if margin_str.len() > 0 {
+        let Option.Some(v) = num.parse_f64(margin_str) else {
+            io.eprint(f"error: invalid margin_pt '{margin_str}'\n");
+            return;
+        };
+        if !v.is_finite() || v < 0.0 {
+            io.eprint(f"error: margin_pt must be >= 0, got '{margin_str}'\n");
+            return;
+        }
+        margin_pt = v;
+    } else {
+        margin_pt = 0.0;
+    }
+
+    let mut flags: u32 = 0;
+    match box_mode_str {
+        "" | "crop" => {}
+        "media" => { flags = flags | transform.AUTO_CROP_UPDATE_MEDIA_BOX; }
+        _ => {
+            io.eprint(f"error: expected 'media' or 'crop', got '{box_mode_str}'\n");
+            return;
+        }
+    }
+
+    match scope_mode_str {
+        "" | "per-page" => {}
+        "uniform" => { flags = flags | transform.AUTO_CROP_UNIFORM_BOX; }
+        _ => {
+            io.eprint(f"error: expected 'uniform' or 'per-page', got '{scope_mode_str}'\n");
+            return;
+        }
+    }
+
+    let Option.Some(bytes) = read_bytes_or_report(in_path) else {
+        return;
+    };
+    let res = call_maybe_pw(
+        pw,
+        fn(pw_opt: Option<&[u8]>) -> Result<vec.Vec<u8>, pdf.PdfError> {
+            return transform.auto_crop_pages_maybe_pw(bytes.as_slice(), pw_opt, -1, margin_pt, flags);
+        },
+    );
+
+    let Option.Some(out_bytes) = unwrap_path_or_report(res, "auto-crop", in_path) else {
+        return;
+    };
+    if write_bytes_or_report(out_path, out_bytes.as_slice()) {
+        let n = out_bytes.len();
+        io.print(f"auto-cropped margin={margin_pt} flags={flags} ({n} bytes) -> {out_path}\n");
+    }
+}
+
+fn run_booklet_with_pw(
+    in_path: &str,
+    out_path: &str,
+    sw_str: &str,
+    sh_str: &str,
+    gutter_str: &str,
+    fold_str: &str,
+    dir_str: &str,
+    pw: &str,
+) {
+    let sheet_w: f64;
+    if sw_str.len() > 0 {
+        let Option.Some(v) = num.parse_f64(sw_str) else {
+            io.eprint(f"error: invalid sheet_w '{sw_str}'\n");
+            return;
+        };
+        if !v.is_finite() || v <= 0.0 {
+            io.eprint(f"error: sheet_w must be > 0, got '{sw_str}'\n");
+            return;
+        }
+        sheet_w = v;
+    } else {
+        sheet_w = 792.0;
+    }
+    let sheet_h: f64;
+    if sh_str.len() > 0 {
+        let Option.Some(v) = num.parse_f64(sh_str) else {
+            io.eprint(f"error: invalid sheet_h '{sh_str}'\n");
+            return;
+        };
+        if !v.is_finite() || v <= 0.0 {
+            io.eprint(f"error: sheet_h must be > 0, got '{sh_str}'\n");
+            return;
+        }
+        sheet_h = v;
+    } else {
+        sheet_h = 612.0;
+    }
+    let gutter: f64;
+    if gutter_str.len() > 0 {
+        let Option.Some(v) = num.parse_f64(gutter_str) else {
+            io.eprint(f"error: invalid gutter '{gutter_str}'\n");
+            return;
+        };
+        if !v.is_finite() || v < 0.0 {
+            io.eprint(f"error: gutter must be >= 0, got '{gutter_str}'\n");
+            return;
+        }
+        gutter = v;
+    } else {
+        gutter = 0.0;
+    }
+
+    let mut flags: u32 = 0;
+    match fold_str {
+        "" | "nofold" => {}
+        "fold" => { flags = flags | transform.BOOKLET_DRAW_FOLD_LINE; }
+        _ => {
+            io.eprint(f"error: expected 'fold' or 'nofold', got '{fold_str}'\n");
+            return;
+        }
+    }
+
+    match dir_str {
+        "" | "ltr" => {}
+        "rtl" => { flags = flags | transform.BOOKLET_RTL_BINDING; }
+        _ => {
+            io.eprint(f"error: expected 'ltr' or 'rtl', got '{dir_str}'\n");
+            return;
+        }
+    }
+
+    let Option.Some(bytes) = read_bytes_or_report(in_path) else {
+        return;
+    };
+    let res = call_maybe_pw(
+        pw,
+        fn(pw_opt: Option<&[u8]>) -> Result<vec.Vec<u8>, pdf.PdfError> {
+            return transform.impose_booklet_maybe_pw(bytes.as_slice(), pw_opt, sheet_w, sheet_h, gutter, flags);
+        },
+    );
+
+    let Option.Some(out_bytes) = unwrap_path_or_report(res, "impose booklet", in_path) else {
+        return;
+    };
+    if write_bytes_or_report(out_path, out_bytes.as_slice()) {
+        let n = out_bytes.len();
+        io.print(f"booklet {sheet_w}x{sheet_h} gutter={gutter} flags={flags} ({n} bytes) -> {out_path}\n");
+    }
+}
+
+fn run_extract_image_with_pw(in_path: &str, idx_str: &str, out_png: &str, pw: &str) {
+    let Option.Some(idx) = num.parse_usize(idx_str) else {
+        io.eprint(f"error: invalid image index '{idx_str}'\n");
+        return;
+    };
+
+    let Option.Some(bytes) = read_bytes_or_report(in_path) else {
+        return;
+    };
+    let res = call_maybe_pw(
+        pw,
+        fn(pw_opt: Option<&[u8]>) -> Result<vec.Vec<u8>, pdf.PdfError> {
+            return extract_images.extract_image_png_maybe_pw(bytes.as_slice(), pw_opt, idx);
+        },
+    );
+
+    let png_bytes: vec.Vec<u8>;
+    match res {
+        Result.Ok(v) => { png_bytes = v; }
+        Result.Err(e) => {
+            if e.eq(&pdf.PdfError.ObjectNotFound) {
+                io.eprint(f"error: image index {idx} out of range\n");
+            } else {
+                let ename = pdf_error.name(e);
+                io.eprint(f"error: failed to extract image {idx} from '{in_path}': {ename}\n");
+            }
+            return;
+        }
+    }
+
+    if write_bytes_or_report(out_png, png_bytes.as_slice()) {
+        let n = png_bytes.len();
+        io.print(f"extracted image {idx} ({n} bytes) -> {out_png}\n");
+    }
+}
+
+fn has_ci_suffix(s: &str, suffix_lower: &str) -> bool {
+    let sb = mem.str_bytes(s);
+    let eb = mem.str_bytes(suffix_lower);
+    if sb.len() < eb.len() {
+        return false;
+    }
+    let start = sb.len() - eb.len();
+    for i in 0..eb.len() {
+        if string.to_ascii_lowercase(sb[start + i]) != eb[i] {
+            return false;
+        }
+    }
+    return true;
+}
+
+fn detect_import_form_format(data_path: &str, data_str: &str) -> u32 {
+    let b = mem.str_bytes(data_str);
+    let mut i: usize = 0;
+    while i < b.len() && (b[i] == 0x20 || b[i] == 0x09 || b[i] == 0x0A || b[i] == 0x0D) {
+        i = i + 1;
+    }
+    if i < b.len() {
+        if b[i] == 0x3C {
+            return form_data.FORM_DATA_XFDF;
+        }
+        if b[i] == 0x7B {
+            return form_data.FORM_DATA_JSON;
+        }
+    }
+    if has_ci_suffix(data_path, ".xfdf") || has_ci_suffix(data_path, ".xml") {
+        return form_data.FORM_DATA_XFDF;
+    }
+    return form_data.FORM_DATA_JSON;
+}
+
+fn run_export_forms_with_pw(in_path: &str, out_file: &str, fmt_str: &str, pw: &str) {
+    let use_xfdf: bool;
+    match fmt_str {
+        "" => { use_xfdf = has_ci_suffix(out_file, ".xfdf"); }
+        "xfdf" => { use_xfdf = true; }
+        "json" => { use_xfdf = false; }
+        _ => {
+            io.eprint(f"error: invalid form format '{fmt_str}' (expected json|xfdf)\n");
+            return;
+        }
+    }
+
+    let Option.Some(bytes) = read_bytes_or_report(in_path) else {
+        return;
+    };
+    let res = call_maybe_pw(
+        pw,
+        fn(pw_opt: Option<&[u8]>) -> Result<string.String, pdf.PdfError> {
+            return if use_xfdf
+                then form_data.export_form_data_xfdf_maybe_pw(bytes.as_slice(), pw_opt)
+                else form_data.export_form_data_json_maybe_pw(bytes.as_slice(), pw_opt);
+        },
+    );
+
+    let Option.Some(out_str) = unwrap_path_or_report(res, "export forms from", in_path) else {
+        return;
+    };
+
+    let out_bytes = out_str.as_bytes();
+    if write_bytes_or_report(out_file, out_bytes) {
+        let n = out_bytes.len();
+        let fmt_name = if use_xfdf then "xfdf" else "json";
+        io.print(f"exported {fmt_name} forms ({n} bytes) -> {out_file}\n");
+    }
+}
+
+fn run_import_forms_with_pw(in_path: &str, data_path: &str, out_path: &str, pw: &str) {
+    let Option.Some(bytes) = read_bytes_or_report(in_path) else {
+        return;
+    };
+    let Option.Some(data_bytes) = read_bytes_or_report(data_path) else {
+        return;
+    };
+    let Result.Ok(data_str) = string.String.from_utf8(data_bytes) else {
+        io.eprint(f"error: '{data_path}' is not valid UTF-8\n");
+        return;
+    };
+    let fmt = detect_import_form_format(data_path, &data_str);
+
+    let res = call_maybe_pw(
+        pw,
+        fn(pw_opt: Option<&[u8]>) -> Result<vec.Vec<u8>, pdf.PdfError> {
+            return form_data.import_form_data_maybe_pw(bytes.as_slice(), pw_opt, fmt, &data_str);
+        },
+    );
+
+    let Option.Some(out_bytes) = unwrap_path_or_report(res, "import forms into", in_path) else {
+        return;
+    };
+    if write_bytes_or_report(out_path, out_bytes.as_slice()) {
+        let n = out_bytes.len();
+        let fmt_name = if fmt == form_data.FORM_DATA_XFDF then "xfdf" else "json";
+        io.print(f"imported {fmt_name} forms ({n} bytes) -> {out_path}\n");
+    }
+}
+
+fn run_grayscale_with_pw(in_path: &str, out_path: &str, flags_str: &str, pw: &str) {
+    let flags: u32;
+    match flags_str {
+        "" => { flags = 0; }
+        "all" => { flags = pdf_grayscale.GRAYSCALE_ALL; }
+        "images" => { flags = pdf_grayscale.GRAYSCALE_IMAGES; }
+        "annots" => { flags = pdf_grayscale.GRAYSCALE_ANNOTS; }
+        _ => {
+            let Option.Some(v) = parse_u32_flag(flags_str) else {
+                io.eprint(f"error: invalid grayscale flags '{flags_str}'\n");
+                return;
+            };
+            flags = v;
+        }
+    }
+
+    let Option.Some(bytes) = read_bytes_or_report(in_path) else {
+        return;
+    };
+    let res = call_maybe_pw(
+        pw,
+        fn(pw_opt: Option<&[u8]>) -> Result<vec.Vec<u8>, pdf.PdfError> {
+            return pdf_grayscale.convert_grayscale_maybe_pw(bytes.as_slice(), pw_opt, -1, flags);
+        },
+    );
+
+    let gray_ctx = f"failed to convert '{in_path}' to grayscale";
+    let Option.Some(out_bytes) = unwrap_or_report(res, &gray_ctx) else {
+        return;
+    };
+    if write_bytes_or_report(out_path, out_bytes.as_slice()) {
+        let n = out_bytes.len();
+        io.print(f"converted to grayscale flags={flags} ({n} bytes) -> {out_path}\n");
+    }
+}
+
+fn run_bench(group: &str) {
+    let do_all = group.eq("all");
+    if do_all || group.eq("flate") {
+        run_bench_flate();
+    }
+    if do_all || group.eq("codecs") {
+        run_bench_codecs();
+    }
+    if do_all || group.eq("pdf") {
+        run_bench_pdf();
+    }
+    if do_all || group.eq("render") {
+        run_bench_render();
+    }
+}
+
+fn main() {
+    let argc = env.count();
+    if argc <= 1 {
+        let hdr = mem.str_bytes("%PDF-1.7\n");
+        let ver = pdf.parse_header_version(hdr).unwrap();
+        let sum = checksum.adler32(mem.str_bytes("Wikipedia"));
+        io.print(f"clef-pdf ready: PDF {ver.major}.{ver.minor}, adler32={sum}\n");
+        return;
+    }
+
+    let Option.Some(cmd) = env.arg(1) else {
+        io.eprint("error: subcommand is not valid UTF-8\n");
+        return;
+    };
+    match cmd.as_str() {
+        "inspect" if argc >= 3 => {
+            let path = arg_or_empty(2);
+            let pw = arg_or_empty(3);
+            run_inspect_with_pw(&path, &pw);
+            return;
+        }
+        "text" if argc >= 3 => {
+            let path = arg_or_empty(2);
+            let pw = arg_or_empty(3);
+            run_text_with_pw(&path, &pw);
+            return;
+        }
+        "merge" if argc >= 5 => {
+            let a = arg_or_empty(2);
+            let b = arg_or_empty(3);
+            let out = arg_or_empty(4);
+            run_merge(&a, &b, &out);
+            return;
+        }
+        "demo" if argc >= 3 => {
+            let out_path = arg_or_empty(2);
+            run_demo(&out_path);
+            return;
+        }
+        "split" if argc >= 4 => {
+            let path = arg_or_empty(2);
+            let prefix = arg_or_empty(3);
+            run_split(&path, &prefix);
+            return;
+        }
+        "rotate" if argc >= 5 => {
+            let path = arg_or_empty(2);
+            let deg = arg_or_empty(3);
+            let out_path = arg_or_empty(4);
+            run_rotate(&path, &deg, &out_path);
+            return;
+        }
+        "outlines" if argc >= 3 => {
+            let path = arg_or_empty(2);
+            run_outlines(&path);
+            return;
+        }
+        "annots" if argc >= 3 => {
+            let path = arg_or_empty(2);
+            run_annots(&path);
+            return;
+        }
+        "forms" if argc >= 3 => {
+            let path = arg_or_empty(2);
+            run_forms(&path);
+            return;
+        }
+        "layers" if argc >= 3 => {
+            let path = arg_or_empty(2);
+            run_layers(&path);
+            return;
+        }
+        "tags" if argc >= 3 => {
+            let path = arg_or_empty(2);
+            let pw = arg_or_empty(3);
+            run_tags_with_pw(&path, &pw);
+            return;
+        }
+        "redact-text" if argc >= 5 => {
+            let in_path = arg_or_empty(2);
+            let query = arg_or_empty(3);
+            let out_path = arg_or_empty(4);
+            let mode_str = arg_or_empty(5);
+            let pw = arg_or_empty(6);
+            run_redact_text_with_pw(&in_path, &query, &out_path, &mode_str, &pw);
+            return;
+        }
+        "meta" if argc >= 3 => {
+            let path = arg_or_empty(2);
+            let pw = arg_or_empty(3);
+            run_meta_with_pw(&path, &pw);
+            return;
+        }
+        "sigs" if argc >= 3 => {
+            let path = arg_or_empty(2);
+            let pw = arg_or_empty(3);
+            run_sigs_with_pw(&path, &pw);
+            return;
+        }
+        "render" if argc >= 5 => {
+            let in_path = arg_or_empty(2);
+            let page_str = arg_or_empty(3);
+            let out_path = arg_or_empty(4);
+            let scale_str = arg_or_empty(5);
+            let pw = arg_or_empty(6);
+            run_render_with_pw(&in_path, &page_str, &out_path, &scale_str, &pw);
+            return;
+        }
+        "encrypt" if argc >= 5 => {
+            let in_path = arg_or_empty(2);
+            let user_pw = arg_or_empty(3);
+            let out_path = arg_or_empty(4);
+            let mode_str = if argc >= 6 then arg_or_empty(5) else string.String.from_str("aes");
+            run_encrypt(&in_path, &user_pw, &out_path, &mode_str);
+            return;
+        }
+        "abi-dump" if argc >= 5 => {
+            let in_path = arg_or_empty(2);
+            let page_str = arg_or_empty(3);
+            let out_prefix = arg_or_empty(4);
+            let pw = arg_or_empty(5);
+            run_abi_dump_with_pw(&in_path, &page_str, &out_prefix, &pw);
+            return;
+        }
+        "apply-ops" if argc >= 6 => {
+            let in_path = arg_or_empty(2);
+            let ops_path = arg_or_empty(3);
+            let out_pdf = arg_or_empty(4);
+            let dirty_path = arg_or_empty(5);
+            let pw = arg_or_empty(6);
+            run_apply_ops(&in_path, &ops_path, &out_pdf, &dirty_path, &pw);
+            return;
+        }
+        "extract-pages" if argc >= 5 => {
+            let in_path = arg_or_empty(2);
+            let csv_pages = arg_or_empty(3);
+            let out_path = arg_or_empty(4);
+            let pw = arg_or_empty(5);
+            run_extract_pages(&in_path, &csv_pages, &out_path, &pw);
+            return;
+        }
+        "watermark" if argc >= 5 => {
+            let in_path = arg_or_empty(2);
+            let text = arg_or_empty(3);
+            let out_path = arg_or_empty(4);
+            let op_str = arg_or_empty(5);
+            let ang_str = arg_or_empty(6);
+            let pw_str = arg_or_empty(7);
+            run_watermark(&in_path, &text, &out_path, &op_str, &ang_str, &pw_str);
+            return;
+        }
+        "flatten" if argc >= 4 => {
+            let in_path = arg_or_empty(2);
+            let out_path = arg_or_empty(3);
+            let pw_str = arg_or_empty(4);
+            run_flatten(&in_path, &out_path, &pw_str);
+            return;
+        }
+        "header-footer" if argc >= 6 => {
+            let in_path = arg_or_empty(2);
+            let header_center = arg_or_empty(3);
+            let footer_center = arg_or_empty(4);
+            let out_path = arg_or_empty(5);
+            let pw_str = arg_or_empty(6);
+            run_header_footer(&in_path, &header_center, &footer_center, &out_path, &pw_str);
+            return;
+        }
+        "attachments" if argc >= 3 => {
+            let path = arg_or_empty(2);
+            let pw = arg_or_empty(3);
+            run_attachments_with_pw(&path, &pw);
+            return;
+        }
+        "attach" if argc >= 5 => {
+            let in_path = arg_or_empty(2);
+            let file_path = arg_or_empty(3);
+            let out_path = arg_or_empty(4);
+            let desc = arg_or_empty(5);
+            let pw = arg_or_empty(6);
+            run_attach_with_pw(&in_path, &file_path, &out_path, &desc, &pw);
+            return;
+        }
+        "extract-attachment" if argc >= 5 => {
+            let in_path = arg_or_empty(2);
+            let name = arg_or_empty(3);
+            let out_file = arg_or_empty(4);
+            let pw = arg_or_empty(5);
+            run_extract_attachment_with_pw(&in_path, &name, &out_file, &pw);
+            return;
+        }
+        "optimize" if argc >= 4 => {
+            let in_path = arg_or_empty(2);
+            let out_path = arg_or_empty(3);
+            let pw = arg_or_empty(4);
+            run_optimize_with_pw(&in_path, &out_path, &pw);
+            return;
+        }
+        "page-labels" if argc >= 3 => {
+            let path = arg_or_empty(2);
+            let pw = arg_or_empty(3);
+            run_page_labels_with_pw(&path, &pw);
+            return;
+        }
+        "resize" if argc >= 6 => {
+            let in_path = arg_or_empty(2);
+            let w_str = arg_or_empty(3);
+            let h_str = arg_or_empty(4);
+            let out_path = arg_or_empty(5);
+            let mode_str = arg_or_empty(6);
+            let pw = arg_or_empty(7);
+            run_resize(&in_path, &w_str, &h_str, &out_path, &mode_str, &pw);
+            return;
+        }
+        "nup" if argc >= 6 => {
+            let in_path = arg_or_empty(2);
+            let cols_str = arg_or_empty(3);
+            let rows_str = arg_or_empty(4);
+            let out_path = arg_or_empty(5);
+            let sw_str = arg_or_empty(6);
+            let sh_str = arg_or_empty(7);
+            let pw = arg_or_empty(8);
+            run_nup(&in_path, &cols_str, &rows_str, &out_path, &sw_str, &sh_str, &pw);
+            return;
+        }
+        "bates" if argc >= 7 => {
+            let in_path = arg_or_empty(2);
+            let prefix = arg_or_empty(3);
+            let start_str = arg_or_empty(4);
+            let digits_str = arg_or_empty(5);
+            let out_path = arg_or_empty(6);
+            let pos_str = arg_or_empty(7);
+            let pw = arg_or_empty(8);
+            run_bates(&in_path, &prefix, &start_str, &digits_str, &out_path, &pos_str, &pw);
+            return;
+        }
+        "images" if argc >= 3 => {
+            let path = arg_or_empty(2);
+            let pw = arg_or_empty(3);
+            run_images_with_pw(&path, &pw);
+            return;
+        }
+        "extract-image" if argc >= 5 => {
+            let in_path = arg_or_empty(2);
+            let idx_str = arg_or_empty(3);
+            let out_png = arg_or_empty(4);
+            let pw = arg_or_empty(5);
+            run_extract_image_with_pw(&in_path, &idx_str, &out_png, &pw);
+            return;
+        }
+        "fonts" if argc >= 3 => {
+            let path = arg_or_empty(2);
+            let pw = arg_or_empty(3);
+            run_fonts_with_pw(&path, &pw);
+            return;
+        }
+        "sanitize" if argc >= 4 => {
+            let in_path = arg_or_empty(2);
+            let out_path = arg_or_empty(3);
+            let flags_str = arg_or_empty(4);
+            let pw = arg_or_empty(5);
+            run_sanitize_with_pw(&in_path, &out_path, &flags_str, &pw);
+            return;
+        }
+        "security" if argc >= 3 => {
+            let path = arg_or_empty(2);
+            let pw = arg_or_empty(3);
+            run_security_with_pw(&path, &pw);
+            return;
+        }
+        "background" if argc >= 5 => {
+            let in_path = arg_or_empty(2);
+            let hex_rgb = arg_or_empty(3);
+            let out_path = arg_or_empty(4);
+            let opacity_str = arg_or_empty(5);
+            let pw = arg_or_empty(6);
+            run_background_with_pw(&in_path, &hex_rgb, &out_path, &opacity_str, &pw);
+            return;
+        }
+        "poster" if argc >= 6 => {
+            let in_path = arg_or_empty(2);
+            let cols_str = arg_or_empty(3);
+            let rows_str = arg_or_empty(4);
+            let out_path = arg_or_empty(5);
+            let overlap_str = arg_or_empty(6);
+            let marks_str = arg_or_empty(7);
+            let pw = arg_or_empty(8);
+            run_poster_with_pw(&in_path, &cols_str, &rows_str, &out_path, &overlap_str, &marks_str, &pw);
+            return;
+        }
+        "boxes" if argc >= 3 => {
+            let path = arg_or_empty(2);
+            let pw = arg_or_empty(3);
+            run_boxes_with_pw(&path, &pw);
+            return;
+        }
+        "auto-crop" if argc >= 4 => {
+            let in_path = arg_or_empty(2);
+            let out_path = arg_or_empty(3);
+            let margin_str = arg_or_empty(4);
+            let box_mode = arg_or_empty(5);
+            let scope_mode = arg_or_empty(6);
+            let pw = arg_or_empty(7);
+            run_auto_crop_with_pw(&in_path, &out_path, &margin_str, &box_mode, &scope_mode, &pw);
+            return;
+        }
+        "booklet" if argc >= 4 => {
+            let in_path = arg_or_empty(2);
+            let out_path = arg_or_empty(3);
+            let sw_str = arg_or_empty(4);
+            let sh_str = arg_or_empty(5);
+            let gutter_str = arg_or_empty(6);
+            let fold_str = arg_or_empty(7);
+            let dir_str = arg_or_empty(8);
+            let pw = arg_or_empty(9);
+            run_booklet_with_pw(&in_path, &out_path, &sw_str, &sh_str, &gutter_str, &fold_str, &dir_str, &pw);
+            return;
+        }
+        "export-forms" if argc >= 4 => {
+            let in_path = arg_or_empty(2);
+            let out_file = arg_or_empty(3);
+            let fmt_str = arg_or_empty(4);
+            let pw = arg_or_empty(5);
+            run_export_forms_with_pw(&in_path, &out_file, &fmt_str, &pw);
+            return;
+        }
+        "import-forms" if argc >= 5 => {
+            let in_path = arg_or_empty(2);
+            let data_path = arg_or_empty(3);
+            let out_path = arg_or_empty(4);
+            let pw = arg_or_empty(5);
+            run_import_forms_with_pw(&in_path, &data_path, &out_path, &pw);
+            return;
+        }
+        "grayscale" if argc >= 4 => {
+            let in_path = arg_or_empty(2);
+            let out_path = arg_or_empty(3);
+            let flags_str = arg_or_empty(4);
+            let pw = arg_or_empty(5);
+            run_grayscale_with_pw(&in_path, &out_path, &flags_str, &pw);
+            return;
+        }
+        "bench" => {
+            let grp = if argc >= 3 then arg_or_empty(2) else string.String.from_str("all");
+            run_bench(&grp);
+            return;
+        }
+        _ => {}
+    }
+
+    io.eprint("usage: clef_pdf [inspect <file.pdf> [pw] | boxes <in.pdf> [pw] | security <in.pdf> [pw] | text <file.pdf> [pw] | merge <a.pdf> <b.pdf> <out.pdf> | demo <out.pdf> | split <in.pdf> <out_prefix> | extract-pages <in.pdf> <1-based-csv> <out.pdf> [pw] | watermark <in.pdf> <text> <out.pdf> [opacity] [angle] [pw] | background <in.pdf> <hex_rgb> <out.pdf> [opacity] [pw] | poster <in.pdf> <cols> <rows> <out.pdf> [overlap_pt] [marks|nomarks] [pw] | auto-crop <in.pdf> <out.pdf> [margin_pt] [media|crop] [uniform|per-page] [pw] | booklet <in.pdf> <out.pdf> [sheet_w] [sheet_h] [gutter] [fold|nofold] [ltr|rtl] [pw] | header-footer <in.pdf> <header_center> <footer_center> <out.pdf> [pw] | flatten <in.pdf> <out.pdf> [pw] | redact-text <in.pdf> <query> <out.pdf> [ci|cs] [pw] | resize <in.pdf> <w_pt> <h_pt> <out.pdf> [stretch|fit] [pw] | nup <in.pdf> <cols> <rows> <out.pdf> [sheet_w] [sheet_h] [pw] | bates <in.pdf> <prefix> <start_num> <digits> <out.pdf> [pos] [pw] | images <in.pdf> [pw] | extract-image <in.pdf> <index> <out.png> [pw] | fonts <in.pdf> [pw] | sanitize <in.pdf> <out.pdf> [flags] [pw] | grayscale <in.pdf> <out.pdf> [flags] [pw] | rotate <in.pdf> <deg> <out.pdf> | encrypt <in.pdf> <pw> <out.pdf> [rc4|aes|aes256] | outlines <in.pdf> | annots <in.pdf> | forms <in.pdf> | export-forms <in.pdf> <out_file> [json|xfdf] [pw] | import-forms <in.pdf> <data_file> <out.pdf> [pw] | layers <in.pdf> | tags <in.pdf> [pw] | meta <in.pdf> [pw] | sigs <in.pdf> [pw] | attachments <in.pdf> [pw] | attach <in.pdf> <file> <out.pdf> [desc] [pw] | extract-attachment <in.pdf> <name> <out_file> [pw] | optimize <in.pdf> <out.pdf> [pw] | page-labels <in.pdf> [pw] | render <in.pdf> <page> <out.png> [scale] [pw] | abi-dump <in.pdf> <page> <out_prefix> [pw] | apply-ops <in.pdf> <ops.clop> <out.pdf> <dirty.cldp> [pw] | bench [all|flate|codecs|pdf|render]]\n");
+}
+
+test fn cli_smoke() {
+    let ver = pdf.parse_header_version(mem.str_bytes("%PDF-1.7\n")).unwrap();
+    debug.assert(ver.major == 1 && ver.minor == 7, "cli smoke version");
+    let showcase = pdf.create_showcase_pdf();
+    let sum = pdf.inspect(showcase.as_slice()).unwrap();
+    debug.assert(sum.page_count == 2 && !sum.encrypted, "cli smoke showcase pdf");
+    let cfg = ocg.read_ocgs(showcase.as_slice()).unwrap();
+    debug.assert(cfg.groups.len() == 2, "cli smoke showcase layers");
+    let tree = tagged.read_struct_tree(showcase.as_slice()).unwrap();
+    debug.assert(tree.is_marked && tree.elems.len() == 4, "cli smoke showcase tags");
+    let png_out = pdf.render_page_png(showcase.as_slice(), 0, 0.25).unwrap();
+    debug.assert(png_out.len() > 100, "cli smoke render page png");
+
+    let mut sess = abi.Session.new();
+    let doc_id = sess.doc_open(showcase.as_slice());
+    debug.assert(doc_id > 0, "cli smoke session open");
+    let dl_id = sess.page_build_dl(doc_id, 0);
+    debug.assert(dl_id > 0, "cli smoke build dl");
+    let cldi = sess.doc_info_bin(doc_id).unwrap();
+    let cldl = sess.page_dl_bytes(dl_id).unwrap();
+    let clht = sess.page_hit_test_bin(dl_id, 100.0, 720.0).unwrap();
+    let clan = sess.doc_annotations_bin(doc_id).unwrap();
+    let clff = sess.doc_form_fields_bin(doc_id).unwrap();
+    let clol = sess.doc_outlines_bin(doc_id).unwrap();
+    let cloc = sess.doc_ocgs_bin(doc_id).unwrap();
+    let clmd = sess.doc_metadata_bin(doc_id).unwrap();
+    let clsg = sess.doc_signatures_bin(doc_id).unwrap();
+    let clpl = sess.doc_page_labels_bin(doc_id).unwrap();
+    let clim = sess.doc_images_bin(doc_id).unwrap();
+    let clst = sess.doc_struct_tree_bin(doc_id).unwrap();
+    let clfn = sess.doc_fonts_bin(doc_id).unwrap();
+    let clsc = sess.doc_security_bin(doc_id).unwrap();
+    let clbx = sess.doc_page_boxes_bin(doc_id).unwrap();
+    debug.assert(dl.read_u32_le(cldi.as_slice(), 0) == 0x49444C43, "cli smoke CLDI");
+    debug.assert(dl.read_u32_le(cldl.as_slice(), 0) == 0x4C444C43, "cli smoke CLDL");
+    debug.assert(dl.read_u32_le(clht.as_slice(), 0) == 0x54484C43, "cli smoke CLHT");
+    debug.assert(dl.read_u32_le(clan.as_slice(), 0) == 0x4E414C43 && dl.read_u32_le(clan.as_slice(), 8) == 4, "cli smoke CLAN");
+    debug.assert(dl.read_u32_le(clff.as_slice(), 0) == 0x46464C43 && dl.read_u32_le(clff.as_slice(), 8) == 4, "cli smoke CLFF");
+    debug.assert(dl.read_u32_le(clol.as_slice(), 0) == 0x4C4F4C43 && dl.read_u32_le(clol.as_slice(), 8) == 2, "cli smoke CLOL");
+    debug.assert(dl.read_u32_le(cloc.as_slice(), 0) == 0x434F4C43 && dl.read_u32_le(cloc.as_slice(), 8) == 2, "cli smoke CLOC");
+    debug.assert(dl.read_u32_le(clmd.as_slice(), 0) == 0x444D4C43 && dl.read_u32_le(clmd.as_slice(), 4) == 1, "cli smoke CLMD");
+    debug.assert(dl.read_u32_le(clsg.as_slice(), 0) == 0x47534C43 && dl.read_u32_le(clsg.as_slice(), 8) == 0, "cli smoke CLSG");
+    debug.assert(dl.read_u32_le(clpl.as_slice(), 0) == 0x4C504C43 && dl.read_u32_le(clpl.as_slice(), 8) == 0 && dl.read_u32_le(clpl.as_slice(), 12) == 2, "cli smoke CLPL");
+    debug.assert(dl.read_u32_le(clim.as_slice(), 0) == 0x4D494C43 && dl.read_u32_le(clim.as_slice(), 4) == 1 && dl.read_u32_le(clim.as_slice(), 8) == 0, "cli smoke CLIM");
+    debug.assert(dl.read_u32_le(clst.as_slice(), 0) == 0x54534C43 && dl.read_u32_le(clst.as_slice(), 4) == 1 && dl.read_u32_le(clst.as_slice(), 8) == 3 && dl.read_u32_le(clst.as_slice(), 12) == 4, "cli smoke CLST");
+    debug.assert(dl.read_u32_le(clfn.as_slice(), 0) == 0x4E464C43 && dl.read_u32_le(clfn.as_slice(), 4) == 1 && dl.read_u32_le(clfn.as_slice(), 8) >= 1, "cli smoke CLFN");
+    debug.assert(dl.read_u32_le(clsc.as_slice(), 0) == 0x43534C43 && dl.read_u32_le(clsc.as_slice(), 4) == 1 && dl.read_u32_le(clsc.as_slice(), 28) == security_info.PERM_ALL, "cli smoke CLSC");
+    debug.assert(dl.read_u32_le(clbx.as_slice(), 0) == 0x58424C43 && dl.read_u32_le(clbx.as_slice(), 4) == 1 && dl.read_u32_le(clbx.as_slice(), 8) == 2 && clbx.len() == 12 + 2 * 92, "cli smoke CLBX");
+    let sc_meta = ops.read_metadata(showcase.as_slice()).unwrap();
+    debug.assert(sc_meta.title.as_str().eq("clef-pdf Showcase"), "cli smoke read_metadata");
+    let sc_sigs = sig.read_signatures(showcase.as_slice()).unwrap();
+    debug.assert(sc_sigs.is_empty(), "cli smoke read_signatures empty");
+    sess.page_release_dl(dl_id);
+    sess.doc_close(doc_id);
+
+    let enc = encrypt.encrypt_pdf(showcase.as_slice(), mem.str_bytes("secret"), mem.str_bytes("owner"), -4, true).unwrap();
+    let bad_pw = sess.doc_open_with_password(enc.as_slice(), mem.str_bytes("wrong"));
+    debug.assert(bad_pw == 0 && sess.last_error_code() == 6, "cli smoke bad pw");
+    let ok_pw = sess.doc_open_with_password(enc.as_slice(), mem.str_bytes("secret"));
+    debug.assert(ok_pw > 0 && sess.doc_page_count(ok_pw) == 2, "cli smoke ok pw");
+    sess.doc_close(ok_pw);
+    let dec_txt = pdf.extract_all_text_with_password(enc.as_slice(), mem.str_bytes("secret")).unwrap();
+    debug.assert(!dec_txt.is_empty(), "cli smoke encrypted text extraction");
+
+    let enc256 = encrypt.encrypt_pdf_aes256(showcase.as_slice(), mem.str_bytes("pw256"), mem.str_bytes("own256"), -4).unwrap();
+    let ok256 = sess.doc_open_with_password(enc256.as_slice(), mem.str_bytes("pw256"));
+    debug.assert(ok256 > 0 && sess.doc_page_count(ok256) == 2, "cli smoke aes256 ok pw");
+    sess.doc_close(ok256);
+
+    let r1 = os_random_32().unwrap();
+    let r2 = os_random_32().unwrap();
+    debug.assert(!r1[0..32].eq(&r2[0..32]), "cli os_random_32 produces distinct entropy");
+
+    let parsed_pages = parse_1based_csv_pages("2,1").unwrap();
+    debug.assert(parsed_pages.len() == 2 && parsed_pages[0] == 1 && parsed_pages[1] == 0, "cli parse 1-based csv");
+    debug.assert(parse_1based_csv_pages("").is_none(), "cli reject empty csv");
+    debug.assert(parse_1based_csv_pages("0").is_none(), "cli reject 0 page");
+    debug.assert(parse_1based_csv_pages("1,,2").is_none(), "cli reject empty segment");
+    let ext_out = ops.extract_pages_maybe_pw(enc.as_slice(), Option.Some(mem.str_bytes("secret")), parsed_pages.as_slice()).unwrap();
+    debug.assert(pdf.inspect(ext_out.as_slice()).unwrap().page_count == 2, "cli smoke extract_pages_maybe_pw");
+
+    let wm_out = transform.add_watermark(showcase.as_slice(), Option.None, "CONFIDENTIAL", 48.0, 0.5, 0.5, 0.5, 0.25, 45.0).unwrap();
+    let wm_txt = pdf.extract_all_text(wm_out.as_slice()).unwrap();
+    debug.assert(!wm_txt.is_empty(), "cli smoke watermarked text non-empty");
+    let flat_out = transform.flatten_annotations(wm_out.as_slice(), Option.None).unwrap();
+    debug.assert(annot.read_annotations(flat_out.as_slice()).unwrap().is_empty(), "cli smoke flatten removes annots");
+    debug.assert(form.read_form_fields(flat_out.as_slice()).unwrap().is_empty(), "cli smoke flatten removes form fields");
+
+    let hf_cfg = transform.HeaderFooterConfig.{
+        header_left: string.String.new(),
+        header_center: string.String.from_str("Clef Header"),
+        header_right: string.String.new(),
+        footer_left: string.String.new(),
+        footer_center: string.String.from_str("Page {page}/{pages}"),
+        footer_right: string.String.new(),
+        font_size: 10.0,
+        margin_pt: 24.0,
+        r: 0.3,
+        g: 0.3,
+        b: 0.3,
+    };
+    let hf_out = transform.add_header_footer(showcase.as_slice(), &hf_cfg).unwrap();
+    let hf_txt = pdf.extract_all_text(hf_out.as_slice()).unwrap();
+    debug.assert(!hf_txt.is_empty(), "cli smoke header-footer text non-empty");
+    let upd_out = annot.update_annotation(
+        showcase.as_slice(),
+        0,
+        0,
+        "https://clef-pdf.example",
+        Option.Some((0.1, 0.2, 0.3)),
+    ).unwrap();
+    debug.assert(annot.read_annotations(upd_out.as_slice()).unwrap().len() == 4, "cli smoke update_annotation");
+
+    // M13 CLI helpers & attachment/optimize smoke
+    debug.assert(basename_of("/tmp/dir/hello.JSON").as_str().eq("hello.JSON"), "cli basename_of");
+    debug.assert(mime_for_filename("hello.JSON").eq("application/json"), "cli mime json");
+    debug.assert(mime_for_filename("photo.JPEG").eq("image/jpeg"), "cli mime jpeg");
+    debug.assert(mime_for_filename("raw.bin").eq("application/octet-stream"), "cli mime fallback");
+
+    let att_pdf = attach.add_attachment(showcase.as_slice(), "info.json", "application/json", "Meta JSON", mem.str_bytes("{\"ok\":true}")).unwrap();
+    let att_list = attach.read_attachments(att_pdf.as_slice()).unwrap();
+    debug.assert(att_list.len() == 1 && att_list[0].name.as_str().eq("info.json"), "cli smoke attach/read");
+
+    let mut sess_att = abi.Session.new();
+    let aid = sess_att.doc_open(att_pdf.as_slice());
+    let clat = sess_att.doc_attachments_bin(aid).unwrap();
+    debug.assert(dl.read_u32_le(clat.as_slice(), 0) == 0x54414C43 && dl.read_u32_le(clat.as_slice(), 8) == 1, "cli smoke CLAT");
+    sess_att.doc_close(aid);
+
+    let (opt_pdf, opt_stats) = optimize.optimize_pdf(att_pdf.as_slice()).unwrap();
+    debug.assert(opt_stats.objects_after > 0 && attach.read_attachments(opt_pdf.as_slice()).unwrap().len() == 1, "cli smoke optimize");
+
+    // M14 PageLabels & Markup/Stamp smoke
+    let pl_ranges: [labels.PageLabelRange; 2] = [
+        pdf.page_label_range(0, labels.style_from_code(3).unwrap(), "", 1),
+        pdf.page_label_range(1, labels.style_from_code(1).unwrap(), "P-", 10),
+    ];
+    let lbl_pdf = labels.set_page_labels(showcase.as_slice(), &pl_ranges).unwrap();
+    let got_lbls = labels.read_page_labels(lbl_pdf.as_slice()).unwrap();
+    let res_lbls = labels.resolve_page_labels(got_lbls.as_slice(), 2);
+    debug.assert(got_lbls.len() == 2 && res_lbls[0].as_str().eq("i") && res_lbls[1].as_str().eq("P-10"), "cli smoke page labels");
+
+    let m14_annots: [annot.Annotation; 3] = [
+        annot.underline(0, pdf.rect(50.0, 500.0, 200.0, 520.0), "UL"),
+        annot.strike_out(0, pdf.rect(50.0, 460.0, 200.0, 480.0), "SO"),
+        annot.stamp(0, pdf.rect(50.0, 380.0, 180.0, 430.0), "CONFIDENTIAL"),
+    ];
+    let m14_pdf = annot.add_annotations(lbl_pdf.as_slice(), &m14_annots).unwrap();
+    let m14_got = annot.read_annotations(m14_pdf.as_slice()).unwrap();
+    debug.assert(m14_got.len() == 7, "cli smoke M14 markup/stamp annots");
+
+    // M15 resize, nup & bates smoke
+    let rsz_pdf = transform.resize_pages(showcase.as_slice(), Option.None, 595.0, 842.0, false).unwrap();
+    let rsz_dl = eval.build_display_list_from_bytes(rsz_pdf.as_slice(), 0).unwrap();
+    let rsz_w = rsz_dl.crop_box.max_x - rsz_dl.crop_box.min_x;
+    let rsz_h = rsz_dl.crop_box.max_y - rsz_dl.crop_box.min_y;
+    debug.assert(rsz_w > 594.0 && rsz_w < 596.0, "cli smoke resize page_width");
+    debug.assert(rsz_h > 841.0 && rsz_h < 843.0, "cli smoke resize page_height");
+
+    let nup_pdf = transform.impose_nup(showcase.as_slice(), 2, 1, 792.0, 612.0, 18.0, true).unwrap();
+    debug.assert(pdf.inspect(nup_pdf.as_slice()).unwrap().page_count == 1, "cli smoke 2-up showcase -> 1 sheet");
+
+    let bates_cfg = transform.BatesConfig.{
+        prefix: string.String.from_str("CLF-"),
+        suffix: string.String.new(),
+        start_num: 10,
+        digits: 4,
+        position: parse_bates_position("bottom-right").unwrap(),
+        font_size: 10.0,
+        margin_pt: 24.0,
+        r: 0.2,
+        g: 0.2,
+        b: 0.2,
+    };
+    let bates_pdf = transform.add_bates_numbering(showcase.as_slice(), &bates_cfg).unwrap();
+    let bates_txt = pdf.extract_all_text(bates_pdf.as_slice()).unwrap();
+    debug.assert(!bates_txt.is_empty(), "cli smoke bates text non-empty");
+
+    // M16 delete_form_field, duplicate_page, list_images, extract_image_png smoke
+    let del_form_pdf = form.delete_form_field(showcase.as_slice(), "notes").unwrap();
+    let rem_fields = form.read_form_fields(del_form_pdf.as_slice()).unwrap();
+    let mut found_notes = false;
+    for f in &rem_fields {
+        if f.name.as_str().eq("notes") {
+            found_notes = true;
+        }
+    }
+    debug.assert(rem_fields.len() == 3 && !found_notes, "cli smoke delete_form_field");
+
+    let dup_pdf = ops.duplicate_page(showcase.as_slice(), 0, 1).unwrap();
+    debug.assert(pdf.inspect(dup_pdf.as_slice()).unwrap().page_count == 3, "cli smoke duplicate_page");
+
+    let img_px: [u8; 12] = [255, 0, 0, 0, 255, 0, 0, 0, 255, 255, 255, 255];
+    let img_png = png.encode_rgb_png(2, 2, &img_px);
+    let mut img_db = builder.DocumentBuilder.new();
+    let _ = img_db.add_png_page(100.0, 100.0, img_png.as_slice()).unwrap();
+    let img_pdf = img_db.build();
+    let listed_imgs = extract_images.list_images(img_pdf.as_slice()).unwrap();
+    debug.assert(listed_imgs.len() == 1 && listed_imgs[0].width == 2 && listed_imgs[0].height == 2, "cli smoke list_images");
+    let ext_img_png = extract_images.extract_image_png(img_pdf.as_slice(), 0).unwrap();
+    let dec_img = png.decode_png(ext_img_png.as_slice()).unwrap();
+    debug.assert(dec_img.width == 2 && dec_img.height == 2 && dec_img.pixels[0] == 255, "cli smoke extract_image_png");
+
+    // M17 redact_text & read_struct_tree_maybe_pw smoke
+    let (red_sc, red_cnt) = redact.redact_text(showcase.as_slice(), Option.None, "ACME-2026-8842", true, 0.0, 0.0, 0.0).unwrap();
+    debug.assert(red_cnt == 1, "cli smoke redact_text count");
+    let red_txt = pdf.extract_all_text(red_sc.as_slice()).unwrap();
+    let found_secret = red_txt.contains("ACME-2026-8842");
+    debug.assert(!found_secret && !red_txt.is_empty(), "cli smoke redacted showcase text removed ACME-2026-8842");
+    let enc_sc_tree = tagged.read_struct_tree_maybe_pw(enc.as_slice(), Option.Some(mem.str_bytes("secret"))).unwrap();
+    debug.assert(enc_sc_tree.is_marked && enc_sc_tree.has_struct_tree && enc_sc_tree.elems.len() == 4, "cli smoke read_struct_tree_maybe_pw");
+
+    // M18 list_fonts, sanitize_pdf, and parse_u32_flag smoke
+    let sc_fonts = fonts_info.list_fonts(showcase.as_slice()).unwrap();
+    debug.assert(sc_fonts.len() == 4, "cli smoke list_fonts showcase");
+    let enc_fonts = fonts_info.list_fonts_maybe_pw(enc.as_slice(), Option.Some(mem.str_bytes("secret"))).unwrap();
+    debug.assert(enc_fonts.len() == 4, "cli smoke list_fonts_maybe_pw");
+    debug.assert(parse_u32_flag("63").unwrap() == 63 && parse_u32_flag("0x3F").unwrap() == 63 && parse_u32_flag("nope").is_none(), "cli smoke parse_u32_flag");
+    let (san_pdf, san_st) = sanitize.sanitize_pdf(showcase.as_slice(), 0).unwrap();
+    debug.assert(san_st.metadata_removed && san_st.annots_removed == 4 && san_st.struct_tree_removed, "cli smoke sanitize_pdf showcase stats");
+    debug.assert(annot.read_annotations(san_pdf.as_slice()).unwrap().is_empty(), "cli smoke sanitize removed link annot");
+    debug.assert(form.read_form_fields(san_pdf.as_slice()).unwrap().len() == 4, "cli smoke sanitize kept widget form fields");
+    debug.assert(!tagged.read_struct_tree(san_pdf.as_slice()).unwrap().has_struct_tree, "cli smoke sanitize removed struct tree");
+    let (san_att_pdf, san_att_st) = sanitize.sanitize_pdf(att_pdf.as_slice(), 0).unwrap();
+    debug.assert(san_att_st.attachments_removed && attach.read_attachments(san_att_pdf.as_slice()).unwrap().is_empty(), "cli smoke sanitize removed attachments");
+
+    // M19 security, background, poster, and parse_hex_rgb smoke
+    let (hr, hg, hb) = parse_hex_rgb("#FF8000").unwrap();
+    debug.assert(hr > 0.99 && hg > 0.49 && hg < 0.51 && hb < 0.01, "cli smoke parse_hex_rgb #FF8000");
+    let (hr2, hg2, hb2) = parse_hex_rgb("00ff80").unwrap();
+    debug.assert(hr2 < 0.01 && hg2 > 0.99 && hb2 > 0.49 && hb2 < 0.51, "cli smoke parse_hex_rgb 00ff80");
+    debug.assert(parse_hex_rgb("GGGGGG").is_none() && parse_hex_rgb("#12345").is_none(), "cli smoke parse_hex_rgb invalid");
+
+    let sc_sec = security_info.inspect_security(showcase.as_slice()).unwrap();
+    debug.assert((sc_sec.doc_flags & security_info.DOC_FLAG_ACROFORM) != 0 && (sc_sec.doc_flags & security_info.DOC_FLAG_ENCRYPTED) == 0, "cli smoke inspect_security showcase");
+    let enc_sec = security_info.inspect_security_maybe_pw(enc256.as_slice(), Option.Some(mem.str_bytes("pw256"))).unwrap();
+    debug.assert((enc_sec.doc_flags & security_info.DOC_FLAG_ENCRYPTED) != 0 && enc_sec.encrypt_r == 6 && enc_sec.key_bits == 256, "cli smoke inspect_security aes256");
+
+    let bg_pdf = transform.add_page_background(showcase.as_slice(), -1, 0.95, 0.95, 0.90, 0.8).unwrap();
+    debug.assert(pdf.inspect(bg_pdf.as_slice()).unwrap().page_count == 2, "cli smoke add_page_background");
+    let poster_pdf = transform.poster_tile_pages(showcase.as_slice(), 2, 2, 10.0, true).unwrap();
+    debug.assert(pdf.inspect(poster_pdf.as_slice()).unwrap().page_count == 8, "cli smoke poster_tile_pages 2x2 on 2 pages -> 8");
+
+    // M20 page boxes, auto-crop, and booklet smoke
+    let sc_boxes = page_boxes.read_page_boxes(showcase.as_slice()).unwrap();
+    debug.assert(sc_boxes.len() == 2 && sc_boxes[0].media_box.urx > 611.0 && sc_boxes[0].media_box.ury > 791.0, "cli smoke read_page_boxes showcase");
+    let ac_pdf = transform.auto_crop_pages(showcase.as_slice(), -1, 12.0, 0).unwrap();
+    let ac_boxes = page_boxes.read_page_boxes(ac_pdf.as_slice()).unwrap();
+    debug.assert(ac_boxes.len() == 2 && (ac_boxes[0].present_flags & page_boxes.BOX_FLAG_CROP) != 0, "cli smoke auto_crop sets CropBox");
+    debug.assert(ac_boxes[0].crop_box.urx < ac_boxes[0].media_box.urx, "cli smoke auto_crop shrinks CropBox");
+    let bk_pdf = transform.impose_booklet(showcase.as_slice(), 792.0, 612.0, 12.0, transform.BOOKLET_DRAW_FOLD_LINE).unwrap();
+    debug.assert(pdf.inspect(bk_pdf.as_slice()).unwrap().page_count == 2, "cli smoke impose_booklet 2 pages -> 4 -> 2 sheets");
+
+    // M21 form data export/import and grayscale smoke
+    debug.assert(detect_import_form_format("data.json", "  {\"a\": \"1\"}") == form_data.FORM_DATA_JSON, "cli smoke detect json");
+    debug.assert(detect_import_form_format("data.txt", "  <xfdf><fields/></xfdf>") == form_data.FORM_DATA_XFDF, "cli smoke detect xfdf");
+    let sc_json = form_data.export_form_data_json(showcase.as_slice()).unwrap();
+    let sc_xfdf = form_data.export_form_data_xfdf(showcase.as_slice()).unwrap();
+    debug.assert(form_data.parse_form_data_json(sc_json.as_str()).unwrap().len() == 4, "cli smoke parse_form_data_json");
+    debug.assert(form_data.parse_form_data_xfdf(sc_xfdf.as_str()).unwrap().len() == 4, "cli smoke parse_form_data_xfdf");
+    let imp_pdf = form_data.import_form_data(showcase.as_slice(), form_data.FORM_DATA_JSON, "{\"notes\": \"SmokeUpdated\"}").unwrap();
+    let imp_flds = form.read_form_fields(imp_pdf.as_slice()).unwrap();
+    let mut notes_updated = false;
+    for f in &imp_flds {
+        if f.name.as_str().eq("notes") && f.value.as_str().eq("SmokeUpdated") {
+            notes_updated = true;
+        }
+    }
+    debug.assert(imp_flds.len() == 4 && notes_updated, "cli smoke import_form_data");
+    let gray_sc = pdf_grayscale.convert_grayscale(showcase.as_slice(), -1, pdf_grayscale.GRAYSCALE_ALL).unwrap();
+    let gray_rgba = pdf.render_page_rgba(gray_sc.as_slice(), 0, 0.25).unwrap();
+    let go = (14 * (gray_rgba.width as usize) + 18) * 4;
+    debug.assert(gray_rgba.rgba[go] == gray_rgba.rgba[go + 1] && gray_rgba.rgba[go + 1] == gray_rgba.rgba[go + 2], "cli smoke grayscale banner neutral gray");
+}

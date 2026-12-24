@@ -1,0 +1,1304 @@
+// High-level PDF 1.7 DocumentBuilder and two-document merger.
+
+import chars;
+import content.stream;
+import cos.doc;
+import cos.types;
+import cos.writer;
+import doc.annot;
+import doc.form;
+import doc.image;
+import doc.ocg;
+import doc.ops;
+import doc.tagged;
+import error;
+import flate.deflate;
+import std.debug;
+import std.idx;
+import std.map;
+import std.mem;
+import std.string;
+import std.vec;
+import text.embed_font;
+
+pub enum StandardFont {
+    Helvetica,
+    HelveticaBold,
+    TimesRoman,
+    Courier,
+}
+
+impl Copy for StandardFont {}
+
+impl StandardFont {
+    pub fn base_name(&self) -> &str {
+        return match *self {
+            StandardFont.Helvetica => "Helvetica",
+            StandardFont.HelveticaBold => "Helvetica-Bold",
+            StandardFont.TimesRoman => "Times-Roman",
+            StandardFont.Courier => "Courier",
+        };
+    }
+
+    pub fn resource_name(&self) -> &str {
+        return match *self {
+            StandardFont.Helvetica => "F1",
+            StandardFont.HelveticaBold => "F2",
+            StandardFont.TimesRoman => "F3",
+            StandardFont.Courier => "F4",
+        };
+    }
+}
+
+struct FontTextRun {
+    font_idx: usize,
+    x: f64,
+    y: f64,
+    size: f64,
+    rgb: Option<(f64, f64, f64)>,
+    text: string.String,
+}
+
+struct PageSpec {
+    width: f64,
+    height: f64,
+    raw_content: vec.Vec<u8>,
+    image_idx: Option<usize>,
+    font_runs: vec.Vec<FontTextRun>,
+}
+
+pub struct DocumentBuilder {
+    title: Option<string.String>,
+    author: Option<string.String>,
+    creator: Option<string.String>,
+    pages: vec.Vec<PageSpec>,
+    images: vec.Vec<image.EmbeddedImage>,
+    outlines: vec.Vec<ops.OutlineItem>,
+    fonts: vec.Vec<embed_font.EmbeddedFont>,
+    subset_fonts: bool,
+    annots: vec.Vec<annot.Annotation>,
+    form_fields: vec.Vec<form.FormField>,
+    ocgs: vec.Vec<ocg.OcGroup>,
+    struct_tree: Option<tagged.StructTree>,
+}
+
+fn map_color_space(components: u8) -> image.PdfColorSpace {
+    if components == 1 {
+        return image.PdfColorSpace.DeviceGray;
+    }
+    if components == 4 {
+        return image.PdfColorSpace.DeviceCMYK;
+    }
+    return image.PdfColorSpace.DeviceRGB;
+}
+
+fn add_standard_font(
+    store: &mut types.CosStore,
+    objs: &mut vec.Vec<writer.IndirectObj>,
+    obj_num: u32,
+    font: StandardFont,
+) -> types.ObjRef {
+    let mut dict = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut dict, "Type", store.add_name("Font"));
+    types.entries_set(&mut dict, "Subtype", store.add_name("Type1"));
+    types.entries_set(&mut dict, "BaseFont", store.add_name(font.base_name()));
+    let id = store.add_dict(dict);
+    let r = types.ObjRef.{ num: obj_num, gen: 0 };
+    objs.push(writer.IndirectObj.{ obj_ref: r, id: id });
+    return r;
+}
+
+fn collect_utf8_codepoints(s: &str, out: &mut vec.Vec<u32>) {
+    let bytes = mem.str_bytes(s);
+    let n = bytes.len();
+    let mut i: usize = 0;
+    while i < n {
+        let b0 = bytes[i];
+        let mut cp: u32 = 0xFFFD;
+        if b0 < 0x80 {
+            cp = b0 as u32;
+            i = i + 1;
+        } else if (b0 & 0xE0) == 0xC0 && i + 1 < n && (bytes[i + 1] & 0xC0) == 0x80 {
+            cp = (((b0 & 0x1F) as u32) << 6) | ((bytes[i + 1] & 0x3F) as u32);
+            i = i + 2;
+        } else if (b0 & 0xF0) == 0xE0
+            && i + 2 < n
+            && (bytes[i + 1] & 0xC0) == 0x80
+            && (bytes[i + 2] & 0xC0) == 0x80 {
+            cp = (((b0 & 0x0F) as u32) << 12)
+                | (((bytes[i + 1] & 0x3F) as u32) << 6)
+                | ((bytes[i + 2] & 0x3F) as u32);
+            i = i + 3;
+        } else if (b0 & 0xF8) == 0xF0
+            && i + 3 < n
+            && (bytes[i + 1] & 0xC0) == 0x80
+            && (bytes[i + 2] & 0xC0) == 0x80
+            && (bytes[i + 3] & 0xC0) == 0x80 {
+            cp = (((b0 & 0x07) as u32) << 18)
+                | (((bytes[i + 1] & 0x3F) as u32) << 12)
+                | (((bytes[i + 2] & 0x3F) as u32) << 6)
+                | ((bytes[i + 3] & 0x3F) as u32);
+            i = i + 4;
+        } else {
+            i = i + 1;
+        }
+        out.push(cp);
+    }
+}
+
+fn clone_f64_vec(src: &[f64]) -> vec.Vec<f64> {
+    let mut out = vec.Vec::<f64>.with_capacity(src.len());
+    for x in src {
+        out.push(*x);
+    }
+    return out;
+}
+
+fn clone_string_vec(src: &[string.String]) -> vec.Vec<string.String> {
+    let mut out = vec.Vec::<string.String>.with_capacity(src.len());
+    for s in src {
+        out.push(string.String.from_str(s.as_str()));
+    }
+    return out;
+}
+
+fn clone_ink_strokes(src: &[vec.Vec<(f64, f64)>]) -> vec.Vec<vec.Vec<(f64, f64)>> {
+    let mut out = vec.Vec::<vec.Vec<(f64, f64)>>.with_capacity(src.len());
+    for s in src {
+        let mut pts = vec.Vec::<(f64, f64)>.with_capacity(s.len());
+        for pt in s {
+            pts.push(*pt);
+        }
+        out.push(pts);
+    }
+    return out;
+}
+
+fn clone_annot(a: &annot.Annotation) -> annot.Annotation {
+    let kind = match &a.kind {
+        annot.AnnotKind.LinkUri(u) => annot.AnnotKind.LinkUri(string.String.from_str(u.as_str())),
+        annot.AnnotKind.LinkGoTo(p) => annot.AnnotKind.LinkGoTo(*p),
+        annot.AnnotKind.TextNote => annot.AnnotKind.TextNote,
+        annot.AnnotKind.Highlight(qp) => annot.AnnotKind.Highlight(clone_f64_vec(qp.as_slice())),
+        annot.AnnotKind.FreeText => annot.AnnotKind.FreeText,
+        annot.AnnotKind.Ink => annot.AnnotKind.Ink,
+        annot.AnnotKind.Square => annot.AnnotKind.Square,
+        annot.AnnotKind.Circle => annot.AnnotKind.Circle,
+        annot.AnnotKind.Line => annot.AnnotKind.Line,
+        annot.AnnotKind.Underline(qp) => annot.AnnotKind.Underline(clone_f64_vec(qp.as_slice())),
+        annot.AnnotKind.StrikeOut(qp) => annot.AnnotKind.StrikeOut(clone_f64_vec(qp.as_slice())),
+        annot.AnnotKind.Stamp(lbl) => annot.AnnotKind.Stamp(string.String.from_str(lbl.as_str())),
+    };
+    return annot.Annotation.{
+        page_index: a.page_index,
+        rect: a.rect,
+        kind: kind,
+        contents: string.String.from_str(a.contents.as_str()),
+        color_rgb: a.color_rgb,
+        fill_color_rgb: a.fill_color_rgb,
+        border_width: a.border_width,
+        ink_strokes: clone_ink_strokes(a.ink_strokes.as_slice()),
+    };
+}
+
+fn clone_field(f: &form.FormField) -> form.FormField {
+    let kind = match &f.kind {
+        form.FieldKind.Text => form.FieldKind.Text,
+        form.FieldKind.Checkbox => form.FieldKind.Checkbox,
+        form.FieldKind.Choice(opts) => form.FieldKind.Choice(clone_string_vec(opts.as_slice())),
+    };
+    return form.FormField.{
+        name: string.String.from_str(f.name.as_str()),
+        page_index: f.page_index,
+        rect: f.rect,
+        kind: kind,
+        value: string.String.from_str(f.value.as_str()),
+        default_value: string.String.from_str(f.default_value.as_str()),
+        flags: f.flags,
+        font_size: f.font_size,
+    };
+}
+
+impl DocumentBuilder {
+    pub fn new() -> DocumentBuilder {
+        return DocumentBuilder.{
+            title: Option.None,
+            author: Option.None,
+            creator: Option.None,
+            pages: vec.Vec::<PageSpec>.new(),
+            images: vec.Vec::<image.EmbeddedImage>.new(),
+            outlines: vec.Vec::<ops.OutlineItem>.new(),
+            fonts: vec.Vec::<embed_font.EmbeddedFont>.new(),
+            subset_fonts: true,
+            annots: vec.Vec::<annot.Annotation>.new(),
+            form_fields: vec.Vec::<form.FormField>.new(),
+            ocgs: vec.Vec::<ocg.OcGroup>.new(),
+            struct_tree: Option.None,
+        };
+    }
+
+    pub fn set_title(&mut self, s: &str) {
+        self.title = Option.Some(string.String.from_str(s));
+    }
+
+    pub fn set_author(&mut self, s: &str) {
+        self.author = Option.Some(string.String.from_str(s));
+    }
+
+    pub fn set_creator(&mut self, s: &str) {
+        self.creator = Option.Some(string.String.from_str(s));
+    }
+
+    pub fn set_subset_fonts(&mut self, enable: bool) {
+        self.subset_fonts = enable;
+    }
+
+    pub fn add_font(&mut self, sfnt_bytes: &[u8]) -> Result<usize, error.PdfError> {
+        let ef = embed_font.load_font(sfnt_bytes)?;
+        let fidx = self.fonts.len();
+        self.fonts.push(ef);
+        return Result.Ok(fidx);
+    }
+
+    pub fn add_font_text(
+        &mut self,
+        page_index: usize,
+        font_idx: usize,
+        x: f64,
+        y: f64,
+        size: f64,
+        text: &str,
+    ) -> Result<(), error.PdfError> {
+        if page_index >= self.pages.len() || font_idx >= self.fonts.len() {
+            return Result.Err(error.PdfError.ObjectNotFound);
+        }
+        self.pages[page_index].font_runs.push(
+            FontTextRun.{
+                font_idx: font_idx,
+                x: x,
+                y: y,
+                size: size,
+                rgb: Option.None,
+                text: string.String.from_str(text),
+            },
+        );
+        return Result.Ok(());
+    }
+
+    pub fn add_font_text_rgb(
+        &mut self,
+        page_index: usize,
+        font_idx: usize,
+        x: f64,
+        y: f64,
+        size: f64,
+        r: f64,
+        g: f64,
+        b: f64,
+        text: &str,
+    ) -> Result<(), error.PdfError> {
+        if page_index >= self.pages.len() || font_idx >= self.fonts.len() {
+            return Result.Err(error.PdfError.ObjectNotFound);
+        }
+        self.pages[page_index].font_runs.push(
+            FontTextRun.{
+                font_idx: font_idx,
+                x: x,
+                y: y,
+                size: size,
+                rgb: Option.Some((r, g, b)),
+                text: string.String.from_str(text),
+            },
+        );
+        return Result.Ok(());
+    }
+
+    pub fn add_annotation(&mut self, a: annot.Annotation) {
+        self.annots.push(a);
+    }
+
+    pub fn add_form_field(&mut self, f: form.FormField) {
+        self.form_fields.push(f);
+    }
+
+    pub fn add_ocg(&mut self, group: ocg.OcGroup) -> usize {
+        let idx = self.ocgs.len();
+        self.ocgs.push(group);
+        return idx;
+    }
+
+    pub fn set_struct_tree(&mut self, tree: tagged.StructTree) {
+        self.struct_tree = Option.Some(tree);
+    }
+
+    pub fn add_outline(&mut self, title: &str, page_index: usize) {
+        self.outlines.push(
+            ops.OutlineItem.{
+                title: string.String.from_str(title),
+                page_index: page_index,
+                level: 0,
+            },
+        );
+    }
+
+    pub fn add_page(&mut self, width: f64, height: f64, content: &[u8]) -> usize {
+        let idx = self.pages.len();
+        self.pages.push(
+            PageSpec.{
+                width: width,
+                height: height,
+                raw_content: vec.Vec.from_slice(content),
+                image_idx: Option.None,
+                font_runs: vec.Vec::<FontTextRun>.new(),
+            },
+        );
+        return idx;
+    }
+
+    fn add_embedded_image_page(&mut self, width_pt: f64, height_pt: f64, emb: image.EmbeddedImage) -> usize {
+        let img_idx = self.images.len();
+        self.images.push(emb);
+
+        let mut content = vec.Vec::<u8>.new();
+        content.extend_from_slice(mem.str_bytes("q "));
+        writer.write_pdf_real(width_pt, &mut content);
+        content.extend_from_slice(mem.str_bytes(" 0 0 "));
+        writer.write_pdf_real(height_pt, &mut content);
+        content.extend_from_slice(mem.str_bytes(" 0 0 cm /Im1 Do Q\n"));
+
+        let page_idx = self.pages.len();
+        self.pages.push(
+            PageSpec.{
+                width: width_pt,
+                height: height_pt,
+                raw_content: content,
+                image_idx: Option.Some(img_idx),
+                font_runs: vec.Vec::<FontTextRun>.new(),
+            },
+        );
+        return page_idx;
+    }
+
+    pub fn add_jpeg_page(
+        &mut self,
+        width_pt: f64,
+        height_pt: f64,
+        img_w: u16,
+        img_h: u16,
+        components: u8,
+        bpc: u8,
+        jpeg_bytes: &[u8],
+    ) -> usize {
+        let emb = image.EmbeddedImage.{
+            width: img_w as u32,
+            height: img_h as u32,
+            bits_per_component: bpc,
+            color_space: map_color_space(components),
+            is_jpeg: true,
+            is_jpx: false,
+            decode_invert: false,
+            data: vec.Vec.from_slice(jpeg_bytes),
+            smask_data: vec.Vec::<u8>.new(),
+        };
+        return self.add_embedded_image_page(width_pt, height_pt, emb);
+    }
+
+    pub fn add_jpeg_from_bytes(
+        &mut self,
+        width_pt: f64,
+        height_pt: f64,
+        jpeg_bytes: &[u8],
+    ) -> Result<usize, error.PdfError> {
+        let emb = image.from_jpeg(jpeg_bytes)?;
+        return Result.Ok(self.add_embedded_image_page(width_pt, height_pt, emb));
+    }
+
+    pub fn add_jpx_page(
+        &mut self,
+        width_pt: f64,
+        height_pt: f64,
+        jpx_bytes: &[u8],
+    ) -> Result<usize, error.PdfError> {
+        let emb = image.from_jpx(jpx_bytes)?;
+        return Result.Ok(self.add_embedded_image_page(width_pt, height_pt, emb));
+    }
+
+    pub fn add_png_page(
+        &mut self,
+        width_pt: f64,
+        height_pt: f64,
+        png_bytes: &[u8],
+    ) -> Result<usize, error.PdfError> {
+        let emb = image.from_png(png_bytes)?;
+        return Result.Ok(self.add_embedded_image_page(width_pt, height_pt, emb));
+    }
+
+    pub fn build(&self) -> vec.Vec<u8> {
+        let mut store = types.CosStore.new();
+        let mut objs = vec.Vec::<writer.IndirectObj>.new();
+
+        let cat_ref = types.ObjRef.{ num: 1, gen: 0 };
+        let pages_ref = types.ObjRef.{ num: 2, gen: 0 };
+
+        // 1: Catalog
+        let mut cat_dict = vec.Vec::<types.DictEntry>.new();
+        types.entries_set(&mut cat_dict, "Type", store.add_name("Catalog"));
+        types.entries_set(&mut cat_dict, "Pages", store.add_ref(pages_ref));
+        objs.push(writer.IndirectObj.{ obj_ref: cat_ref, id: store.add_dict(cat_dict) });
+
+        // 2: Pages (placeholder id updated after collecting page refs)
+        objs.push(writer.IndirectObj.{ obj_ref: pages_ref, id: store.add_null() });
+
+        // 3..6: Shared standard Type1 fonts
+        let f1_ref = add_standard_font(&mut store, &mut objs, 3, StandardFont.Helvetica);
+        let f2_ref = add_standard_font(&mut store, &mut objs, 4, StandardFont.HelveticaBold);
+        let f3_ref = add_standard_font(&mut store, &mut objs, 5, StandardFont.TimesRoman);
+        let f4_ref = add_standard_font(&mut store, &mut objs, 6, StandardFont.Courier);
+
+        let mut next_num: u32 = 7;
+
+        // Embedded TrueType / OpenType Type0 fonts (subsetted when enabled and text runs exist).
+        let mut ef_refs = vec.Vec::<types.ObjRef>.with_capacity(self.fonts.len());
+        let mut active_fonts = vec.Vec::<embed_font.EmbeddedFont>.with_capacity(self.fonts.len());
+        for fi in 0..self.fonts.len() {
+            let mut used_cps = vec.Vec::<u32>.new();
+            for page in &self.pages {
+                for run in &page.font_runs {
+                    if run.font_idx == fi {
+                        collect_utf8_codepoints(run.text.as_str(), &mut used_cps);
+                    }
+                }
+            }
+
+            let mut active_opt: Option<embed_font.SubsetEmbeddedFont> = Option.None;
+            if self.subset_fonts && !used_cps.is_empty() {
+                match embed_font.subset_embedded_font(&self.fonts[fi], used_cps.as_slice()) {
+                    Result.Ok(sub) => {
+                        active_opt = Option.Some(sub);
+                    }
+                    Result.Err(_) => {}
+                }
+            }
+
+            let (active_ef, active_tag) = match active_opt {
+                Option.Some(embed_font.SubsetEmbeddedFont.{ ef, subset_tag }) => (ef, subset_tag),
+                Option.None => (embed_font.load_font(self.fonts[fi].raw_font.as_slice()).unwrap(), string.String.new()),
+            };
+            let ef_ref = embed_font.write_type0_font_with_tag(
+                &mut store,
+                &mut objs,
+                &mut next_num,
+                &active_ef,
+                used_cps.as_slice(),
+                active_tag.as_str(),
+            );
+            ef_refs.push(ef_ref);
+            active_fonts.push(active_ef);
+        }
+
+        let mut kids = vec.Vec::<idx.Id<types.ObjSlot>>.with_capacity(self.pages.len());
+        let mut page_refs = vec.Vec::<types.ObjRef>.with_capacity(self.pages.len());
+        let mut page_ids = vec.Vec::<idx.Id<types.ObjSlot>>.with_capacity(self.pages.len());
+
+        for page in &self.pages {
+            let mut img_ref: Option<types.ObjRef> = Option.None;
+            match page.image_idx {
+                Option.Some(img_i) => {
+                    let iref = image.write_image_xobject(&mut store, &mut objs, &mut next_num, &self.images[img_i]);
+                    img_ref = Option.Some(iref);
+                }
+                Option.None => {}
+            }
+
+            let mut raw_stream = vec.Vec.from_slice(page.raw_content.as_slice());
+            if !page.font_runs.is_empty() {
+                let mut cb = stream.ContentBuilder.new();
+                for run in &page.font_runs {
+                    cb.begin_text();
+                    match run.rgb {
+                        Option.Some(c) => {
+                            cb.set_fill_rgb(c.0, c.1, c.2);
+                        }
+                        Option.None => {}
+                    }
+                    let ef_num = run.font_idx + 1;
+                    let ef_name = f"EF{ef_num}";
+                    cb.set_font(ef_name.as_str(), run.size);
+                    cb.text_move(run.x, run.y);
+                    let encoded_gids = embed_font.encode_text_utf8(&active_fonts[run.font_idx], run.text.as_str());
+                    cb.show_hex_bytes(encoded_gids.as_slice());
+                    cb.end_text();
+                }
+                let extra = cb.finish();
+                if !raw_stream.is_empty() && raw_stream[raw_stream.len() - 1] != chars.LF {
+                    raw_stream.push(chars.LF);
+                }
+                raw_stream.extend_from_slice(extra.as_slice());
+            }
+            let compressed_stream = deflate.zlib_compress(raw_stream.as_slice());
+
+            let contents_ref = types.ObjRef.{ num: next_num, gen: 0 };
+            next_num = next_num + 1;
+            let mut st_dict = vec.Vec::<types.DictEntry>.new();
+            types.entries_set(&mut st_dict, "Filter", store.add_name("FlateDecode"));
+            let st_id = store.add_stream(st_dict, compressed_stream);
+            objs.push(writer.IndirectObj.{ obj_ref: contents_ref, id: st_id });
+
+            let mut font_map = vec.Vec::<types.DictEntry>.new();
+            types.entries_set(&mut font_map, StandardFont.Helvetica.resource_name(), store.add_ref(f1_ref));
+            types.entries_set(&mut font_map, StandardFont.HelveticaBold.resource_name(), store.add_ref(f2_ref));
+            types.entries_set(&mut font_map, StandardFont.TimesRoman.resource_name(), store.add_ref(f3_ref));
+            types.entries_set(&mut font_map, StandardFont.Courier.resource_name(), store.add_ref(f4_ref));
+            for fi in 0..ef_refs.len() {
+                let ef_num = fi + 1;
+                let ef_name = f"EF{ef_num}";
+                types.entries_set(&mut font_map, ef_name.as_str(), store.add_ref(ef_refs[fi]));
+            }
+
+            let mut resources = vec.Vec::<types.DictEntry>.new();
+            types.entries_set(&mut resources, "Font", store.add_dict(font_map));
+            match img_ref {
+                Option.Some(iref) => {
+                    let mut xobjs = vec.Vec::<types.DictEntry>.new();
+                    types.entries_set(&mut xobjs, "Im1", store.add_ref(iref));
+                    types.entries_set(&mut resources, "XObject", store.add_dict(xobjs));
+                }
+                Option.None => {}
+            }
+
+            let mbox = vec.Vec.from_slice(&[store.add_int(0), store.add_int(0), store.add_real(page.width), store.add_real(page.height)]);
+
+            let mut page_dict = vec.Vec::<types.DictEntry>.new();
+            types.entries_set(&mut page_dict, "Type", store.add_name("Page"));
+            types.entries_set(&mut page_dict, "Parent", store.add_ref(pages_ref));
+            types.entries_set(&mut page_dict, "MediaBox", store.add_array(mbox));
+            types.entries_set(&mut page_dict, "Resources", store.add_dict(resources));
+            types.entries_set(&mut page_dict, "Contents", store.add_ref(contents_ref));
+
+            let page_dict_id = store.add_dict(page_dict);
+            let page_ref = types.ObjRef.{ num: next_num, gen: 0 };
+            next_num = next_num + 1;
+            objs.push(writer.IndirectObj.{ obj_ref: page_ref, id: page_dict_id });
+            kids.push(store.add_ref(page_ref));
+            page_refs.push(page_ref);
+            page_ids.push(page_dict_id);
+        }
+
+        let mut pages_dict = vec.Vec::<types.DictEntry>.new();
+        types.entries_set(&mut pages_dict, "Type", store.add_name("Pages"));
+        types.entries_set(&mut pages_dict, "Kids", store.add_array(kids));
+        types.entries_set(&mut pages_dict, "Count", store.add_int(self.pages.len() as% i64));
+        objs[1].id = store.add_dict(pages_dict);
+
+        match ops.write_outlines_to_store(
+            &mut store,
+            &mut objs,
+            &mut next_num,
+            page_refs.as_slice(),
+            self.outlines.as_slice(),
+        ) {
+            Option.Some(outlines_ref) => {
+                let outlines_ref_id = store.add_ref(outlines_ref);
+                match store.get_mut(objs[0].id) {
+                    types.CosObj.Dict(entries) => {
+                        types.entries_set(entries, "Outlines", outlines_ref_id);
+                    }
+                    _ => {}
+                }
+            }
+            Option.None => {}
+        }
+
+        if !self.annots.is_empty() {
+            let mut valid_annots = vec.Vec::<annot.Annotation>.new();
+            for a in &self.annots {
+                let mut ok = a.page_index < page_refs.len();
+                if ok {
+                    match &a.kind {
+                        annot.AnnotKind.LinkGoTo(target) => {
+                            if *target >= page_refs.len() {
+                                ok = false;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                if ok {
+                    valid_annots.push(clone_annot(a));
+                }
+            }
+            let _ = annot.write_annotations_to_store(
+                &mut store,
+                &mut objs,
+                &mut next_num,
+                page_refs.as_slice(),
+                page_ids.as_slice(),
+                valid_annots.as_slice(),
+            );
+        }
+
+        if !self.form_fields.is_empty() {
+            let mut valid_fields = vec.Vec::<form.FormField>.new();
+            for ff in &self.form_fields {
+                if ff.page_index < page_refs.len() {
+                    valid_fields.push(clone_field(ff));
+                }
+            }
+            let cat_dict_id = objs[0].id;
+            let _ = form.write_acroform_to_store(
+                &mut store,
+                &mut objs,
+                &mut next_num,
+                cat_dict_id,
+                page_refs.as_slice(),
+                page_ids.as_slice(),
+                valid_fields.as_slice(),
+            );
+        }
+
+        let cat_dict_id_out = objs[0].id;
+        if !self.ocgs.is_empty() {
+            let _ = ocg.write_ocgs_to_store(
+                &mut store,
+                &mut objs,
+                &mut next_num,
+                cat_dict_id_out,
+                page_ids.as_slice(),
+                self.ocgs.as_slice(),
+            );
+        }
+
+        match &self.struct_tree {
+            Option.Some(st) => {
+                tagged.write_struct_tree_to_store(
+                    &mut store,
+                    &mut objs,
+                    &mut next_num,
+                    cat_dict_id_out,
+                    page_refs.as_slice(),
+                    st,
+                );
+            }
+            Option.None => {}
+        }
+
+        let mut info_entries = vec.Vec::<types.DictEntry>.new();
+        match &self.title {
+            Option.Some(s) => {
+                types.entries_set(&mut info_entries, "Title", store.add_str_vec(ops.encode_pdf_text_string(s.as_str())));
+            }
+            Option.None => {}
+        }
+        match &self.author {
+            Option.Some(s) => {
+                types.entries_set(&mut info_entries, "Author", store.add_str_vec(ops.encode_pdf_text_string(s.as_str())));
+            }
+            Option.None => {}
+        }
+        match &self.creator {
+            Option.Some(s) => {
+                types.entries_set(&mut info_entries, "Creator", store.add_str_vec(ops.encode_pdf_text_string(s.as_str())));
+            }
+            Option.None => {}
+        }
+
+        let mut info_ref: Option<types.ObjRef> = Option.None;
+        if info_entries.len() > 0 {
+            let iref = types.ObjRef.{ num: next_num, gen: 0 };
+            objs.push(writer.IndirectObj.{ obj_ref: iref, id: store.add_dict(info_entries) });
+            info_ref = Option.Some(iref);
+        }
+
+        return writer.write_pdf(&store, objs.as_slice(), cat_ref, info_ref);
+    }
+}
+
+struct CollectedPage {
+    page_num: u32,
+    inherited_resources: Option<idx.Id<types.ObjSlot>>,
+    inherited_mediabox: Option<idx.Id<types.ObjSlot>>,
+}
+
+rec fn collect_pages(
+    src: &mut doc.PdfDocument,
+    node_ref: types.ObjRef,
+    inh_res: Option<idx.Id<types.ObjSlot>>,
+    inh_mbox: Option<idx.Id<types.ObjSlot>>,
+    visited: &mut map.HashMap<u32, bool>,
+    out: &mut vec.Vec<CollectedPage>,
+    depth: u32,
+) -> Result<(), error.PdfError> {
+    if depth > 128 || visited.contains_key(&node_ref.num) {
+        return Result.Ok(());
+    }
+    let _ = visited.insert(node_ref.num, true);
+
+    let Result.Ok(node_id) = src.get_object(node_ref.num) else {
+        return Result.Ok(());
+    };
+    let mut is_page = false;
+    if doc.is_page_leaf(&src.store, node_id) {
+        is_page = true;
+    }
+    if is_page {
+        out.push(
+            CollectedPage.{
+                page_num: node_ref.num,
+                inherited_resources: inh_res,
+                inherited_mediabox: inh_mbox,
+            },
+        );
+        return Result.Ok(());
+    }
+
+    let next_res = match src.store.dict_get(node_id, "Resources") {
+        Option.Some(r_id) => Option.Some(r_id),
+        Option.None => inh_res,
+    };
+    let next_mbox = match src.store.dict_get(node_id, "MediaBox") {
+        Option.Some(m_id) => Option.Some(m_id),
+        Option.None => inh_mbox,
+    };
+
+    let mut kids_val_id: Option<idx.Id<types.ObjSlot>> = Option.None;
+    match src.store.dict_get(node_id, "Kids") {
+        Option.Some(k_id) => {
+            match src.store.get(k_id) {
+                types.CosObj.Ref(r) => {
+                    let ref_num = r.num;
+                    let Result.Ok(resolved) = src.get_object(ref_num) else {
+                        return Result.Ok(());
+                    };
+                    kids_val_id = Option.Some(resolved);
+                }
+                _ => {
+                    kids_val_id = Option.Some(k_id);
+                }
+            }
+        }
+        Option.None => {}
+    }
+
+    let mut kid_refs = vec.Vec::<types.ObjRef>.new();
+    match kids_val_id {
+        Option.Some(k_id) => {
+            match src.store.get(k_id) {
+                types.CosObj.Array(arr) => {
+                    for item in arr {
+                        match src.store.get(*item) {
+                            types.CosObj.Ref(r) => {
+                                kid_refs.push(*r);
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        Option.None => {}
+    }
+
+    for kr in &kid_refs {
+        collect_pages(src, *kr, next_res, next_mbox, visited, out, depth + 1)?;
+    }
+    return Result.Ok(());
+}
+
+fn collect_doc_pages(src: &mut doc.PdfDocument) -> Result<vec.Vec<CollectedPage>, error.PdfError> {
+    // Runs page-tree recovery (once) if the tree is broken, so this walk sees the same pages.
+    let _ = src.page_count();
+    let mut out = vec.Vec::<CollectedPage>.new();
+    let Option.Some(root_ref) = src.trailer_ref("Root") else {
+        return Result.Ok(out);
+    };
+    let cat_id = src.get_object(root_ref.num)?;
+    let Option.Some(pages_ref) = src.store.dict_get_ref(cat_id, "Pages") else {
+        return Result.Ok(out);
+    };
+    let mut visited = map.HashMap::<u32, bool>.new();
+    collect_pages(src, pages_ref, Option.None, Option.None, &mut visited, &mut out, 0)?;
+    return Result.Ok(out);
+}
+
+fn append_doc_pages(
+    src: &mut doc.PdfDocument,
+    dst_store: &mut types.CosStore,
+    dst_objs: &mut vec.Vec<writer.IndirectObj>,
+    pages_ref: types.ObjRef,
+    next_obj_num: &mut u32,
+    merged_kids: &mut vec.Vec<idx.Id<types.ObjSlot>>,
+) -> Result<(), error.PdfError> {
+    let pages = collect_doc_pages(src)?;
+    let mut obj_map = map.HashMap::<u32, u32>.new();
+
+    // Pre-reserve destination object numbers for all pages so cross-page refs do not pull in source /Pages nodes.
+    let mut page_slots = vec.Vec::<(u32, usize)>.with_capacity(pages.len());
+    for page in &pages {
+        let old_num = page.page_num;
+        let new_num = *next_obj_num;
+        *next_obj_num = *next_obj_num + 1;
+        if !obj_map.contains_key(&old_num) {
+            let _ = obj_map.insert(old_num, new_num);
+        }
+        let slot_idx = dst_objs.len();
+        dst_objs.push(
+            writer.IndirectObj.{
+                obj_ref: types.ObjRef.{ num: new_num, gen: 0 },
+                id: dst_store.add_null(),
+            },
+        );
+        page_slots.push((new_num, slot_idx));
+    }
+
+    let parent_key = mem.str_bytes("Parent");
+    let res_key = mem.str_bytes("Resources");
+    let mbox_key = mem.str_bytes("MediaBox");
+
+    for i in 0..pages.len() {
+        let p = &pages[i];
+        let (new_page_num, slot_idx) = page_slots[i];
+        let src_page_id = src.get_object(p.page_num)?;
+
+        let entries: vec.Vec<types.DictEntry>;
+        match src.store.get(src_page_id) {
+            types.CosObj.Dict(es) => {
+                entries = types.clone_dict_entries(es.as_slice());
+            }
+            _ => {
+                return Result.Err(error.PdfError.InvalidSyntax);
+            }
+        }
+
+        let mut dst_entries = vec.Vec::<types.DictEntry>.with_capacity(entries.len() + 2);
+        let mut has_resources = false;
+        let mut has_mediabox = false;
+
+        for entry in &entries {
+            let kb = mem.str_bytes(entry.key.as_str());
+            if kb.eq(parent_key) {
+                continue;
+            }
+            if kb.eq(res_key) {
+                has_resources = true;
+            } else if kb.eq(mbox_key) {
+                has_mediabox = true;
+            }
+            let copied_val = ops.copy_obj_tree(
+                src,
+                entry.val,
+                dst_store,
+                dst_objs,
+                &mut obj_map,
+                next_obj_num,
+                0,
+            )?;
+            dst_entries.push(types.DictEntry.{
+                key: string.String.from_str(entry.key.as_str()),
+                val: copied_val,
+            });
+        }
+
+        dst_entries.push(types.DictEntry.{
+            key: string.String.from_str("Parent"),
+            val: dst_store.add_ref(pages_ref),
+        });
+
+        if !has_resources {
+            match p.inherited_resources {
+                Option.Some(inh_res_id) => {
+                    let copied_res = ops.copy_obj_tree(
+                        src,
+                        inh_res_id,
+                        dst_store,
+                        dst_objs,
+                        &mut obj_map,
+                        next_obj_num,
+                        0,
+                    )?;
+                    types.entries_set(&mut dst_entries, "Resources", copied_res);
+                }
+                Option.None => {}
+            }
+        }
+
+        if !has_mediabox {
+            match p.inherited_mediabox {
+                Option.Some(inh_mb_id) => {
+                    let copied_mb = ops.copy_obj_tree(
+                        src,
+                        inh_mb_id,
+                        dst_store,
+                        dst_objs,
+                        &mut obj_map,
+                        next_obj_num,
+                        0,
+                    )?;
+                    types.entries_set(&mut dst_entries, "MediaBox", copied_mb);
+                }
+                Option.None => {}
+            }
+        }
+
+        dst_objs[slot_idx].id = dst_store.add_dict(dst_entries);
+        merged_kids.push(dst_store.add_ref(types.ObjRef.{ num: new_page_num, gen: 0 }));
+    }
+
+    return Result.Ok(());
+}
+
+pub fn merge_two(a_bytes: &[u8], b_bytes: &[u8]) -> Result<vec.Vec<u8>, error.PdfError> {
+    let empty_pw = mem.str_bytes("");
+    let mut doc_a = doc.open_with_password(vec.Vec.from_slice(a_bytes), empty_pw)?;
+    let mut doc_b = doc.open_with_password(vec.Vec.from_slice(b_bytes), empty_pw)?;
+
+    let mut dst_store = types.CosStore.new();
+    let mut dst_objs = vec.Vec::<writer.IndirectObj>.new();
+
+    let cat_ref = types.ObjRef.{ num: 1, gen: 0 };
+    let pages_ref = types.ObjRef.{ num: 2, gen: 0 };
+
+    let mut cat_dict = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut cat_dict, "Type", dst_store.add_name("Catalog"));
+    types.entries_set(&mut cat_dict, "Pages", dst_store.add_ref(pages_ref));
+    dst_objs.push(writer.IndirectObj.{ obj_ref: cat_ref, id: dst_store.add_dict(cat_dict) });
+    dst_objs.push(writer.IndirectObj.{ obj_ref: pages_ref, id: dst_store.add_null() });
+
+    let mut next_obj_num: u32 = 3;
+    let mut merged_kids = vec.Vec::<idx.Id<types.ObjSlot>>.new();
+
+    append_doc_pages(&mut doc_a, &mut dst_store, &mut dst_objs, pages_ref, &mut next_obj_num, &mut merged_kids)?;
+    append_doc_pages(&mut doc_b, &mut dst_store, &mut dst_objs, pages_ref, &mut next_obj_num, &mut merged_kids)?;
+
+    let page_count = merged_kids.len() as% i64;
+    let mut pages_dict = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut pages_dict, "Type", dst_store.add_name("Pages"));
+    types.entries_set(&mut pages_dict, "Kids", dst_store.add_array(merged_kids));
+    types.entries_set(&mut pages_dict, "Count", dst_store.add_int(page_count));
+    dst_objs[1].id = dst_store.add_dict(pages_dict);
+
+    return Result.Ok(writer.write_pdf(&dst_store, dst_objs.as_slice(), cat_ref, Option.None));
+}
+
+fn assert_str_entry(d: &doc.PdfDocument, dict_id: idx.Id<types.ObjSlot>, key: &str, expected: &str) {
+    assert_str_bytes_entry(d, dict_id, key, mem.str_bytes(expected));
+}
+
+fn assert_str_bytes_entry(d: &doc.PdfDocument, dict_id: idx.Id<types.ObjSlot>, key: &str, expected: &[u8]) {
+    let val_id = d.store.dict_get(dict_id, key).unwrap();
+    match d.store.get(val_id) {
+        types.CosObj.Str(bytes) => {
+            debug.assert(bytes.as_slice().eq(expected), "Info string field matches");
+        }
+        _ => {
+            debug.assert(false, "expected Str entry");
+        }
+    }
+}
+
+fn decode_page_contents(d: &mut doc.PdfDocument, page_ref: types.ObjRef) -> vec.Vec<u8> {
+    let page_id = d.get_object(page_ref.num).unwrap();
+    let contents_ref = d.store.dict_get_ref(page_id, "Contents").unwrap();
+    let contents_id = d.get_object(contents_ref.num).unwrap();
+    return d.decode_stream(contents_id).unwrap();
+}
+
+test fn builder_three_pages_with_metadata() {
+    let mut b = DocumentBuilder.new();
+    b.set_title("Clef Report");
+    b.set_author("Alice");
+    b.set_creator("clef-pdf");
+
+    let c0 = mem.str_bytes("BT /F1 12 Tf 72 720 Td (Page 1) Tj ET\n");
+    let c1 = mem.str_bytes("BT /F2 14 Tf 72 720 Td (Page 2) Tj ET\n");
+    let c2 = mem.str_bytes("BT /F3 16 Tf /F4 10 Tf (Page 3) Tj ET\n");
+
+    let i0 = b.add_page(612.0, 792.0, c0);
+    let i1 = b.add_page(612.0, 792.0, c1);
+    let i2 = b.add_page(595.0, 842.0, c2);
+    debug.assert(i0 == 0 && i1 == 1 && i2 == 2, "0-based page indices");
+
+    let pdf_bytes = b.build();
+    let summary = doc.inspect(pdf_bytes.as_slice()).unwrap();
+    debug.assert(summary.version_major == 1 && summary.version_minor == 7, "PDF 1.7");
+    debug.assert(summary.page_count == 3, "page_count == 3");
+    debug.assert(!summary.encrypted && summary.has_root, "unencrypted with root");
+
+    let mut opened = doc.open(pdf_bytes).unwrap();
+    let info_ref = opened.trailer_ref("Info").unwrap();
+    let info_id = opened.get_object(info_ref.num).unwrap();
+    assert_str_entry(&opened, info_id, "Title", "Clef Report");
+    assert_str_entry(&opened, info_id, "Author", "Alice");
+    assert_str_entry(&opened, info_id, "Creator", "clef-pdf");
+
+    let root_ref = opened.trailer_ref("Root").unwrap();
+    let cat_id = opened.get_object(root_ref.num).unwrap();
+    let pages_ref = opened.store.dict_get_ref(cat_id, "Pages").unwrap();
+    let pages_id = opened.get_object(pages_ref.num).unwrap();
+    let kids_id = opened.store.dict_get(pages_id, "Kids").unwrap();
+
+    let mut kid_refs = vec.Vec::<types.ObjRef>.new();
+    match opened.store.get(kids_id) {
+        types.CosObj.Array(arr) => {
+            debug.assert(arr.len() == 3, "3 kids");
+            for item in arr {
+                match opened.store.get(*item) {
+                    types.CosObj.Ref(r) => { kid_refs.push(*r); }
+                    _ => { debug.assert(false, "expected kid Ref"); }
+                }
+            }
+        }
+        _ => { debug.assert(false, "expected Kids array"); }
+    }
+
+    debug.assert(decode_page_contents(&mut opened, kid_refs[0]).as_slice().eq(c0), "page 0 stream");
+    debug.assert(decode_page_contents(&mut opened, kid_refs[1]).as_slice().eq(c1), "page 1 stream");
+    debug.assert(decode_page_contents(&mut opened, kid_refs[2]).as_slice().eq(c2), "page 2 stream");
+
+    // Verify all 4 standard fonts are bound on page 0 Resources/Font.
+    let p0_id = opened.get_object(kid_refs[0].num).unwrap();
+    let res_id = opened.store.dict_get(p0_id, "Resources").unwrap();
+    let font_dict_id = opened.store.dict_get(res_id, "Font").unwrap();
+    let f1_ref = opened.store.dict_get_ref(font_dict_id, "F1").unwrap();
+    let f2_ref = opened.store.dict_get_ref(font_dict_id, "F2").unwrap();
+    let f3_ref = opened.store.dict_get_ref(font_dict_id, "F3").unwrap();
+    let f4_ref = opened.store.dict_get_ref(font_dict_id, "F4").unwrap();
+
+    let f1_id = opened.get_object(f1_ref.num).unwrap();
+    let f2_id = opened.get_object(f2_ref.num).unwrap();
+    let f3_id = opened.get_object(f3_ref.num).unwrap();
+    let f4_id = opened.get_object(f4_ref.num).unwrap();
+    debug.assert(mem.str_bytes(opened.store.dict_get_name(f1_id, "BaseFont").unwrap()).eq(mem.str_bytes("Helvetica")), "F1 Helvetica");
+    debug.assert(mem.str_bytes(opened.store.dict_get_name(f2_id, "BaseFont").unwrap()).eq(mem.str_bytes("Helvetica-Bold")), "F2 Helvetica-Bold");
+    debug.assert(mem.str_bytes(opened.store.dict_get_name(f3_id, "BaseFont").unwrap()).eq(mem.str_bytes("Times-Roman")), "F3 Times-Roman");
+    debug.assert(mem.str_bytes(opened.store.dict_get_name(f4_id, "BaseFont").unwrap()).eq(mem.str_bytes("Courier")), "F4 Courier");
+}
+
+test fn builder_info_strings_are_pdf_text_strings() {
+    let mut b = DocumentBuilder.new();
+    b.set_title("Zażółć gęślą jaźń");
+    b.set_author("Анна \u{1F600}");
+    b.set_creator("plain ASCII");
+    b.add_outline("Rozdział", 0);
+    let _ = b.add_page(612.0, 792.0, mem.str_bytes("q Q\n"));
+
+    let mut opened = doc.open(b.build()).unwrap();
+    let info_ref = opened.trailer_ref("Info").unwrap();
+    let info_id = opened.get_object(info_ref.num).unwrap();
+    // UTF-16BE with a byte order mark; the emoji is a surrogate pair.
+    let author: [u8; 16] = [
+        0xFE, 0xFF, 0x04, 0x10, 0x04, 0x3D, 0x04, 0x3D, 0x04, 0x30, 0x00, 0x20, 0xD8, 0x3D, 0xDE, 0x00,
+    ];
+    assert_str_bytes_entry(&opened, info_id, "Author", &author);
+    let title: [u8; 36] = [
+        0xFE, 0xFF, 0x00, 0x5A, 0x00, 0x61, 0x01, 0x7C, 0x00, 0xF3, 0x01, 0x42, 0x01, 0x07, 0x00, 0x20,
+        0x00, 0x67, 0x01, 0x19, 0x01, 0x5B, 0x00, 0x6C, 0x01, 0x05, 0x00, 0x20, 0x00, 0x6A, 0x00, 0x61,
+        0x01, 0x7A, 0x01, 0x44,
+    ];
+    assert_str_bytes_entry(&opened, info_id, "Title", &title);
+    assert_str_entry(&opened, info_id, "Creator", "plain ASCII");
+}
+
+static EXPECTED_CS: [&str; 3] = ["DeviceRGB", "DeviceGray", "DeviceCMYK"];
+
+test fn builder_jpeg_page_and_colorspaces() {
+    let mut b = DocumentBuilder.new();
+    let fake_jpeg: [u8; 4] = [0xFF, 0xD8, 0xFF, 0xD9];
+    let p_rgb = b.add_jpeg_page(200.0, 100.0, 400, 200, 3, 8, &fake_jpeg);
+    let p_gray = b.add_jpeg_page(150.0, 150.0, 300, 300, 1, 8, &fake_jpeg);
+    let p_cmyk = b.add_jpeg_page(100.0, 50.0, 200, 100, 4, 8, &fake_jpeg);
+    debug.assert(p_rgb == 0 && p_gray == 1 && p_cmyk == 2, "jpeg page indices");
+
+    let pdf_bytes = b.build();
+    let summary = doc.inspect(pdf_bytes.as_slice()).unwrap();
+    debug.assert(summary.page_count == 3 && !summary.encrypted, "3 jpeg pages");
+
+    let mut opened = doc.open(pdf_bytes).unwrap();
+    debug.assert(opened.trailer_ref("Info").is_none(), "no Info when metadata omitted");
+
+    let root_ref = opened.trailer_ref("Root").unwrap();
+    let cat_id = opened.get_object(root_ref.num).unwrap();
+    let pages_ref = opened.store.dict_get_ref(cat_id, "Pages").unwrap();
+    let pages_id = opened.get_object(pages_ref.num).unwrap();
+    let kids_id = opened.store.dict_get(pages_id, "Kids").unwrap();
+    let mut kid_refs = vec.Vec::<types.ObjRef>.new();
+    match opened.store.get(kids_id) {
+        types.CosObj.Array(arr) => {
+            for item in arr {
+                match opened.store.get(*item) {
+                    types.CosObj.Ref(r) => { kid_refs.push(*r); }
+                    _ => { debug.assert(false, "expected Ref"); }
+                }
+            }
+        }
+        _ => { debug.assert(false, "expected Kids array"); }
+    }
+
+    for i in 0..3usize {
+        let p_id = opened.get_object(kid_refs[i].num).unwrap();
+        let res_id = opened.store.dict_get(p_id, "Resources").unwrap();
+        let xobj_id = opened.store.dict_get(res_id, "XObject").unwrap();
+        let im_ref = opened.store.dict_get_ref(xobj_id, "Im1").unwrap();
+        let im_id = opened.get_object(im_ref.num).unwrap();
+        debug.assert(opened.store.dict_get_name(im_id, "Subtype").unwrap().eq("Image"), "Image subtype");
+        debug.assert(opened.store.dict_get_name(im_id, "Filter").unwrap().eq("DCTDecode"), "DCTDecode filter");
+        debug.assert(
+            opened.store.dict_get_name(im_id, "ColorSpace").unwrap().eq(EXPECTED_CS[i]),
+            "expected ColorSpace",
+        );
+    }
+
+    let decoded0 = decode_page_contents(&mut opened, kid_refs[0]);
+    let mut expected_c0 = vec.Vec::<u8>.new();
+    expected_c0.extend_from_slice(mem.str_bytes("q "));
+    writer.write_pdf_real(200.0, &mut expected_c0);
+    expected_c0.extend_from_slice(mem.str_bytes(" 0 0 "));
+    writer.write_pdf_real(100.0, &mut expected_c0);
+    expected_c0.extend_from_slice(mem.str_bytes(" 0 0 cm /Im1 Do Q\n"));
+    debug.assert(decoded0.as_slice().eq(expected_c0.as_slice()), "jpeg page content stream");
+}
+
+test fn merge_two_2_and_1_pages() {
+    let mut b1 = DocumentBuilder.new();
+    let p1_c = mem.str_bytes("BT /F1 12 Tf (A page 1) Tj ET\n");
+    let p2_c = mem.str_bytes("BT /F2 12 Tf (A page 2) Tj ET\n");
+    let _ = b1.add_page(612.0, 792.0, p1_c);
+    let _ = b1.add_page(612.0, 792.0, p2_c);
+    let pdf_a = b1.build();
+
+    let mut b2 = DocumentBuilder.new();
+    let p3_c = mem.str_bytes("BT /F4 10 Tf (B page 1) Tj ET\n");
+    let _ = b2.add_page(595.0, 842.0, p3_c);
+    let pdf_b = b2.build();
+
+    let merged = merge_two(pdf_a.as_slice(), pdf_b.as_slice()).unwrap();
+    let summary = doc.inspect(merged.as_slice()).unwrap();
+    debug.assert(summary.version_major == 1 && summary.version_minor == 7, "merged PDF 1.7");
+    debug.assert(summary.page_count == 3, "merged page_count == 3");
+    debug.assert(!summary.encrypted && summary.has_root, "merged unencrypted");
+
+    let mut opened = doc.open(merged).unwrap();
+    let root_ref = opened.trailer_ref("Root").unwrap();
+    let cat_id = opened.get_object(root_ref.num).unwrap();
+    let pages_ref = opened.store.dict_get_ref(cat_id, "Pages").unwrap();
+    let pages_id = opened.get_object(pages_ref.num).unwrap();
+    debug.assert(opened.store.dict_get_int(pages_id, "Count").unwrap() == 3, "Pages /Count == 3");
+
+    let kids_id = opened.store.dict_get(pages_id, "Kids").unwrap();
+    let mut kid_refs = vec.Vec::<types.ObjRef>.new();
+    match opened.store.get(kids_id) {
+        types.CosObj.Array(arr) => {
+            debug.assert(arr.len() == 3, "merged 3 kids");
+            for item in arr {
+                match opened.store.get(*item) {
+                    types.CosObj.Ref(r) => { kid_refs.push(*r); }
+                    _ => { debug.assert(false, "expected kid Ref"); }
+                }
+            }
+        }
+        _ => { debug.assert(false, "expected Kids array"); }
+    }
+
+    for i in 0..3usize {
+        let pid = opened.get_object(kid_refs[i].num).unwrap();
+        let parent_ref = opened.store.dict_get_ref(pid, "Parent").unwrap();
+        debug.assert(parent_ref.num == pages_ref.num, "merged page /Parent points to root /Pages");
+    }
+
+    debug.assert(decode_page_contents(&mut opened, kid_refs[0]).as_slice().eq(p1_c), "merged page 0 stream");
+    debug.assert(decode_page_contents(&mut opened, kid_refs[1]).as_slice().eq(p2_c), "merged page 1 stream");
+    debug.assert(decode_page_contents(&mut opened, kid_refs[2]).as_slice().eq(p3_c), "merged page 2 stream");
+}
+
+test fn merge_two_with_inherited_page_tree_attrs() {
+    // Build PDF A manually with /Resources and /MediaBox inherited on /Pages node.
+    let mut store = types.CosStore.new();
+    let r1 = types.ObjRef.{ num: 1, gen: 0 };
+    let r2 = types.ObjRef.{ num: 2, gen: 0 };
+    let r3 = types.ObjRef.{ num: 3, gen: 0 };
+    let r4 = types.ObjRef.{ num: 4, gen: 0 };
+    let r5 = types.ObjRef.{ num: 5, gen: 0 };
+
+    let mut cat = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut cat, "Type", store.add_name("Catalog"));
+    types.entries_set(&mut cat, "Pages", store.add_ref(r2));
+    let id1 = store.add_dict(cat);
+
+    let mbox = vec.Vec.from_slice(&[store.add_int(0), store.add_int(0), store.add_int(400), store.add_int(600)]);
+
+    let mut font_map = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut font_map, "F1", store.add_ref(r4));
+    let mut res = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut res, "Font", store.add_dict(font_map));
+
+    let mut kids = vec.Vec::<idx.Id<types.ObjSlot>>.new();
+    kids.push(store.add_ref(r3));
+    let mut pages = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut pages, "Type", store.add_name("Pages"));
+    types.entries_set(&mut pages, "Kids", store.add_array(kids));
+    types.entries_set(&mut pages, "Count", store.add_int(1));
+    types.entries_set(&mut pages, "MediaBox", store.add_array(mbox));
+    types.entries_set(&mut pages, "Resources", store.add_dict(res));
+    let id2 = store.add_dict(pages);
+
+    // Page omits MediaBox and Resources (inherits from r2)
+    let mut page = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut page, "Type", store.add_name("Page"));
+    types.entries_set(&mut page, "Parent", store.add_ref(r2));
+    types.entries_set(&mut page, "Contents", store.add_ref(r5));
+    let id3 = store.add_dict(page);
+
+    let mut font = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut font, "Type", store.add_name("Font"));
+    types.entries_set(&mut font, "Subtype", store.add_name("Type1"));
+    types.entries_set(&mut font, "BaseFont", store.add_name("Helvetica"));
+    let id4 = store.add_dict(font);
+
+    let inh_content = mem.str_bytes("BT /F1 12 Tf (Inherited) Tj ET\n");
+    let mut st_dict = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut st_dict, "Filter", store.add_name("FlateDecode"));
+    let id5 = store.add_stream(st_dict, deflate.zlib_compress(inh_content));
+
+    let objs: [writer.IndirectObj; 5] = [
+        writer.IndirectObj.{ obj_ref: r1, id: id1 },
+        writer.IndirectObj.{ obj_ref: r2, id: id2 },
+        writer.IndirectObj.{ obj_ref: r3, id: id3 },
+        writer.IndirectObj.{ obj_ref: r4, id: id4 },
+        writer.IndirectObj.{ obj_ref: r5, id: id5 },
+    ];
+    let pdf_a = writer.write_pdf(&store, &objs, r1, Option.None);
+
+    let mut b2 = DocumentBuilder.new();
+    let b_content = mem.str_bytes("BT /F1 12 Tf (Second) Tj ET\n");
+    let _ = b2.add_page(612.0, 792.0, b_content);
+    let pdf_b = b2.build();
+
+    let merged = merge_two(pdf_a.as_slice(), pdf_b.as_slice()).unwrap();
+    let summary = doc.inspect(merged.as_slice()).unwrap();
+    debug.assert(summary.page_count == 2, "merged inherited 2 pages");
+
+    let mut opened = doc.open(merged).unwrap();
+    let root_ref = opened.trailer_ref("Root").unwrap();
+    let cat_id = opened.get_object(root_ref.num).unwrap();
+    let pages_ref = opened.store.dict_get_ref(cat_id, "Pages").unwrap();
+    let pages_id = opened.get_object(pages_ref.num).unwrap();
+    let kids_id = opened.store.dict_get(pages_id, "Kids").unwrap();
+    let mut kid_refs = vec.Vec::<types.ObjRef>.new();
+    match opened.store.get(kids_id) {
+        types.CosObj.Array(arr) => {
+            for item in arr {
+                match opened.store.get(*item) {
+                    types.CosObj.Ref(r) => { kid_refs.push(*r); }
+                    _ => { debug.assert(false, "expected kid Ref"); }
+                }
+            }
+        }
+        _ => { debug.assert(false, "expected Kids array"); }
+    }
+
+    let p0_id = opened.get_object(kid_refs[0].num).unwrap();
+    debug.assert(opened.store.dict_get(p0_id, "MediaBox").is_some(), "inherited MediaBox copied to page 0");
+    debug.assert(opened.store.dict_get(p0_id, "Resources").is_some(), "inherited Resources copied to page 0");
+    debug.assert(decode_page_contents(&mut opened, kid_refs[0]).as_slice().eq(inh_content), "page 0 stream");
+    debug.assert(decode_page_contents(&mut opened, kid_refs[1]).as_slice().eq(b_content), "page 1 stream");
+}

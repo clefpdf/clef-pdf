@@ -1,0 +1,335 @@
+// Core PDF 1.7 COS (Carousel Object System) types and arena store.
+
+import std.cmp;
+import std.debug;
+import std.hash;
+import std.idx;
+import std.mem;
+import std.string;
+import std.vec;
+
+pub struct ObjRef {
+    pub num: u32,
+    pub gen: u16,
+}
+
+impl Copy for ObjRef {}
+
+impl cmp.Eq for ObjRef {
+    fn eq(&self, other: &Self) -> bool {
+        return self.num == other.num && self.gen == other.gen;
+    }
+}
+
+impl cmp.Ord for ObjRef {
+    fn cmp(&self, other: &Self) -> cmp.Ordering {
+        if self.num < other.num {
+            return cmp.Ordering.Less;
+        }
+        if self.num > other.num {
+            return cmp.Ordering.Greater;
+        }
+        if self.gen < other.gen {
+            return cmp.Ordering.Less;
+        }
+        if self.gen > other.gen {
+            return cmp.Ordering.Greater;
+        }
+        return cmp.Ordering.Equal;
+    }
+}
+
+impl hash.Hash for ObjRef {
+    fn hash(&self, h: &mut hash.Hasher) {
+        h.write_u32(self.num);
+        h.write_u32(self.gen as u32);
+    }
+}
+
+pub struct ObjSlot {}
+
+pub struct DictEntry {
+    pub key: string.String,
+    pub val: idx.Id<ObjSlot>,
+}
+
+pub struct StreamObj {
+    pub dict: vec.Vec<DictEntry>,
+    pub data: vec.Vec<u8>,
+    pub src_off: usize,
+    pub src_len: usize,
+}
+
+pub enum CosObj {
+    Null,
+    Bool(bool),
+    Int(i64),
+    Real(f64),
+    Name(string.String),
+    Str(vec.Vec<u8>),
+    Array(vec.Vec<idx.Id<ObjSlot>>),
+    Dict(vec.Vec<DictEntry>),
+    Stream(StreamObj),
+    Ref(ObjRef),
+}
+
+pub struct CosStore {
+    pub objs: idx.IdVec<ObjSlot, CosObj>,
+}
+
+// Look up `key` in a slice of dictionary entries.
+pub fn entries_get(entries: &[DictEntry], key: &str) -> Option<idx.Id<ObjSlot>> {
+    for entry in entries {
+        if entry.key.as_str().eq(key) {
+            return Option.Some(entry.val);
+        }
+    }
+    return Option.None;
+}
+
+// Insert or update `key` with `val` in a mutable vector of dictionary entries.
+pub fn entries_set(entries: &mut vec.Vec<DictEntry>, key: &str, val: idx.Id<ObjSlot>) {
+    for entry in entries {
+        if entry.key.as_str().eq(key) {
+            entry.val = val;
+            return;
+        }
+    }
+    entries.push(DictEntry.{ key: string.String.from_str(key), val: val });
+}
+
+// Clone a slice of dictionary entries, copying key strings.
+pub fn clone_dict_entries(entries: &[DictEntry]) -> vec.Vec<DictEntry> {
+    let mut out = vec.Vec::<DictEntry>.with_capacity(entries.len());
+    for entry in entries {
+        out.push(DictEntry.{ key: string.String.from_str(&entry.key), val: entry.val });
+    }
+    return out;
+}
+
+// Remove all entries matching `key` while preserving order.
+pub fn entries_remove(entries: &mut vec.Vec<DictEntry>, key: &str) {
+    if entries_get(entries.as_slice(), key).is_none() {
+        return;
+    }
+    let mut filtered = vec.Vec::<DictEntry>.with_capacity(entries.len());
+    for entry in entries.as_slice() {
+        if !entry.key.as_str().eq(key) {
+            filtered.push(DictEntry.{ key: string.String.from_str(&entry.key), val: entry.val });
+        }
+    }
+    *entries = filtered;
+}
+
+impl CosStore {
+    pub fn new() -> CosStore {
+        return CosStore.{ objs: idx.IdVec::<ObjSlot, CosObj>.new() };
+    }
+
+    pub fn add(&mut self, obj: CosObj) -> idx.Id<ObjSlot> {
+        return self.objs.push(obj);
+    }
+
+    pub fn add_null(&mut self) -> idx.Id<ObjSlot> {
+        return self.objs.push(CosObj.Null);
+    }
+
+    pub fn add_bool(&mut self, v: bool) -> idx.Id<ObjSlot> {
+        return self.objs.push(CosObj.Bool(v));
+    }
+
+    pub fn add_int(&mut self, v: i64) -> idx.Id<ObjSlot> {
+        return self.objs.push(CosObj.Int(v));
+    }
+
+    pub fn add_real(&mut self, v: f64) -> idx.Id<ObjSlot> {
+        return self.objs.push(CosObj.Real(v));
+    }
+
+    pub fn add_name(&mut self, name: &str) -> idx.Id<ObjSlot> {
+        return self.objs.push(CosObj.Name(string.String.from_str(name)));
+    }
+
+    pub fn add_name_string(&mut self, name: string.String) -> idx.Id<ObjSlot> {
+        return self.objs.push(CosObj.Name(name));
+    }
+
+    pub fn add_str(&mut self, bytes: &[u8]) -> idx.Id<ObjSlot> {
+        return self.objs.push(CosObj.Str(vec.Vec::<u8>.from_slice(bytes)));
+    }
+
+    pub fn add_str_vec(&mut self, bytes: vec.Vec<u8>) -> idx.Id<ObjSlot> {
+        return self.objs.push(CosObj.Str(bytes));
+    }
+
+    pub fn add_array(&mut self, items: vec.Vec<idx.Id<ObjSlot>>) -> idx.Id<ObjSlot> {
+        return self.objs.push(CosObj.Array(items));
+    }
+
+    pub fn add_dict(&mut self, entries: vec.Vec<DictEntry>) -> idx.Id<ObjSlot> {
+        return self.objs.push(CosObj.Dict(entries));
+    }
+
+    pub fn add_stream(&mut self, dict: vec.Vec<DictEntry>, data: vec.Vec<u8>) -> idx.Id<ObjSlot> {
+        return self.objs.push(CosObj.Stream(StreamObj.{ dict: dict, data: data, src_off: 0, src_len: 0 }));
+    }
+
+    pub fn add_ref(&mut self, r: ObjRef) -> idx.Id<ObjSlot> {
+        return self.objs.push(CosObj.Ref(r));
+    }
+
+    pub fn get(&self, id: idx.Id<ObjSlot>) -> &CosObj from self {
+        return self.objs.at(id);
+    }
+
+    pub fn get_mut(&mut self, id: idx.Id<ObjSlot>) -> &mut CosObj from self {
+        return self.objs.at_mut(id);
+    }
+
+    // Look up `key` on a `Dict` or `Stream` object.
+    pub fn dict_get(&self, dict_id: idx.Id<ObjSlot>, key: &str) -> Option<idx.Id<ObjSlot>> {
+        return match self.get(dict_id) {
+            CosObj.Dict(entries) => entries_get(entries.as_slice(), key),
+            CosObj.Stream(st) => entries_get(st.dict.as_slice(), key),
+            _ => Option.None,
+        };
+    }
+
+    pub fn dict_get_int(&self, dict_id: idx.Id<ObjSlot>, key: &str) -> Option<i64> {
+        let val_id = self.dict_get(dict_id, key)?;
+        return match self.get(val_id) {
+            CosObj.Int(n) => Option.Some(*n),
+            _ => Option.None,
+        };
+    }
+
+    pub fn dict_get_bool(&self, dict_id: idx.Id<ObjSlot>, key: &str) -> Option<bool> {
+        let val_id = self.dict_get(dict_id, key)?;
+        return match self.get(val_id) {
+            CosObj.Bool(b) => Option.Some(*b),
+            _ => Option.None,
+        };
+    }
+
+    pub fn dict_get_name(&self, dict_id: idx.Id<ObjSlot>, key: &str) -> Option<&str> from self {
+        let val_id = self.dict_get(dict_id, key)?;
+        return match self.get(val_id) {
+            CosObj.Name(s) => Option.Some(s.as_str()),
+            _ => Option.None,
+        };
+    }
+
+    pub fn dict_get_ref(&self, dict_id: idx.Id<ObjSlot>, key: &str) -> Option<ObjRef> {
+        let val_id = self.dict_get(dict_id, key)?;
+        return match self.get(val_id) {
+            CosObj.Ref(r) => Option.Some(*r),
+            _ => Option.None,
+        };
+    }
+
+    pub fn obj_as_f64(&self, id: idx.Id<ObjSlot>) -> Option<f64> {
+        return match self.get(id) {
+            CosObj.Int(n) => Option.Some(*n as~ f64),
+            CosObj.Real(r) => Option.Some(*r),
+            _ => Option.None,
+        };
+    }
+
+    pub fn obj_as_f32(&self, id: idx.Id<ObjSlot>) -> Option<f32> {
+        return match self.get(id) {
+            CosObj.Int(n) => Option.Some(*n as~ f32),
+            CosObj.Real(r) => Option.Some((*r) as~ f32),
+            _ => Option.None,
+        };
+    }
+
+    pub fn obj_as_i32(&self, id: idx.Id<ObjSlot>) -> Option<i32> {
+        return match self.get(id) {
+            CosObj.Int(n) => Option.Some(*n as% i32),
+            CosObj.Real(r) => Option.Some((*r) as| i32),
+            _ => Option.None,
+        };
+    }
+
+    pub fn is_stream(&self, id: idx.Id<ObjSlot>) -> bool {
+        return match self.get(id) {
+            CosObj.Stream(_) => true,
+            _ => false,
+        };
+    }
+
+    pub fn is_dict(&self, id: idx.Id<ObjSlot>) -> bool {
+        return match self.get(id) {
+            CosObj.Dict(_) => true,
+            _ => false,
+        };
+    }
+
+    pub fn is_null(&self, id: idx.Id<ObjSlot>) -> bool {
+        return match self.get(id) {
+            CosObj.Null => true,
+            _ => false,
+        };
+    }
+}
+
+test fn obj_ref_eq_ord_hash() {
+    let r1 = ObjRef.{ num: 1, gen: 0 };
+    let r2 = ObjRef.{ num: 1, gen: 0 };
+    let r3 = ObjRef.{ num: 1, gen: 2 };
+    let r4 = ObjRef.{ num: 2, gen: 0 };
+    debug.assert(cmp.Eq.eq(&r1, &r2), "ObjRef eq same");
+    debug.assert(!cmp.Eq.eq(&r1, &r3), "ObjRef ne diff gen");
+    debug.assert(cmp.Ord.cmp(&r1, &r3).is_less(), "ObjRef ord gen");
+    debug.assert(cmp.Ord.cmp(&r4, &r3).is_greater(), "ObjRef ord num");
+
+    let mut h1 = hash.Hasher.new();
+    hash.Hash.hash(&r1, &mut h1);
+    let mut h2 = hash.Hasher.new();
+    hash.Hash.hash(&r2, &mut h2);
+    debug.assert(h1.finish() == h2.finish(), "ObjRef hash deterministic");
+}
+
+test fn store_and_dict_helpers() {
+    let mut store = CosStore.new();
+    let n_id = store.add_null();
+    let b_id = store.add_bool(true);
+    let i_id = store.add_int(42);
+    let r_id = store.add_real(3.5);
+    let nm_id = store.add_name("Catalog");
+    let s_id = store.add_str(mem.str_bytes("hello"));
+    let ref_id = store.add_ref(ObjRef.{ num: 7, gen: 0 });
+
+    let mut items = vec.Vec::<idx.Id<ObjSlot>>.new();
+    items.push(n_id);
+    items.push(b_id);
+    let arr_id = store.add_array(items);
+
+    let mut entries = vec.Vec::<DictEntry>.new();
+    entries_set(&mut entries, "Type", nm_id);
+    entries_set(&mut entries, "Count", i_id);
+    entries_set(&mut entries, "Target", ref_id);
+    entries_set(&mut entries, "Data", s_id);
+    entries_set(&mut entries, "Ratio", r_id);
+    entries_set(&mut entries, "Arr", arr_id);
+    entries_set(&mut entries, "Flag", b_id);
+    let dict_id = store.add_dict(entries);
+
+    debug.assert(store.dict_get_int(dict_id, "Count").unwrap() == 42, "dict_get_int");
+    debug.assert(store.dict_get_bool(dict_id, "Flag").unwrap(), "dict_get_bool");
+    debug.assert(mem.str_bytes(store.dict_get_name(dict_id, "Type").unwrap()).eq(mem.str_bytes("Catalog")), "dict_get_name");
+    let got_ref = store.dict_get_ref(dict_id, "Target").unwrap();
+    debug.assert(got_ref.num == 7 && got_ref.gen == 0, "dict_get_ref");
+    debug.assert(store.dict_get(dict_id, "Missing").is_none(), "dict_get missing");
+
+    let mut st_entries = vec.Vec::<DictEntry>.new();
+    let len_id = store.add_int(3);
+    entries_set(&mut st_entries, "Length", len_id);
+    let mut st_data = vec.Vec::<u8>.new();
+    st_data.extend_from_slice(mem.str_bytes("abc"));
+    let st_id = store.add_stream(st_entries, st_data);
+    debug.assert(store.dict_get_int(st_id, "Length").unwrap() == 3, "stream dict_get_int");
+    debug.assert(store.is_null(n_id) && !store.is_dict(n_id) && !store.is_stream(n_id), "is_null");
+    debug.assert(store.is_dict(dict_id) && !store.is_stream(dict_id) && !store.is_null(dict_id), "is_dict");
+    debug.assert(store.is_stream(st_id) && !store.is_dict(st_id) && !store.is_null(st_id), "is_stream");
+}

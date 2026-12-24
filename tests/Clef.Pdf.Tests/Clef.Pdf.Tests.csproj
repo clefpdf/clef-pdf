@@ -1,0 +1,40 @@
+<Project Sdk="Microsoft.NET.Sdk">
+    <!--
+        dotnet test                                     both frameworks
+        dotnet test -p:ClefLibraryFramework=netstandard2.0   the same tests with that build of the library
+    -->
+    <PropertyGroup>
+        <TargetFrameworks>net10.0;net8.0</TargetFrameworks>
+        <RootNamespace>Clef.Pdf.Tests</RootNamespace>
+        <AssemblyName>Clef.Pdf.Tests</AssemblyName>
+        <LangVersion>12</LangVersion>
+        <Nullable>enable</Nullable>
+        <ImplicitUsings>enable</ImplicitUsings>
+        <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+        <IsPackable>false</IsPackable>
+        <IsTestProject>true</IsTestProject>
+        <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+        <InvariantGlobalization>true</InvariantGlobalization>
+        <DefineConstants Condition="'$(ClefLibraryFramework)' == 'netstandard2.0'">$(DefineConstants);OLD_LIBRARY</DefineConstants>
+        <!-- Not mixed with the normal output. -->
+        <BaseOutputPath Condition="'$(ClefLibraryFramework)' != ''">bin/$(ClefLibraryFramework)/</BaseOutputPath>
+        <IntermediateOutputPath Condition="'$(ClefLibraryFramework)' != ''">obj/$(ClefLibraryFramework)/$(Configuration)/$(TargetFramework)/</IntermediateOutputPath>
+    </PropertyGroup>
+
+    <ItemGroup>
+        <PackageReference Include="Microsoft.NET.Test.Sdk" Version="17.7.2" />
+        <PackageReference Include="nunit" Version="3.13.3" />
+        <PackageReference Include="NUnit3TestAdapter" Version="4.5.0" />
+    </ItemGroup>
+
+    <ItemGroup>
+        <ProjectReference Include="../../src/Clef.Pdf/Clef.Pdf.csproj" Condition="'$(ClefLibraryFramework)' == ''" />
+        <ProjectReference Include="../../src/Clef.Pdf/Clef.Pdf.csproj" Condition="'$(ClefLibraryFramework)' != ''"
+                          SetTargetFramework="TargetFramework=$(ClefLibraryFramework)" SkipGetTargetFrameworkProperties="true" />
+        <Content Include="Fonts/*" CopyToOutputDirectory="PreserveNewest" />
+        <Content Include="Images/*" CopyToOutputDirectory="PreserveNewest" />
+        <Content Include="PublicApi.txt" CopyToOutputDirectory="PreserveNewest" />
+        <Content Include="../Imaging/Data/jpeg/*.jpg" LinkBase="Images" CopyToOutputDirectory="PreserveNewest" />
+        <Content Include="../Imaging/Data/webp/*.webp" LinkBase="Images" CopyToOutputDirectory="PreserveNewest" />
+    </ItemGroup>
+</Project>

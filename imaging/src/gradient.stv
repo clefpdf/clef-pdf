@@ -1,0 +1,121 @@
+// The color of each pixel of a gradient that repeats too often for a list of stops, or in a way that no other form can describe.
+
+import std.math;
+import std.vec;
+
+pub const LINEAR: u32 = 0;
+pub const RADIAL: u32 = 1;
+pub const SWEEP: u32 = 2;
+
+pub const CLAMP: u32 = 0;
+pub const REPEAT: u32 = 1;
+pub const MIRROR: u32 = 2;
+// Nothing outside of the gradient.
+pub const DECAL: u32 = 3;
+
+pub struct Gradient {
+    pub kind: u32,
+    pub mode: u32,
+    // From pixels to the coordinates of the gradient: a, b, c, d, e, f.
+    pub m: [f64; 6],
+    // x, y and radius of the start, then of the end; or x, y, 0, start angle in degrees, end angle.
+    pub g: [f64; 6],
+    // Rising from 0 to 1, with R in the low byte.
+    pub offsets: vec.Vec<f64>,
+    pub colors: vec.Vec<u32>,
+}
+
+fn mix(a: u32, b: u32, share: f64) -> u32 {
+    let mut c: u32 = 0;
+    for i in 0..4u32 {
+        let first = ((a >>% (i * 8)) & 255) as~ f64;
+        let last = ((b >>% (i * 8)) & 255) as~ f64;
+        c = c | (((first + (last - first) * share + 0.5) as| u32) <<% (i * 8));
+    }
+    return c;
+}
+
+impl Gradient {
+    fn color_at(&self, position: f64) -> u32 {
+        let n = self.offsets.len();
+        let mut t = position;
+        // At an edge between two stops: the color before it.
+        let mut before = false;
+        if self.mode == REPEAT || self.mode == MIRROR {
+            let period = t.floor();
+            t = t - period;
+            if self.mode == MIRROR && period - (period / 2.0).floor() * 2.0 != 0.0 {
+                t = 1.0 - t;
+                before = true;
+            }
+        } else if t < 0.0 || t > 1.0 {
+            return if self.mode == DECAL then 0 else self.colors[if t < 0.0 then 0 else n - 1];
+        }
+        for i in 1..n {
+            let end = self.offsets[i];
+            if t < end || (t == end && (before || i == n - 1)) {
+                let start = self.offsets[i - 1];
+                let width = end - start;
+                let share = if width > 0.0 then ((t - start) / width).max(0.0).min(1.0) else 0.0;
+                return mix(self.colors[i - 1], self.colors[i], share);
+            }
+        }
+        return self.colors[n - 1];
+    }
+
+    // None where nothing is painted.
+    fn position(&self, x: f64, y: f64) -> Option<f64> {
+        let g = &self.g;
+        let px = x - g[0];
+        let py = y - g[1];
+        if self.kind == SWEEP {
+            let mut angle = math.atan2(py, px) * 180.0 / math.PI;
+            if angle < 0.0 {
+                angle = angle + 360.0;
+            }
+            return Option.Some((angle - g[3]) / (g[4] - g[3]));
+        }
+        let dx = g[3] - g[0];
+        let dy = g[4] - g[1];
+        if self.kind == LINEAR {
+            return Option.Some((px * dx + py * dy) / (dx * dx + dy * dy));
+        }
+        // The largest circle with a radius of 0 or more that goes through the point.
+        let growth = g[5] - g[2];
+        let a = dx * dx + dy * dy - growth * growth;
+        let b = px * dx + py * dy + g[2] * growth;
+        let c = px * px + py * py - g[2] * g[2];
+        if a.abs() < 1.0e-9 {
+            let t = c / (2.0 * b);
+            return if b != 0.0 && g[2] + t * growth >= 0.0 then Option.Some(t) else Option.None;
+        }
+        let d = b * b - a * c;
+        if d < 0.0 {
+            return Option.None;
+        }
+        let root = d.sqrt();
+        let (first, second) = ((b + root) / a, (b - root) / a);
+        for t in &[first.max(second), first.min(second)] {
+            if g[2] + *t * growth >= -1.0e-9 {
+                return Option.Some(*t);
+            }
+        }
+        return Option.None;
+    }
+
+    // Rows from `top` on; `out` is cleared.
+    pub fn paint(&self, width: usize, top: usize, out: &mut [u8]) {
+        let m = &self.m;
+        for i in 0..out.len() / 4 {
+            let x = ((i % width) as~ f64) + 0.5;
+            let y = ((top + i / width) as~ f64) + 0.5;
+            let color = match self.position(m[0] * x + m[2] * y + m[4], m[1] * x + m[3] * y + m[5]) {
+                Option.Some(t) => if t.is_finite() then self.color_at(t) else 0,
+                Option.None => 0,
+            };
+            for k in 0..4usize {
+                out[i * 4 + k] = ((color >>% ((k as% u32) * 8)) & 255) as% u8;
+            }
+        }
+    }
+}

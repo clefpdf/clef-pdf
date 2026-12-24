@@ -1,0 +1,549 @@
+//~ CHECK-ONLY
+
+import dct;
+import std.debug;
+import std.vec;
+
+pub type JpegError = dct.DctError;
+pub type JpegColorSpace = dct.DctColorSpace;
+pub type JpegOptions = dct.DecodeOptions;
+pub type JpegReader = dct.JpegReader;
+
+pub struct JpegInfo {
+    pub width: u16,
+    pub height: u16,
+    pub bits_per_component: u8,
+    pub components: u8,
+    pub color_space: JpegColorSpace,
+    pub progressive: bool,
+    pub adobe_transform: i8,
+}
+
+impl Copy for JpegInfo {}
+
+pub struct JpegImage {
+    pub info: JpegInfo,
+    pub pixels: vec.Vec<u8>,
+}
+
+fn is_supported_sof(marker: u8) -> bool {
+    return marker == 0xC0 || marker == 0xC1 || marker == 0xC2;
+}
+
+fn parse_sof(marker: u8, payload: &[u8], adobe_transform: i8) -> Result<JpegInfo, JpegError> {
+    if payload.len() < 6 {
+        return Result.Err(JpegError.InvalidSegment);
+    }
+    let bits_per_component = payload[0];
+    let height = ((payload[1] as u16) << 8) | (payload[2] as u16);
+    let width = ((payload[3] as u16) << 8) | (payload[4] as u16);
+    let components = payload[5];
+    if bits_per_component == 0 || width == 0 || height == 0 || components == 0 {
+        return Result.Err(JpegError.InvalidSegment);
+    }
+    if payload.len() != 6 + 3 * (components as usize) {
+        return Result.Err(JpegError.InvalidSegment);
+    }
+    let color_space = dct.infer_color_space(components, adobe_transform)?;
+    return Result.Ok(JpegInfo.{
+        width: width,
+        height: height,
+        bits_per_component: bits_per_component,
+        components: components,
+        color_space: color_space,
+        progressive: marker == 0xC2,
+        adobe_transform: adobe_transform,
+    });
+}
+
+pub fn decode(data: &[u8]) -> Result<JpegImage, JpegError> {
+    return decode_with_color_transform(data, Option.None);
+}
+
+pub fn decode_with_color_transform(data: &[u8], color_transform: Option<i8>) -> Result<JpegImage, JpegError> {
+    let mut opts = JpegOptions.standard();
+    opts.color_transform = color_transform;
+    return decode_with_options(data, opts);
+}
+
+/// `decode` with a caller's size limit and choices (`JpegOptions`).
+pub fn decode_with_options(data: &[u8], opts: JpegOptions) -> Result<JpegImage, JpegError> {
+    let dct.DecodedImage.{
+        width,
+        height,
+        bits_per_component,
+        components,
+        color_space,
+        progressive,
+        adobe_transform,
+        pixels,
+    } = dct.decode_with(data, opts)?;
+    return Result.Ok(JpegImage.{
+        info: JpegInfo.{
+            width: width,
+            height: height,
+            bits_per_component: bits_per_component,
+            components: components,
+            color_space: color_space,
+            progressive: progressive,
+            adobe_transform: adobe_transform,
+        },
+        pixels: pixels,
+    });
+}
+
+/// Decodes a few rows at a time, for images too large to hold: see `JpegReader`.
+pub fn open(data: &[u8], opts: JpegOptions) -> Result<JpegReader, JpegError> {
+    return JpegReader.open(data, opts);
+}
+
+pub fn encode_rgb(rgb: &[u8], width: u16, height: u16, quality: u8) -> Result<vec.Vec<u8>, JpegError> {
+    return dct.encode_baseline_rgb(rgb, width, height, quality);
+}
+
+pub fn encode_gray(gray: &[u8], width: u16, height: u16, quality: u8) -> Result<vec.Vec<u8>, JpegError> {
+    return dct.encode_baseline_gray(gray, width, height, quality);
+}
+
+/// The luma of a YCbCr JPEG as a 1-component baseline JPEG, re-entropy-coding its Y DCT coefficients
+/// without decoding pixels (see `dct.transcode_luma`).
+pub fn transcode_luma(data: &[u8]) -> Result<vec.Vec<u8>, JpegError> {
+    return dct.transcode_luma(data);
+}
+
+/// `transcode_luma` with quantizers finer than `encode_gray`'s at `quality` coarsened to them
+/// (see `dct.transcode_luma_max_quality`).
+pub fn transcode_luma_max_quality(data: &[u8], quality: u8) -> Result<vec.Vec<u8>, JpegError> {
+    return dct.transcode_luma_max_quality(data, quality);
+}
+
+pub fn parse_header(data: &[u8]) -> Result<JpegInfo, JpegError> {
+    if data.len() == 0 {
+        return Result.Err(JpegError.UnexpectedEof);
+    }
+    if data[0] != 0xFF {
+        return Result.Err(JpegError.InvalidMagic);
+    }
+    if data.len() < 2 {
+        return Result.Err(JpegError.UnexpectedEof);
+    }
+    if data[1] != 0xD8 {
+        return Result.Err(JpegError.InvalidMagic);
+    }
+
+    let mut pos: usize = 2;
+    let mut adobe_transform: i8 = -1;
+
+    loop {
+        if pos >= data.len() {
+            return Result.Err(JpegError.UnexpectedEof);
+        }
+        if data[pos] != 0xFF {
+            return Result.Err(JpegError.InvalidMarker);
+        }
+        while pos < data.len() && data[pos] == 0xFF {
+            pos += 1;
+        }
+        if pos >= data.len() {
+            return Result.Err(JpegError.UnexpectedEof);
+        }
+
+        let marker = data[pos];
+        pos += 1;
+
+        if marker == 0x00 {
+            return Result.Err(JpegError.InvalidMarker);
+        }
+        if marker == 0xD9 || marker == 0xDA {
+            return Result.Err(JpegError.MissingSof);
+        }
+        if dct.is_standalone_marker(marker) {
+            continue;
+        }
+
+        if data.len() - pos < 2 {
+            return Result.Err(JpegError.UnexpectedEof);
+        }
+        let seg_len: usize = ((data[pos] as usize) << 8) | (data[pos + 1] as usize);
+        if seg_len < 2 {
+            return Result.Err(JpegError.InvalidSegment);
+        }
+        if data.len() - pos < seg_len {
+            return Result.Err(JpegError.UnexpectedEof);
+        }
+
+        let payload = &data[pos + 2..pos + seg_len];
+        pos += seg_len;
+
+        if marker == 0xEE {
+            match dct.parse_app14_adobe(payload) {
+                Option.Some(t) => {
+                    adobe_transform = t;
+                }
+                Option.None => {}
+            }
+            continue;
+        }
+        if is_supported_sof(marker) {
+            return parse_sof(marker, payload, adobe_transform);
+        }
+        if dct.is_unsupported_sof(marker) {
+            return Result.Err(JpegError.UnsupportedSof);
+        }
+    }
+}
+
+fn assert_ok(data: &[u8]) -> JpegInfo {
+    match parse_header(data) {
+        Result.Ok(info) => {
+            return info;
+        }
+        Result.Err(_) => {
+            debug.assert(false, "expected Ok(JpegInfo)");
+            return JpegInfo.{
+                width: 0,
+                height: 0,
+                bits_per_component: 0,
+                components: 0,
+                color_space: JpegColorSpace.Grayscale,
+                progressive: false,
+                adobe_transform: -1,
+            };
+        }
+    }
+}
+
+fn assert_err(data: &[u8], expected: JpegError, msg: &str) {
+    match parse_header(data) {
+        Result.Ok(_) => {
+            debug.assert(false, msg);
+        }
+        Result.Err(actual) => {
+            debug.assert(dct.jpeg_err_id(actual) == dct.jpeg_err_id(expected), msg);
+        }
+    }
+}
+
+test fn baseline_ycbcr() {
+    let data: [u8; 21] = [
+        0xFF, 0xD8,
+        0xFF, 0xC0, 0x00, 0x11,
+        0x08,
+        0x01, 0xE0,
+        0x02, 0x80,
+        0x03,
+        0x01, 0x22, 0x00,
+        0x02, 0x11, 0x01,
+        0x03, 0x11, 0x01,
+    ];
+    let info = assert_ok(&data);
+    debug.assert(info.width == 640, "width 640");
+    debug.assert(info.height == 480, "height 480");
+    debug.assert(info.bits_per_component == 8, "8 bpc");
+    debug.assert(info.components == 3, "3 components");
+    debug.assert(dct.color_space_id(info.color_space) == dct.color_space_id(JpegColorSpace.YCbCr), "YCbCr");
+    debug.assert(!info.progressive, "not progressive");
+    debug.assert(info.adobe_transform == -1, "no adobe transform");
+}
+
+test fn grayscale_sof0() {
+    let data: [u8; 15] = [
+        0xFF, 0xD8,
+        0xFF, 0xC0, 0x00, 0x0B,
+        0x08,
+        0x00, 0x64,
+        0x00, 0xC8,
+        0x01,
+        0x01, 0x11, 0x00,
+    ];
+    let info = assert_ok(&data);
+    debug.assert(info.width == 200, "width 200");
+    debug.assert(info.height == 100, "height 100");
+    debug.assert(info.bits_per_component == 8, "8 bpc");
+    debug.assert(info.components == 1, "1 component");
+    debug.assert(dct.color_space_id(info.color_space) == dct.color_space_id(JpegColorSpace.Grayscale), "Grayscale");
+    debug.assert(!info.progressive, "not progressive");
+    debug.assert(info.adobe_transform == -1, "no adobe transform");
+}
+
+test fn extended_sequential_sof1() {
+    let data: [u8; 21] = [
+        0xFF, 0xD8,
+        0xFF, 0xC1, 0x00, 0x11,
+        0x0C,
+        0x00, 0x20,
+        0x00, 0x40,
+        0x03,
+        0x01, 0x11, 0x00,
+        0x02, 0x11, 0x01,
+        0x03, 0x11, 0x01,
+    ];
+    let info = assert_ok(&data);
+    debug.assert(info.width == 64, "width 64");
+    debug.assert(info.height == 32, "height 32");
+    debug.assert(info.bits_per_component == 12, "12 bpc");
+    debug.assert(info.components == 3, "3 components");
+    debug.assert(dct.color_space_id(info.color_space) == dct.color_space_id(JpegColorSpace.YCbCr), "YCbCr");
+    debug.assert(!info.progressive, "SOF1 is not progressive");
+}
+
+test fn progressive_with_app0_dqt_and_fill_ff() {
+    // 2 (SOI) + 19 (0xFF + APP0) + 4 (TEM + RST0) + 6 (DQT) + 21 (2x0xFF + SOF2) = 52 bytes
+    let data: [u8; 52] = [
+        0xFF, 0xD8,
+        // APP0 segment with extra 0xFF fill byte (seg_len = 16 = 0x0010)
+        0xFF, 0xFF, 0xE0, 0x00, 0x10,
+        0x4A, 0x46, 0x49, 0x46, 0x00,
+        0x01, 0x01, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00,
+        // Standalone TEM and RST0 markers
+        0xFF, 0x01,
+        0xFF, 0xD0,
+        // DQT segment (seg_len = 4 = 0x0004)
+        0xFF, 0xDB, 0x00, 0x04, 0x00, 0x10,
+        // SOF2 with two 0xFF fill bytes (seg_len = 17 = 0x0011)
+        0xFF, 0xFF, 0xFF, 0xC2, 0x00, 0x11,
+        0x08,
+        0x04, 0x38,
+        0x07, 0x80,
+        0x03,
+        0x01, 0x22, 0x00,
+        0x02, 0x11, 0x01,
+        0x03, 0x11, 0x01,
+    ];
+    let info = assert_ok(&data);
+    debug.assert(info.width == 1920, "width 1920");
+    debug.assert(info.height == 1080, "height 1080");
+    debug.assert(info.bits_per_component == 8, "8 bpc");
+    debug.assert(info.components == 3, "3 components");
+    debug.assert(dct.color_space_id(info.color_space) == dct.color_space_id(JpegColorSpace.YCbCr), "YCbCr");
+    debug.assert(info.progressive, "progressive");
+    debug.assert(info.adobe_transform == -1, "no adobe transform");
+}
+
+test fn adobe_app14_rgb() {
+    // 2 (SOI) + 16 (APP14) + 19 (SOF0 3comp) = 37 bytes
+    let data: [u8; 37] = [
+        0xFF, 0xD8,
+        // APP14: seg_len = 14 (0x000E), "Adobe", ver=100, flags0=0, flags1=0, transform=0
+        0xFF, 0xEE, 0x00, 0x0E,
+        0x41, 0x64, 0x6F, 0x62, 0x65,
+        0x00, 0x64, 0x00, 0x00, 0x00, 0x00,
+        0x00,
+        // SOF0 3 components
+        0xFF, 0xC0, 0x00, 0x11,
+        0x08,
+        0x00, 0x10,
+        0x00, 0x20,
+        0x03,
+        0x01, 0x11, 0x00,
+        0x02, 0x11, 0x01,
+        0x03, 0x11, 0x01,
+    ];
+    let info = assert_ok(&data);
+    debug.assert(dct.color_space_id(info.color_space) == dct.color_space_id(JpegColorSpace.Rgb), "Adobe transform 0 -> RGB");
+    debug.assert(info.adobe_transform == 0, "adobe_transform == 0");
+}
+
+test fn adobe_app14_ycbcr_transform1() {
+    let data: [u8; 37] = [
+        0xFF, 0xD8,
+        0xFF, 0xEE, 0x00, 0x0E,
+        0x41, 0x64, 0x6F, 0x62, 0x65,
+        0x00, 0x64, 0x00, 0x00, 0x00, 0x00,
+        0x01,
+        0xFF, 0xC0, 0x00, 0x11,
+        0x08,
+        0x00, 0x10,
+        0x00, 0x20,
+        0x03,
+        0x01, 0x11, 0x00,
+        0x02, 0x11, 0x01,
+        0x03, 0x11, 0x01,
+    ];
+    let info = assert_ok(&data);
+    debug.assert(dct.color_space_id(info.color_space) == dct.color_space_id(JpegColorSpace.YCbCr), "Adobe transform 1 -> YCbCr");
+    debug.assert(info.adobe_transform == 1, "adobe_transform == 1");
+}
+
+test fn adobe_app14_ycck_and_cmyk() {
+    // 2 (SOI) + 16 (APP14) + 22 (SOF0 4comp, seg_len=20=0x14) = 40 bytes
+    let ycck_data: [u8; 40] = [
+        0xFF, 0xD8,
+        0xFF, 0xEE, 0x00, 0x0E,
+        0x41, 0x64, 0x6F, 0x62, 0x65,
+        0x00, 0x64, 0x00, 0x00, 0x00, 0x00,
+        0x02,
+        0xFF, 0xC0, 0x00, 0x14,
+        0x08,
+        0x00, 0x50,
+        0x00, 0x60,
+        0x04,
+        0x01, 0x11, 0x00,
+        0x02, 0x11, 0x01,
+        0x03, 0x11, 0x01,
+        0x04, 0x11, 0x00,
+    ];
+    let ycck_info = assert_ok(&ycck_data);
+    debug.assert(ycck_info.components == 4, "4 components");
+    debug.assert(dct.color_space_id(ycck_info.color_space) == dct.color_space_id(JpegColorSpace.Ycck), "Adobe transform 2 -> YCCK");
+    debug.assert(ycck_info.adobe_transform == 2, "adobe_transform == 2");
+
+    let cmyk_data: [u8; 40] = [
+        0xFF, 0xD8,
+        0xFF, 0xEE, 0x00, 0x0E,
+        0x41, 0x64, 0x6F, 0x62, 0x65,
+        0x00, 0x64, 0x00, 0x00, 0x00, 0x00,
+        0x00,
+        0xFF, 0xC0, 0x00, 0x14,
+        0x08,
+        0x00, 0x50,
+        0x00, 0x60,
+        0x04,
+        0x01, 0x11, 0x00,
+        0x02, 0x11, 0x01,
+        0x03, 0x11, 0x01,
+        0x04, 0x11, 0x00,
+    ];
+    let cmyk_info = assert_ok(&cmyk_data);
+    debug.assert(cmyk_info.components == 4, "4 components");
+    debug.assert(dct.color_space_id(cmyk_info.color_space) == dct.color_space_id(JpegColorSpace.Cmyk), "Adobe transform 0 + 4 comp -> CMYK");
+    debug.assert(cmyk_info.adobe_transform == 0, "adobe_transform == 0");
+
+    // Non-Adobe APP14 with 4 components should yield CMYK and adobe_transform == -1
+    let plain_cmyk: [u8; 40] = [
+        0xFF, 0xD8,
+        0xFF, 0xEE, 0x00, 0x0E,
+        0x4F, 0x74, 0x68, 0x65, 0x72,
+        0x00, 0x64, 0x00, 0x00, 0x00, 0x00,
+        0x02,
+        0xFF, 0xC0, 0x00, 0x14,
+        0x08,
+        0x00, 0x50,
+        0x00, 0x60,
+        0x04,
+        0x01, 0x11, 0x00,
+        0x02, 0x11, 0x01,
+        0x03, 0x11, 0x01,
+        0x04, 0x11, 0x00,
+    ];
+    let plain_info = assert_ok(&plain_cmyk);
+    debug.assert(dct.color_space_id(plain_info.color_space) == dct.color_space_id(JpegColorSpace.Cmyk), "Non-Adobe APP14 + 4 comp -> CMYK");
+    debug.assert(plain_info.adobe_transform == -1, "adobe_transform == -1");
+}
+
+test fn error_invalid_magic_and_eof() {
+    let empty: [u8; 0] = [];
+    assert_err(&empty, JpegError.UnexpectedEof, "empty input");
+
+    let one_ff: [u8; 1] = [0xFF];
+    assert_err(&one_ff, JpegError.UnexpectedEof, "single 0xFF");
+
+    let soi_only: [u8; 2] = [0xFF, 0xD8];
+    assert_err(&soi_only, JpegError.UnexpectedEof, "SOI only");
+
+    let trailing_ff: [u8; 3] = [0xFF, 0xD8, 0xFF];
+    assert_err(&trailing_ff, JpegError.UnexpectedEof, "trailing 0xFF");
+
+    let trunc_len: [u8; 5] = [0xFF, 0xD8, 0xFF, 0xE0, 0x00];
+    assert_err(&trunc_len, JpegError.UnexpectedEof, "truncated segment length");
+
+    let trunc_seg: [u8; 7] = [0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 0x00];
+    assert_err(&trunc_seg, JpegError.UnexpectedEof, "segment past EOF");
+
+    let bad_magic_1: [u8; 1] = [0x00];
+    assert_err(&bad_magic_1, JpegError.InvalidMagic, "single non-FF byte");
+
+    let bad_magic_png: [u8; 4] = [0x89, 0x50, 0x4E, 0x47];
+    assert_err(&bad_magic_png, JpegError.InvalidMagic, "PNG magic");
+
+    let bad_magic_soi: [u8; 2] = [0xFF, 0xE0];
+    assert_err(&bad_magic_soi, JpegError.InvalidMagic, "non-SOI second byte");
+}
+
+test fn error_markers_segments_missing_and_unsupported() {
+    let non_ff_marker: [u8; 4] = [0xFF, 0xD8, 0x12, 0xC0];
+    assert_err(&non_ff_marker, JpegError.InvalidMarker, "missing 0xFF before marker");
+
+    let stuffed_zero: [u8; 4] = [0xFF, 0xD8, 0xFF, 0x00];
+    assert_err(&stuffed_zero, JpegError.InvalidMarker, "0xFF 0x00 outside entropy data");
+
+    let seg_len_1: [u8; 6] = [0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x01];
+    assert_err(&seg_len_1, JpegError.InvalidSegment, "seg_len < 2");
+
+    let sof_short: [u8; 9] = [0xFF, 0xD8, 0xFF, 0xC0, 0x00, 0x05, 0x08, 0x00, 0x01];
+    assert_err(&sof_short, JpegError.InvalidSegment, "SOF seg_len < 8");
+
+    let sof_mismatch_len: [u8; 12] = [
+        0xFF, 0xD8, 0xFF, 0xC0, 0x00, 0x08,
+        0x08, 0x00, 0x10, 0x00, 0x10, 0x01,
+    ];
+    assert_err(&sof_mismatch_len, JpegError.InvalidSegment, "SOF length != 8 + 3*components");
+
+    let sof_zero_dim: [u8; 15] = [
+        0xFF, 0xD8, 0xFF, 0xC0, 0x00, 0x0B,
+        0x08, 0x00, 0x00, 0x00, 0x10, 0x01,
+        0x01, 0x11, 0x00,
+    ];
+    assert_err(&sof_zero_dim, JpegError.InvalidSegment, "SOF height == 0");
+
+    let sof_zero_bpc: [u8; 15] = [
+        0xFF, 0xD8, 0xFF, 0xC0, 0x00, 0x0B,
+        0x00, 0x00, 0x10, 0x00, 0x10, 0x01,
+        0x01, 0x11, 0x00,
+    ];
+    assert_err(&sof_zero_bpc, JpegError.InvalidSegment, "SOF bits_per_component == 0");
+
+    let eoi_before_sof: [u8; 4] = [0xFF, 0xD8, 0xFF, 0xD9];
+    assert_err(&eoi_before_sof, JpegError.MissingSof, "EOI before SOF");
+
+    let sos_before_sof: [u8; 8] = [0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x02, 0xFF, 0xDA];
+    assert_err(&sos_before_sof, JpegError.MissingSof, "SOS before SOF");
+
+    let sof3: [u8; 6] = [0xFF, 0xD8, 0xFF, 0xC3, 0x00, 0x02];
+    assert_err(&sof3, JpegError.UnsupportedSof, "SOF3 unsupported");
+
+    let sof9: [u8; 6] = [0xFF, 0xD8, 0xFF, 0xC9, 0x00, 0x02];
+    assert_err(&sof9, JpegError.UnsupportedSof, "SOF9 unsupported");
+
+    let sof_two_comp: [u8; 18] = [
+        0xFF, 0xD8, 0xFF, 0xC0, 0x00, 0x0E,
+        0x08, 0x00, 0x10, 0x00, 0x10, 0x02,
+        0x01, 0x11, 0x00,
+        0x02, 0x11, 0x01,
+    ];
+    assert_err(&sof_two_comp, JpegError.UnsupportedSof, "2 components unsupported");
+}
+
+test fn encode_decode_public_api_roundtrip() {
+    let w: u16 = 13;
+    let h: u16 = 11;
+    let px = (w as usize) * (h as usize);
+    let mut rgb = vec.Vec::<u8>.with_capacity(px * 3);
+    let mut gray = vec.Vec::<u8>.with_capacity(px);
+    for y in 0..(h as usize) {
+        for x in 0..(w as usize) {
+            let r = ((x * 21 + y * 9) % 256) as% u8;
+            let g = ((x * 7 + y * 19 + 50) % 256) as% u8;
+            let b = ((x * 13 + y * 15 + 100) % 256) as% u8;
+            rgb.extend_from_slice(&[r, g, b]);
+            gray.push(g);
+        }
+    }
+
+    let jpg_rgb = encode_rgb(rgb.as_slice(), w, h, 95).unwrap();
+    let hdr_rgb = parse_header(jpg_rgb.as_slice()).unwrap();
+    debug.assert(hdr_rgb.width == w && hdr_rgb.height == h && hdr_rgb.components == 3, "parse_header rgb");
+    debug.assert(dct.color_space_id(hdr_rgb.color_space) == dct.color_space_id(JpegColorSpace.YCbCr), "hdr rgb YCbCr");
+    let dec_rgb = decode(jpg_rgb.as_slice()).unwrap();
+    debug.assert(dec_rgb.pixels.len() == px * 3, "decoded rgb len");
+
+    // Color transform override 0 treats 3-component output as raw Rgb (Y, Cb, Cr without conversion)
+    let dec_raw = decode_with_color_transform(jpg_rgb.as_slice(), Option.Some(0)).unwrap();
+    debug.assert(dct.color_space_id(dec_raw.info.color_space) == dct.color_space_id(JpegColorSpace.Rgb), "override Rgb");
+
+    let jpg_gray = encode_gray(gray.as_slice(), w, h, 95).unwrap();
+    let hdr_gray = parse_header(jpg_gray.as_slice()).unwrap();
+    debug.assert(hdr_gray.width == w && hdr_gray.height == h && hdr_gray.components == 1, "parse_header gray");
+    let dec_gray = decode(jpg_gray.as_slice()).unwrap();
+    debug.assert(dec_gray.pixels.len() == px, "decoded gray len");
+}

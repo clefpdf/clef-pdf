@@ -1,0 +1,2537 @@
+// Pure-Stave ITU-T T.4 / T.6 (CCITT Group 3 & Group 4) bi-level fax codec.
+
+import std.cmp;
+import std.debug;
+import std.mem;
+import std.vec;
+import tables;
+
+const MAX_COLUMNS: u32 = 65536;
+const MAX_OUTPUT_BYTES: usize = 67108864; // 64 MiB safety cap
+const GOLDEN_RATIO_32: u32 = 0x9E37_79B9;
+
+pub enum FaxError {
+    UnexpectedEof,
+    InvalidCode,
+    InvalidParams,
+    LineOverflow,
+    DamagedRow,
+}
+
+impl Copy for FaxError {}
+
+fn fax_error_rank(e: FaxError) -> u8 {
+    return match e {
+        FaxError.UnexpectedEof => 0,
+        FaxError.InvalidCode => 1,
+        FaxError.InvalidParams => 2,
+        FaxError.LineOverflow => 3,
+        FaxError.DamagedRow => 4,
+    };
+}
+
+impl cmp.Eq for FaxError {
+    fn eq(&self, other: &Self) -> bool {
+        return fax_error_rank(*self) == fax_error_rank(*other);
+    }
+}
+
+pub struct FaxParams {
+    pub k: i32,
+    pub end_of_line: bool,
+    pub encoded_byte_align: bool,
+    pub columns: u32,
+    pub rows: u32,
+    pub end_of_block: bool,
+    pub black_is_1: bool,
+    pub damaged_rows_before_error: u32,
+}
+
+impl Copy for FaxParams {}
+
+pub const DEFAULT_PARAMS: FaxParams = FaxParams.{
+    k: 0,
+    end_of_line: false,
+    encoded_byte_align: false,
+    columns: 1728,
+    rows: 0,
+    end_of_block: true,
+    black_is_1: false,
+    damaged_rows_before_error: 0,
+};
+
+view struct BitReader {
+    data: &[u8],
+    pos: usize,
+    bit_buf: u64,
+    bit_len: u8,
+}
+
+impl BitReader {
+    fn new(data: &[u8]) -> BitReader from data {
+        return BitReader.{ data: data, pos: 0, bit_buf: 0, bit_len: 0 };
+    }
+
+    fn is_eof(&self) -> bool {
+        return self.bit_len == 0 && self.pos >= self.data.len();
+    }
+
+    fn bits_remaining(&self) -> u64 {
+        let bytes_left = if self.pos < self.data.len() then self.data.len() - self.pos else 0;
+        return (self.bit_len as u64) + (bytes_left as u64) * 8;
+    }
+
+    fn is_trailing_zero_pad(&mut self) -> bool {
+        self.refill();
+        return self.pos == self.data.len() && self.bit_len < 8 && self.bit_buf == 0;
+    }
+
+    fn refill(&mut self) {
+        let data = self.data;
+        let mut pos = self.pos;
+        let mut buf = self.bit_buf;
+        let mut len = self.bit_len;
+        while len <= 32 && pos + 4 <= data.len() {
+            let w = ((data[pos] as u64) << 24)
+                | ((data[pos + 1] as u64) << 16)
+                | ((data[pos + 2] as u64) << 8)
+                | (data[pos + 3] as u64);
+            let shift = (32 - len) as u64;
+            buf = buf | (w << shift);
+            pos = pos + 4;
+            len = len + 32;
+        }
+        while len <= 56 && pos < data.len() {
+            let b = data[pos] as u64;
+            let shift = (56 - len) as u64;
+            buf = buf | (b << shift);
+            pos = pos + 1;
+            len = len + 8;
+        }
+        self.pos = pos;
+        self.bit_buf = buf;
+        self.bit_len = len;
+    }
+
+    fn peek_bits(&self, n: u8) -> u32 {
+        if n == 0 {
+            return 0;
+        }
+        return (self.bit_buf >> ((64 - n) as u64)) as% u32;
+    }
+
+    fn drop_bits(&mut self, n: u8)
+        requires(n <= self.bit_len) {
+        if n >= 64 {
+            self.bit_buf = 0;
+            self.bit_len = 0;
+        } else {
+            self.bit_buf = self.bit_buf << (n as u64);
+            self.bit_len = self.bit_len - n;
+        }
+    }
+
+    fn read_bit(&mut self) -> Result<u8, FaxError> {
+        if self.bit_len == 0 {
+            if self.pos >= self.data.len() {
+                return Result.Err(FaxError.UnexpectedEof);
+            }
+            self.refill();
+        }
+        let bit = ((self.bit_buf >> 63) & 1) as% u8;
+        self.bit_buf = self.bit_buf << 1;
+        self.bit_len = self.bit_len - 1;
+        return Result.Ok(bit);
+    }
+
+    fn align_byte(&mut self) {
+        let rem = self.bit_len & 7;
+        if rem != 0 {
+            self.bit_buf = self.bit_buf << (rem as u64);
+            self.bit_len = self.bit_len - rem;
+        }
+    }
+
+    // Consume zero bits until a terminating `1` bit. Returns `None` on EOF before `1`.
+    fn skip_zeros_to_one(&mut self, initial_zeros: u32) -> Result<Option<u32>, FaxError> {
+        let mut zeros = initial_zeros;
+        loop {
+            if self.bit_len == 0 {
+                if self.pos >= self.data.len() {
+                    return Result.Ok(Option.None);
+                }
+                self.refill();
+            }
+            let lz = self.bit_buf.clz() as% u8;
+            if lz < self.bit_len {
+                let total = (zeros as u64) + (lz as u64);
+                if total > 65536 {
+                    return Result.Err(FaxError.InvalidCode);
+                }
+                self.drop_bits(lz + 1);
+                return Result.Ok(Option.Some(total as% u32));
+            }
+            let step = self.bit_len;
+            let total = (zeros as u64) + (step as u64);
+            if total > 65536 {
+                return Result.Err(FaxError.InvalidCode);
+            }
+            zeros = total as% u32;
+            self.drop_bits(step);
+        }
+    }
+
+    // Consume an optional zero-padded EOL (`000000000001`). Returns true if an EOL was read.
+    fn try_read_eol_from_zeros(&mut self, initial_zeros: u32) -> Result<bool, FaxError> {
+        return match self.skip_zeros_to_one(initial_zeros)? {
+            Option.Some(zeros) => Result.Ok(zeros >= 11),
+            Option.None => Result.Ok(false),
+        };
+    }
+}
+
+struct BitWriter {
+    out: vec.Vec<u8>,
+    buf: u64,
+    bits_used: u8,
+}
+
+impl BitWriter {
+    fn new() -> BitWriter {
+        return BitWriter.{ out: vec.Vec::<u8>.new(), buf: 0, bits_used: 0 };
+    }
+
+    fn with_capacity(cap: usize) -> BitWriter {
+        return BitWriter.{ out: vec.Vec::<u8>.with_capacity(cap), buf: 0, bits_used: 0 };
+    }
+
+    fn flush_quad(&mut self) {
+        let w = (self.buf >> 32) as% u32;
+        self.out.extend_from_slice(&[
+            ((w >> 24) & 0xFF) as% u8,
+            ((w >> 16) & 0xFF) as% u8,
+            ((w >> 8) & 0xFF) as% u8,
+            (w & 0xFF) as% u8,
+        ]);
+        self.buf = self.buf << 32;
+        self.bits_used = self.bits_used - 32;
+    }
+
+    fn flush_bytes(&mut self) {
+        while self.bits_used >= 8 {
+            let byte = (self.buf >> 56) as% u8;
+            self.out.push(byte);
+            self.buf = self.buf << 8;
+            self.bits_used = self.bits_used - 8;
+        }
+    }
+
+    fn write_bit(&mut self, bit: u8) {
+        let shift = (63 - self.bits_used) as u64;
+        self.buf = self.buf | (((bit & 1) as u64) << shift);
+        self.bits_used = self.bits_used + 1;
+        if self.bits_used >= 32 {
+            self.flush_quad();
+        }
+    }
+
+    fn write_bits(&mut self, code: u16, len: u8)
+        requires(len <= 16) {
+        if len == 0 {
+            return;
+        }
+        let mask = (1 << (len as u64)) - 1;
+        let bits = (code as u64) & mask;
+        let shift = (64 - self.bits_used - len) as u64;
+        self.buf = self.buf | (bits << shift);
+        self.bits_used = self.bits_used + len;
+        if self.bits_used >= 32 {
+            self.flush_quad();
+        }
+    }
+
+    fn write_eol(&mut self) {
+        self.write_bits(0x0001, 12);
+    }
+
+    fn align_byte(&mut self) {
+        self.flush_bytes();
+        if self.bits_used > 0 {
+            let byte = (self.buf >> 56) as% u8;
+            self.out.push(byte);
+            self.buf = 0;
+            self.bits_used = 0;
+        }
+    }
+
+    fn finish(self) -> vec.Vec<u8> {
+        let mut s = self;
+        s.align_byte();
+        let BitWriter.{ out, buf: _, bits_used: _ } = s;
+        return out;
+    }
+}
+
+enum RunToken {
+    Run(u32),
+    Eol,
+}
+
+impl Copy for RunToken {}
+
+impl cmp.Eq for RunToken {
+    fn eq(&self, other: &Self) -> bool {
+        return match *self {
+            RunToken.Run(va) => match *other {
+                RunToken.Run(vb) => va == vb,
+                RunToken.Eol => false,
+            },
+            RunToken.Eol => match *other {
+                RunToken.Run(_) => false,
+                RunToken.Eol => true,
+            },
+        };
+    }
+}
+
+fn decode_huff_token(reader: &mut BitReader, color: u8) -> Result<RunToken, FaxError> {
+    if reader.bit_len < 13 {
+        reader.refill();
+    }
+    let mut entry: u16 = 0;
+    if color == 0 {
+        let p9 = reader.peek_bits(9) as usize;
+        entry = if p9 >= 4 then tables.WHITE_L1[p9] else tables.WHITE_L2[(reader.peek_bits(12) & 31) as usize];
+    } else {
+        let p8 = reader.peek_bits(8) as usize;
+        entry = if p8 >= 16 then tables.BLACK_L1[p8] else tables.BLACK_L2[(reader.peek_bits(13) & 511) as usize];
+    }
+    if entry == 0 {
+        return Result.Err(FaxError.InvalidCode);
+    }
+    let clen = (entry >> 12) as% u8;
+    if clen > reader.bit_len {
+        return Result.Err(FaxError.UnexpectedEof);
+    }
+    reader.drop_bits(clen);
+    let kind = (entry >> 10) & 3;
+    if kind == tables.LUT_KIND_EOL {
+        return match reader.skip_zeros_to_one(11)? {
+            Option.Some(_) => Result.Ok(RunToken.Eol),
+            Option.None => Result.Err(FaxError.UnexpectedEof),
+        };
+    }
+    let val = (entry & 0x03FF) as u32;
+    if kind == tables.LUT_KIND_MAKEUP {
+        return Result.Ok(RunToken.Run(val << 6));
+    }
+    return Result.Ok(RunToken.Run(val));
+}
+
+fn decode_color_run(reader: &mut BitReader, color: u8) -> Result<RunToken, FaxError> {
+    let mut total: u32 = 0;
+    loop {
+        match decode_huff_token(reader, color)? {
+            RunToken.Eol => {
+                if total != 0 {
+                    return Result.Err(FaxError.InvalidCode);
+                }
+                return Result.Ok(RunToken.Eol);
+            }
+            RunToken.Run(r) => {
+                total = total + (r as u32);
+                if total > MAX_COLUMNS {
+                    return Result.Err(FaxError.LineOverflow);
+                }
+                if r < 64 {
+                    return Result.Ok(RunToken.Run(total));
+                }
+            }
+        }
+    }
+}
+
+fn scan_until_ne(buf: &[u8], start: usize, end: usize, val: u8) -> usize {
+    let s = &buf[start..end];
+    let n = s.len();
+    let mut i: usize = 0;
+    let cvec = u8x16.splat(val);
+    while i + 16 <= n {
+        let v = u8x16.load(s, i);
+        let diff = ~(v == cvec).to_bits();
+        if diff == 0 {
+            i = i + 16;
+        } else {
+            return start + i + (diff.ctz() as usize);
+        }
+    }
+    while i < n {
+        if s[i] != val {
+            return start + i;
+        }
+        i = i + 1;
+    }
+    return end;
+}
+
+fn fill_run(dst: &mut [u8], start: usize, end: usize, val: u8) {
+    if start < end {
+        dst[start..end].fill(val);
+    }
+}
+
+fn find_b1(ref_line: &[u8], a0: i32, color: u8, cols: i32) -> i32 {
+    let start_i = (a0 < 0).select(0, a0 + 1);
+    if start_i >= cols {
+        return cols;
+    }
+    let cols_u = cols as% usize;
+    let mut i = start_i as% usize;
+    let opp = 1 - color;
+
+    if ref_line[i] == opp {
+        let prev = if i == 0 then 0 else ref_line[i - 1];
+        if prev != opp {
+            return i as% i32;
+        }
+        i = scan_until_ne(ref_line, i + 1, cols_u, opp);
+    }
+
+    return match ref_line[i..cols_u].find_byte(opp) {
+        Option.Some(off) => (i + off) as% i32,
+        Option.None => cols,
+    };
+}
+
+fn find_b2(ref_line: &[u8], b1: i32, cols: i32) -> i32 {
+    if b1 >= cols {
+        return cols;
+    }
+    let b1_u = b1 as% usize;
+    let c = ref_line[b1_u];
+    return scan_until_ne(ref_line, b1_u + 1, cols as% usize, c) as% i32;
+}
+
+enum Mode2d {
+    Pass,
+    Horiz,
+    Vert(i32),
+    Eol,
+}
+
+impl Copy for Mode2d {}
+
+impl cmp.Eq for Mode2d {
+    fn eq(&self, other: &Self) -> bool {
+        return match *self {
+            Mode2d.Pass => match *other { Mode2d.Pass => true, _ => false },
+            Mode2d.Horiz => match *other { Mode2d.Horiz => true, _ => false },
+            Mode2d.Eol => match *other { Mode2d.Eol => true, _ => false },
+            Mode2d.Vert(da) => match *other { Mode2d.Vert(db) => da == db, _ => false },
+        };
+    }
+}
+
+fn read_2d_mode(reader: &mut BitReader, min_eol_zeros: u32) -> Result<Mode2d, FaxError> {
+    if reader.bit_len < 7 {
+        reader.refill();
+    }
+    let entry = tables.MODE_2D_LUT[reader.peek_bits(7) as usize];
+    let clen = entry >> 4;
+    if clen > reader.bit_len {
+        return Result.Err(FaxError.UnexpectedEof);
+    }
+    reader.drop_bits(clen);
+    let cid = entry & 0x0F;
+    if cid == 3 {
+        return Result.Ok(Mode2d.Vert(0));
+    }
+    if cid == 4 {
+        return Result.Ok(Mode2d.Vert(1));
+    }
+    if cid == 5 {
+        return Result.Ok(Mode2d.Vert(-1));
+    }
+    if cid == 2 {
+        return Result.Ok(Mode2d.Horiz);
+    }
+    if cid == 1 {
+        return Result.Ok(Mode2d.Pass);
+    }
+    if cid == 6 {
+        return Result.Ok(Mode2d.Vert(2));
+    }
+    if cid == 7 {
+        return Result.Ok(Mode2d.Vert(-2));
+    }
+    if cid == 8 {
+        return Result.Ok(Mode2d.Vert(3));
+    }
+    if cid == 9 {
+        return Result.Ok(Mode2d.Vert(-3));
+    }
+    // 6 leading zeros: only valid as part of an EOL (>= min_eol_zeros zeros + 1).
+    return match reader.skip_zeros_to_one(6)? {
+        Option.Some(zeros) => if zeros >= min_eol_zeros then Result.Ok(Mode2d.Eol) else Result.Err(FaxError.InvalidCode),
+        Option.None => Result.Err(FaxError.UnexpectedEof),
+    };
+}
+
+// Row decoders. The hot paths are straight-line code (`select`, non-short-circuit `&`/`|` on bools) with few branches
+// that depend on the data; what they do not take goes to a general path that runs the reference logic on the
+// `BitReader` itself.
+//
+// Fast-path bit state lives in locals: `pos` (bytes loaded, into `padded` = the input followed by zero bytes), `buf`
+// (next bits, MSB first), `len` (bits in `buf`, counting padding; past them `buf` holds more of the next bits or
+// zeros) and `rem` (real input bits not yet consumed). Codes are accepted only if they fit in `rem`, the same test the
+// reader makes once it has buffered all remaining input. `sync_out` converts to the reader's state at the same stream
+// position.
+//
+// Changing-element lists: `list[1..=m]` are a row's changing elements, strictly increasing and below `cols` (an equal
+// pair cancels). `list[0]` is -1, a guard no position equals, and at least three `cols` sentinels follow. The lists
+// have `LIST_EXTRA` entries more than the row has columns. Element `i` ends a run of colour `(i - 1) & 1` (0 = white),
+// so the colour being decoded is the parity of the number of elements written so far.
+
+const LIST_EXTRA: usize = 12;
+
+static VERT_DELTA: [i32; 16] = [0, 0, 0, 0, 1, -1, 2, -2, 3, -3, 0, 0, 0, 0, 0, 0];
+
+// Zero bytes after the input in `padded`: the fast path loads 8 bytes at a time and holds at most 8 bytes past the
+// consumed position.
+const INPUT_PAD: usize = 24;
+
+// Decoded row: the number of its changing elements, and whether all of them are those of the reference row.
+struct Row {
+    n: usize,
+    same: bool,
+}
+
+impl Copy for Row {}
+
+// LUT entry of the Modified Huffman code (`color` 0 = white, 1 = black) at the top of `buf`:
+// bits 12..15 code length, 10..11 kind, 0..9 value (0 = invalid).
+fn huff_entry(buf: u64, color: u32) -> u16 {
+    let p9 = (buf >> 55) as% usize;
+    let w = (p9 >= 4).select(tables.WHITE_L1[p9], tables.WHITE_L2[((buf >> 52) & 31) as% usize]);
+    let p8 = p9 >> 1;
+    let b = (p8 >= 16).select(tables.BLACK_L1[p8], tables.BLACK_L2[((buf >> 51) & 511) as% usize]);
+    return (color == 0).select(w, b);
+}
+
+// Run of `color` at the top of `buf`, as `length << 8 | bits`: at most one make-up code and a terminating code (26
+// bits), else 0.
+fn short_run(buf: u64, color: u32) -> u32 {
+    let e = huff_entry(buf, color);
+    let c = (e >> 12) as u32;
+    let v = (e & 0x03FF) as u32;
+    let kind = (e >> 10) & 3;
+    if kind == tables.LUT_KIND_TERM {
+        return (v << 8) | c;
+    }
+    if kind != tables.LUT_KIND_MAKEUP {
+        return 0;
+    }
+    let e2 = huff_entry(buf <<% (c as u64), color);
+    let run = ((v << 6) + ((e2 & 0x03FF) as u32)) << 8;
+    return (((e2 >> 10) & 3) == tables.LUT_KIND_TERM).select(run | (c + ((e2 >> 12) as u32)), 0);
+}
+
+// The big-endian `u64` at bytes `pos..pos + 8` of `s`; needs `pos + 16 <= s.len()`. JBIG2 uses it too.
+pub fn load_be64(s: &[u8], pos: usize) -> u64 {
+    return u8x16.load(s, pos).bitcast::<u64x2>().bswap().extract::<0>();
+}
+
+// The reader's `pos`, `bit_buf`, `bit_len` and remaining bits for a fast path, which has at most 63 bits in `buf`: of a
+// full buffer the last byte is loaded again.
+fn sync_in(reader: &BitReader) -> (usize, u64, u32, u64) {
+    let full = reader.bit_len == 64;
+    return (reader.pos - (full as usize), reader.bit_buf, full.select(56u8, reader.bit_len) as u32, reader.bits_remaining());
+}
+
+fn sync_out(reader: &mut BitReader, pos: usize, buf: u64, len: u32, rem: u64) {
+    let real_len = reader.data.len();
+    let real_bits = ((len as u64) <= rem).select(len, rem as% u32);
+    reader.pos = (pos <= real_len).select(pos, real_len);
+    // The reader wants zeros past its bits.
+    reader.bit_buf = buf & ~((real_bits < 64).select(0xFFFF_FFFF_FFFF_FFFFu64 >>% (real_bits as u64), 0));
+    reader.bit_len = real_bits as% u8;
+}
+
+// Appends changing element `x` to the `n` of `list` when `keep`, cancelling an equal last element; returns the new
+// count. Branchless: the slot is written either way.
+fn put_change(list: &mut [i32], n: usize, x: i32, keep: bool) -> usize {
+    let dup = list[n] == x;
+    list[n + 1] = x;
+    return keep.select(dup.select(n -% 1, n +% 1), n);
+}
+
+fn put_sentinels(list: &mut [i32], n: usize, cols: i32) {
+    i32x4.splat(cols).store(list, n + 1);
+}
+
+// Decodes a one-dimensional row into `cur`; `None` for a row that is only an EOL.
+fn decode_1d_row(reader: &mut BitReader, padded: &[u8], cur: &mut [i32], cols: i32) -> Result<Option<Row>, FaxError> {
+    let (pos_in, buf_in, len_in, rem_in) = sync_in(reader);
+    let mut pos = pos_in;
+    let mut buf = buf_in;
+    let mut len = len_in;
+    let mut rem = rem_in;
+    let mut n: usize = 0;
+    let mut x: i32 = 0;
+    let mut color: u32 = 0;
+
+    while x < cols {
+        // At least 56 bits; `pos` stays below the input length + 8.
+        if len < 26 {
+            buf = buf | (load_be64(padded, pos) >>% (len as u64));
+            pos = pos +% (((63 -% len) >> 3) as usize);
+            len = len | 56;
+        }
+        let r = short_run(buf, color);
+        let bits = r & 0xFF;
+        let nx = x +% ((r >> 8) as% i32);
+        if (r != 0) & ((bits as u64) <= rem) & (nx <= cols) {
+            buf = buf <<% (bits as u64);
+            len = len -% bits;
+            rem = rem -% (bits as u64);
+            x = nx;
+        } else {
+            sync_out(reader, pos, buf, len, rem);
+            match decode_color_run(reader, color as% u8)? {
+                RunToken.Eol => {
+                    if x == 0 {
+                        return Result.Ok(Option.None);
+                    }
+                    return Result.Err(FaxError.InvalidCode);
+                }
+                RunToken.Run(run) => {
+                    if run > ((cols - x) as% u32) {
+                        return Result.Err(FaxError.LineOverflow);
+                    }
+                    x = x + (run as% i32);
+                }
+            }
+            let (gpos, gbuf, glen, grem) = sync_in(reader);
+            pos = gpos;
+            buf = gbuf;
+            len = glen;
+            rem = grem;
+        }
+        n = put_change(cur, n, x, x < cols);
+        color = color ^ 1;
+    }
+
+    sync_out(reader, pos, buf, len, rem);
+    put_sentinels(cur, n, cols);
+    return Result.Ok(Option.Some(Row.{ n: n, same: false }));
+}
+
+// Decodes a two-dimensional row against the `m` changing elements of `refs` into `cur`; `None` for a row that is only
+// an EOL.
+fn decode_2d_row(
+    reader: &mut BitReader,
+    padded: &[u8],
+    refs: &[i32],
+    m: usize,
+    cur: &mut [i32],
+    cols: i32,
+    first_min_eol_zeros: u32,
+) -> Result<Option<Row>, FaxError>
+    requires(cols > 0 && refs.len() == cur.len() && refs.len() >= m + LIST_EXTRA) {
+    let (pos_in, buf_in, len_in, rem_in) = sync_in(reader);
+    let mut pos = pos_in;
+    let mut buf = buf_in;
+    let mut len = len_in;
+    let mut rem = rem_in;
+    let mut n: usize = 0;
+    let mut same = true;
+    let mut a0: i32 = -1;
+    let mut steps: i32 = 0;
+    let max_steps = cols + 4;
+    // b1 is `refs[bi]`: the first element past `a0` that ends a run of the current colour, so `bi` and `n` differ in
+    // parity. Inside the loop `a0 < cols`, so `bi <= m + 2`.
+    let mut bi: usize = 1;
+
+    // Fast-path arithmetic wraps (`+%`, `-%`): the operands are bounded as noted.
+    loop {
+        // At least 56 bits; `pos` stays below the input length + 8.
+        buf = buf | (load_be64(padded, pos) >>% (len as u64));
+        pos = pos +% (((63 -% len) >> 3) as usize);
+        len = len | 56;
+
+        // Vertical mode 0 (a1 = b1) is one 1-bit and in runs copies the reference: the element after b1 is the next
+        // b1. Up to the `cols` that ends the row, and no more than leaves the bits of another mode. Padding is zeros,
+        // so these bits are real ones.
+        let to_end = (bi <= m).select(m +% 2 -% bi, 1);
+        let ones = ((~buf).clz() as% usize).min(48);
+        let take = ones.min(to_end);
+        i32x4.load(refs, bi).store(cur, n + 1);
+        if take > 4 {
+            let mut j = 4usize;
+            while j < take {
+                i32x4.load(refs, bi + j).store(cur, n + 1 + j);
+                j = j + 4;
+            }
+        }
+        steps = steps +% (take as% i32);
+        if steps > max_steps {
+            sync_out(reader, pos, buf, len, rem);
+            return Result.Err(FaxError.InvalidCode);
+        }
+        bi = bi +% take;
+        n = n +% take;
+        a0 = (take > 0).select(refs[bi -% 1], a0);
+        buf = buf <<% (take as u64);
+        len = len -% (take as% u32);
+        rem = rem -% (take as u64);
+        if a0 >= cols {
+            // The last one was the end of the row.
+            n = n -% 1;
+            break;
+        }
+
+        // The mode after them.
+        let mentry = tables.MODE_2D_LUT[(buf >> 57) as% usize];
+        let mlen = (mentry >> 4) as u32;
+        let cid = mentry & 0x0F;
+        let start = a0.max(0);
+        steps = steps +% 1;
+        let ok = (steps <= max_steps) & ((mlen as u64) <= rem);
+        let is_vert = cid >= 3;
+        let na0 = is_vert.select(refs[bi] +% VERT_DELTA[cid as usize], refs[bi +% 1]);
+        if ok & (is_vert | (cid == 1)) & (na0 >= start) & (na0 <= cols) {
+            // Vertical (a1 = b1 + delta, the colour changes) or pass (a0 = b2) mode.
+            buf = buf <<% (mlen as u64);
+            len = len -% mlen;
+            rem = rem -% (mlen as u64);
+            same = same & (cid == 3);
+            n = put_change(cur, n, na0, is_vert & (na0 < cols));
+            a0 = na0;
+            if a0 >= cols {
+                break;
+            }
+            // Of the other colour's elements those up to `bi - 3` are not past the old `a0`.
+            bi = is_vert.select((refs[bi -% 1] > a0).select(bi -% 1, bi +% 1), bi +% 2);
+            while refs[bi] <= a0 {
+                bi = bi +% 2;
+            }
+            continue;
+        }
+
+        if ok & (cid == 2) {
+            // Horizontal mode: two runs, together at most 55 bits with the mode.
+            buf = buf | (load_be64(padded, pos) >>% (len as u64));
+            pos = pos +% (((63 -% len) >> 3) as usize);
+            len = len | 56;
+            let color = (n as% u32) & 1;
+            let r1 = short_run(buf << 3, color);
+            let b1 = 3 +% (r1 & 0xFF);
+            let r2 = short_run(buf <<% (b1 as u64), color ^ 1);
+            let bits = b1 +% (r2 & 0xFF);
+            let mid = start +% ((r1 >> 8) as% i32);
+            let end = mid +% ((r2 >> 8) as% i32);
+            if (r1 != 0) & (r2 != 0) & ((bits as u64) <= rem) & (end <= cols) {
+                buf = buf <<% (bits as u64);
+                len = len -% bits;
+                rem = rem -% (bits as u64);
+                same = false;
+                n = put_change(cur, n, mid, mid < cols);
+                n = put_change(cur, n, end, end < cols);
+                a0 = end;
+                if a0 >= cols {
+                    break;
+                }
+                while refs[bi] <= a0 {
+                    bi = bi +% 2;
+                }
+                continue;
+            }
+        }
+
+        // General path: the reference decoder on the reader for this one mode.
+        sync_out(reader, pos, buf, len, rem);
+        if steps > max_steps {
+            return Result.Err(FaxError.InvalidCode);
+        }
+        let min_eol = (a0 < 0).select(first_min_eol_zeros, 11);
+        match read_2d_mode(reader, min_eol)? {
+            Mode2d.Eol => {
+                if a0 < 0 {
+                    return Result.Ok(Option.None);
+                }
+                return Result.Err(FaxError.InvalidCode);
+            }
+            // The fast path takes every one that stays in the row.
+            Mode2d.Pass => { return Result.Err(FaxError.LineOverflow); }
+            Mode2d.Vert(_) => { return Result.Err(FaxError.LineOverflow); }
+            Mode2d.Horiz => {
+                let color = (n & 1) as% u8;
+                let mut r1: i32 = 0;
+                match decode_color_run(reader, color)? {
+                    RunToken.Run(v) => { r1 = v as% i32; }
+                    RunToken.Eol => { return Result.Err(FaxError.InvalidCode); }
+                }
+                if start + r1 > cols {
+                    return Result.Err(FaxError.LineOverflow);
+                }
+                let mut r2: i32 = 0;
+                match decode_color_run(reader, color ^ 1)? {
+                    RunToken.Run(v) => { r2 = v as% i32; }
+                    RunToken.Eol => { return Result.Err(FaxError.InvalidCode); }
+                }
+                let hm = start + r1;
+                let he = hm + r2;
+                if he > cols {
+                    return Result.Err(FaxError.LineOverflow);
+                }
+                same = false;
+                n = put_change(cur, n, hm, hm < cols);
+                n = put_change(cur, n, he, he < cols);
+                a0 = he;
+            }
+        }
+        let (gpos, gbuf, glen, grem) = sync_in(reader);
+        pos = gpos;
+        buf = gbuf;
+        len = glen;
+        rem = grem;
+        if a0 >= cols {
+            break;
+        }
+        while refs[bi] <= a0 {
+            bi = bi +% 2;
+        }
+    }
+
+    sync_out(reader, pos, buf, len, rem);
+    put_sentinels(cur, n, cols);
+    return Result.Ok(Option.Some(Row.{ n: n, same: same & (n == m) }));
+}
+
+// Lookup indices that move bytes up by `n`, loaded at `16 - n`: an index past 15 reads 0.
+static BYTES_UP: [u8; 32] = [
+    0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
+];
+
+// Appends packed rows to `out`.
+struct Painter {
+    out: vec.Vec<u8>,
+    row_bytes: usize,
+    // Value of 8 white pixels.
+    white: u8,
+    // One bit per changing element; zeros between rows. 16-byte blocks, and room for an element at the row's end.
+    marks: vec.Vec<u8>,
+}
+
+impl Painter {
+    fn finish(self) -> vec.Vec<u8> {
+        let Painter.{ out, row_bytes: _, white: _, marks: _ } = self;
+        return out;
+    }
+
+    // Appends the row with the `row.n` changing elements in `list`; `row.same`: they are those of the last row.
+    fn emit(&mut self, list: &[i32], row: Row) -> Result<(), FaxError> {
+        let row_bytes = self.row_bytes;
+        let base = self.out.len();
+        if base + row_bytes > MAX_OUTPUT_BYTES {
+            return Result.Err(FaxError.InvalidParams);
+        }
+        self.out.resize(base + row_bytes, self.white);
+        if row.n == 0 {
+            return Result.Ok(());
+        }
+        let out = self.out.as_mut_slice();
+        if row.same && base >= row_bytes {
+            // SIMD copy of the row before.
+            let dst_at = base - row_bytes;
+            let two = &mut out[dst_at..dst_at + 2 * row_bytes];
+            let mut i = 0usize;
+            while i + 16 <= row_bytes {
+                u8x16.load(two, i).store(two, row_bytes + i);
+                i = i + 16;
+            }
+            while i < row_bytes {
+                two[row_bytes + i] = two[i];
+                i = i + 1;
+            }
+            return Result.Ok(());
+        }
+        // A mark at every change; the XOR of all marks up to a pixel is its colour. An odd count leaves a run open up
+        // to the sentinel, the end of the row.
+        let marks = self.marks.as_mut_slice();
+        let elems = &list[1..1 + ((row.n + 1) & ~1usize)];
+        for x_ref in elems {
+            let x = *x_ref as% u32;
+            let at = (x >> 3) as usize;
+            marks[at] = marks[at] ^ (0x80u8 >>% ((x & 7) as% u8));
+        }
+        let dst = &mut out[base..base + row_bytes];
+        let white = u8x16.splat(self.white);
+        let zero = u8x16.splat(0);
+        let mut carry = zero;
+        let up1 = u8x16.load(&BYTES_UP, 15);
+        let up2 = u8x16.load(&BYTES_UP, 14);
+        let up4 = u8x16.load(&BYTES_UP, 12);
+        let up8 = u8x16.load(&BYTES_UP, 8);
+        let ones = u8x16.splat(1);
+        let mut at = ((elems[0] as% u32) >> 7) as usize * 16;
+        let last = ((elems[elems.len() - 1] as% u32) >> 7) as usize * 16;
+        while at <= last {
+            let mut v = u8x16.load(marks, at);
+            zero.store(marks, at);
+            // Within each byte, then the last pixel of each byte into those after it.
+            v = v ^ (v >> 1);
+            v = v ^ (v >> 2);
+            v = v ^ (v >> 4);
+            let last_px = zero -% (v & ones);
+            let mut p = last_px ^ last_px.lookup(up1);
+            p = p ^ p.lookup(up2);
+            p = p ^ p.lookup(up4);
+            p = p ^ p.lookup(up8);
+            // `p` counts a byte's own last pixel, which `v` already has.
+            v = v ^ p ^ last_px ^ carry ^ white;
+            carry = carry ^ p.permute::<[15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15]>();
+            if at + 16 <= row_bytes {
+                v.store(dst, at);
+            } else {
+                let mut part: [u8; 16] = [0; 16];
+                v.store(&mut part, 0);
+                for i in at..row_bytes {
+                    dst[i] = part[i - at];
+                }
+            }
+            at = at + 16;
+        }
+        return Result.Ok(());
+    }
+}
+
+fn pack_row(cur_line: &[u8], cols: usize, black_is_1: bool, out: &mut vec.Vec<u8>) -> Result<(), FaxError> {
+    let row_bytes = (cols + 7) / 8;
+    if out.len() + row_bytes > MAX_OUTPUT_BYTES {
+        return Result.Err(FaxError.InvalidParams);
+    }
+    let row = &cur_line[0..cols];
+    let flip = black_is_1.select(0x00u8, 0xFFu8);
+    let mut x: usize = 0;
+    while x + 8 <= row.len() {
+        let byte = (row[x] << 7)
+            | (row[x + 1] << 6)
+            | (row[x + 2] << 5)
+            | (row[x + 3] << 4)
+            | (row[x + 4] << 3)
+            | (row[x + 5] << 2)
+            | (row[x + 6] << 1)
+            | row[x + 7];
+        out.push(byte ^ flip);
+        x = x + 8;
+    }
+    if x < row.len() {
+        let mut byte: u8 = 0;
+        let mut shift: u8 = 7;
+        while x < row.len() {
+            byte = byte | ((row[x] & 1) << shift);
+            x = x + 1;
+            shift = shift - 1;
+        }
+        out.push(byte ^ flip);
+    }
+    return Result.Ok(());
+}
+
+fn resync_to_eol(reader: &mut BitReader) -> bool {
+    let mut zeros: u32 = 0;
+    loop {
+        if reader.is_eof() {
+            return false;
+        }
+        match reader.read_bit() {
+            Result.Ok(b) => {
+                if b == 0 {
+                    zeros = zeros + 1;
+                } else {
+                    if zeros >= 11 {
+                        return true;
+                    }
+                    zeros = 0;
+                }
+            }
+            Result.Err(_) => { return false; }
+        }
+    }
+}
+
+pub fn decode(data: &[u8], params: FaxParams) -> Result<vec.Vec<u8>, FaxError> {
+    if params.columns == 0 || params.columns > MAX_COLUMNS {
+        return Result.Err(FaxError.InvalidParams);
+    }
+    let cols = params.columns as usize;
+    let cols_u = params.columns;
+    let row_bytes = (cols + 7) / 8;
+    let mut init_cap: usize = 0;
+    if params.rows > 0 {
+        let total_u64 = (params.rows as u64) * (row_bytes as u64);
+        if total_u64 > (MAX_OUTPUT_BYTES as u64) {
+            return Result.Err(FaxError.InvalidParams);
+        }
+        init_cap = total_u64 as% usize;
+    }
+
+    let mut reader = BitReader.new(data);
+    let mut page = Painter.{
+        out: vec.Vec::<u8>.new(),
+        row_bytes: row_bytes,
+        white: params.black_is_1.select(0x00u8, 0xFF),
+        marks: vec.Vec.filled((cols / 128 + 1) * 16, 0u8),
+    };
+    if init_cap > 0 {
+        page.out.reserve(init_cap);
+    }
+
+    // Changing-element lists of the reference and current rows (see `decode_2d_row`).
+    let cols_i = cols as% i32;
+    let mut ref_changes = vec.Vec.filled(cols + LIST_EXTRA, cols_i);
+    ref_changes[0] = -1;
+    let mut cur_changes = vec.Vec.filled(cols + LIST_EXTRA, cols_i);
+    cur_changes[0] = -1;
+    let mut ref_row = Row.{ n: 0, same: false };
+    let mut padded = vec.Vec::<u8>.with_capacity(data.len() + INPUT_PAD);
+    padded.extend_from_slice(data);
+    padded.extend_from_slice(&[0u8; INPUT_PAD]);
+
+    if params.k < 0 {
+        // Group 4 (MMR, ITU-T T.6)
+        let mut row_idx: u32 = 0;
+        loop {
+            if params.rows > 0 && row_idx >= params.rows {
+                break;
+            }
+            if params.encoded_byte_align {
+                reader.align_byte();
+            }
+            if reader.is_eof() {
+                if params.rows == 0 {
+                    break;
+                }
+                return Result.Err(FaxError.UnexpectedEof);
+            }
+            if params.rows == 0 && reader.is_trailing_zero_pad() {
+                // Only trailing zero-padding bits remain when rows == 0 and no EOFB was required.
+                break;
+            }
+            let row = decode_2d_row(&mut reader, padded.as_slice(), ref_changes.as_slice(), ref_row.n, cur_changes.as_mut_slice(), cols_i, 11)?;
+            let Option.Some(cur_row) = row else {
+                if !params.end_of_block {
+                    return Result.Err(FaxError.InvalidCode);
+                }
+                // EOFB consists of two 12-bit EOLs; consume second EOL and stop.
+                let second_eol = reader.try_read_eol_from_zeros(0)?;
+                if !second_eol && !(params.rows == 0 && reader.is_eof()) {
+                    return Result.Err(FaxError.InvalidCode);
+                }
+                break;
+            };
+            page.emit(cur_changes.as_slice(), cur_row)?;
+            mem.swap(&mut ref_changes, &mut cur_changes);
+            ref_row = cur_row;
+            row_idx = row_idx + 1;
+        }
+        return Result.Ok(page.finish());
+    }
+
+    // Group 3 (k == 0: 1D MH, k > 0: 2D MR)
+    let is_2d = params.k > 0;
+    let mut row_idx: u32 = 0;
+    let mut consecutive_eols: u32 = 0;
+    let mut damaged_streak: u32 = 0;
+    let mut saw_initial_eol = false;
+
+    loop {
+        if params.rows > 0 && row_idx >= params.rows {
+            break;
+        }
+        if !saw_initial_eol && params.encoded_byte_align {
+            reader.align_byte();
+        }
+        if reader.is_eof() {
+            if params.rows == 0 {
+                break;
+            }
+            return Result.Err(FaxError.UnexpectedEof);
+        }
+        if params.rows == 0 && !params.end_of_line && reader.is_trailing_zero_pad() {
+            break;
+        }
+
+        // For Group 3 2D or EndOfLine=true, consume leading EOL if not already consumed.
+        let mut line_is_1d = true;
+        if params.end_of_line || is_2d {
+            if !saw_initial_eol {
+                let found_eol = match reader.skip_zeros_to_one(0)? {
+                    Option.Some(zeros) => zeros >= 11,
+                    Option.None => false,
+                };
+                if !found_eol {
+                    if reader.is_eof() && params.rows == 0 {
+                        break;
+                    }
+                    return Result.Err(FaxError.InvalidCode);
+                }
+            }
+            saw_initial_eol = false;
+
+            if is_2d {
+                if reader.is_eof() {
+                    if params.rows == 0 {
+                        break;
+                    }
+                    return Result.Err(FaxError.UnexpectedEof);
+                }
+                let tag = reader.read_bit()?;
+                line_is_1d = tag == 1;
+                // Check for RTC (consecutive EOLs with 0-bit tag or immediate EOL).
+                if tag == 0 && reader.is_eof() && params.rows == 0 {
+                    break;
+                }
+            } else if params.rows == 0 && (reader.is_eof() || reader.is_trailing_zero_pad()) {
+                // Trailing EOL right at EOF in G3 1D when rows == 0.
+                break;
+            }
+        }
+
+        let row = if line_is_1d then decode_1d_row(&mut reader, padded.as_slice(), cur_changes.as_mut_slice(), cols_i)
+            else decode_2d_row(&mut reader, padded.as_slice(), ref_changes.as_slice(), ref_row.n, cur_changes.as_mut_slice(), cols_i, 10);
+        let mut decoded: Option<Row> = Option.None;
+        let mut row_failed = false;
+        let mut row_err = FaxError.InvalidCode;
+        match row {
+            Result.Ok(v) => { decoded = v; }
+            Result.Err(e) => {
+                row_failed = true;
+                row_err = e;
+            }
+        }
+
+        if !row_failed && decoded.is_none() {
+            consecutive_eols = consecutive_eols + 1;
+            if params.end_of_block && consecutive_eols >= 2 {
+                break;
+            }
+            if params.rows == 0 && reader.is_eof() {
+                break;
+            }
+            // The EOL we just read belongs to the next line or RTC.
+            saw_initial_eol = true;
+            continue;
+        }
+
+        if row_failed {
+            if (params.end_of_line || is_2d) && params.damaged_rows_before_error > 0 && damaged_streak < params.damaged_rows_before_error {
+                damaged_streak = damaged_streak + 1;
+                page.emit(ref_changes.as_slice(), ref_row)?;
+                row_idx = row_idx + 1;
+                if resync_to_eol(&mut reader) {
+                    saw_initial_eol = true;
+                    continue;
+                }
+                if params.rows == 0 {
+                    break;
+                }
+                return Result.Err(FaxError.DamagedRow);
+            }
+            return Result.Err(row_err);
+        }
+
+        consecutive_eols = 0;
+        damaged_streak = 0;
+        let Option.Some(cur_row) = decoded else {
+            return Result.Err(FaxError.InvalidCode);
+        };
+        page.emit(cur_changes.as_slice(), cur_row)?;
+        mem.swap(&mut ref_changes, &mut cur_changes);
+        ref_row = cur_row;
+        row_idx = row_idx + 1;
+    }
+
+    return Result.Ok(page.finish());
+}
+
+// ---- Reference encoder (byte-per-pixel scans + BitWriter) ----
+// The original encoder, kept to check the fast one bit for bit (`fast_encoders_match_reference`).
+
+fn unpack_bitmap_row(
+    bitmap: &[u8],
+    row_idx: usize,
+    cols: usize,
+    row_bytes: usize,
+    black_is_1: bool,
+    dst: &mut [u8],
+) {
+    let base = row_idx * row_bytes;
+    let src = &bitmap[base..base + row_bytes];
+    let dst_row = &mut dst[0..cols];
+    let flip = black_is_1.select(0x00u8, 0xFFu8);
+    let mut bi: usize = 0;
+    let mut x: usize = 0;
+    while x + 8 <= dst_row.len() && bi < src.len() {
+        let b = src[bi] ^ flip;
+        dst_row[x] = (b >> 7) & 1;
+        dst_row[x + 1] = (b >> 6) & 1;
+        dst_row[x + 2] = (b >> 5) & 1;
+        dst_row[x + 3] = (b >> 4) & 1;
+        dst_row[x + 4] = (b >> 3) & 1;
+        dst_row[x + 5] = (b >> 2) & 1;
+        dst_row[x + 6] = (b >> 1) & 1;
+        dst_row[x + 7] = b & 1;
+        bi = bi + 1;
+        x = x + 8;
+    }
+    if x < dst_row.len() && bi < src.len() {
+        let b = src[bi] ^ flip;
+        let mut shift: u8 = 7;
+        while x < dst_row.len() {
+            dst_row[x] = (b >>% shift) & 1;
+            x = x + 1;
+            shift = shift - 1;
+        }
+    }
+}
+
+fn encode_run(w: &mut BitWriter, run_in: u32, color: u8) {
+    let mut run = run_in;
+    while run >= 2560 {
+        let e = tables.ext_makeup_code(2560);
+        w.write_bits(e.code, e.len);
+        run = run - 2560;
+    }
+    if run >= 1792 {
+        let m = ((run / 64) * 64) as% u16;
+        let e = tables.ext_makeup_code(m);
+        w.write_bits(e.code, e.len);
+        run = run - (m as u32);
+    } else if run >= 64 {
+        let m = ((run / 64) * 64) as% u16;
+        let e = if color == 0 then tables.white_makeup_code(m) else tables.black_makeup_code(m);
+        w.write_bits(e.code, e.len);
+        run = run - (m as u32);
+    }
+    let term = if color == 0 then tables.white_term_code(run as% u16) else tables.black_term_code(run as% u16);
+    w.write_bits(term.code, term.len);
+}
+
+fn encode_1d_row(w: &mut BitWriter, line: &[u8], cols: usize) {
+    let mut pos: usize = 0;
+    let mut color: u8 = 0;
+    while pos < cols {
+        let next = scan_until_ne(line, pos, cols, color);
+        encode_run(w, (next - pos) as% u32, color);
+        pos = next;
+        color = 1 - color;
+    }
+}
+
+fn find_a1(cur_line: &[u8], a0: i32, color: u8, cols: i32) -> i32 {
+    let start = (a0 < 0).select(0, a0) as% usize;
+    return scan_until_ne(cur_line, start, cols as% usize, color) as% i32;
+}
+
+fn encode_2d_row(w: &mut BitWriter, ref_line: &[u8], cur_line: &[u8], cols: i32) {
+    let mut a0: i32 = -1;
+    let mut color: u8 = 0;
+
+    while a0 < cols {
+        let start = (a0 < 0).select(0, a0);
+        let a1 = find_a1(cur_line, a0, color, cols);
+        let b1 = find_b1(ref_line, a0, color, cols);
+        let b2 = find_b2(ref_line, b1, cols);
+
+        if b2 < a1 {
+            // Pass mode: 0001
+            w.write_bits(0x01, 4);
+            a0 = b2;
+            continue;
+        }
+
+        let diff = a1 - b1;
+        if diff >= -3 && diff <= 3 {
+            if diff == 0 {
+                w.write_bits(0x01, 1);
+            } else if diff == 1 {
+                w.write_bits(0x03, 3);
+            } else if diff == -1 {
+                w.write_bits(0x02, 3);
+            } else if diff == 2 {
+                w.write_bits(0x03, 6);
+            } else if diff == -2 {
+                w.write_bits(0x02, 6);
+            } else if diff == 3 {
+                w.write_bits(0x03, 7);
+            } else {
+                w.write_bits(0x02, 7);
+            }
+            a0 = a1;
+            color = 1 - color;
+            continue;
+        }
+
+        // Horizontal mode: 001 + run(color, a1 - start) + run(1 - color, a2 - a1)
+        let a2 = find_a1(cur_line, a1, 1 - color, cols);
+        w.write_bits(0x01, 3);
+        encode_run(w, (a1 - start) as% u32, color);
+        encode_run(w, (a2 - a1) as% u32, 1 - color);
+        a0 = a2;
+    }
+}
+
+fn ref_encode_g4(bitmap: &[u8], columns: u32, rows: u32, black_is_1: bool) -> Result<vec.Vec<u8>, FaxError> {
+    if columns == 0 || columns > MAX_COLUMNS {
+        return Result.Err(FaxError.InvalidParams);
+    }
+    let cols = columns as usize;
+    let row_bytes = (cols + 7) / 8;
+    if (bitmap.len() as u64) < (rows as u64) * (row_bytes as u64) {
+        return Result.Err(FaxError.InvalidParams);
+    }
+
+    let mut ref_line = vec.Vec.filled(cols, 0u8);
+    let mut cur_line = vec.Vec.filled(cols, 0u8);
+
+    let mut w = BitWriter.with_capacity(bitmap.len() / 4 + 64);
+    for r in 0..(rows as usize) {
+        unpack_bitmap_row(bitmap, r, cols, row_bytes, black_is_1, cur_line.as_mut_slice());
+        encode_2d_row(&mut w, ref_line.as_slice(), cur_line.as_slice(), cols as% i32);
+        mem.swap(&mut ref_line, &mut cur_line);
+    }
+    // EOFB = two consecutive 12-bit EOL codes.
+    w.write_eol();
+    w.write_eol();
+    return Result.Ok(w.finish());
+}
+
+fn ref_encode_g3_1d(bitmap: &[u8], columns: u32, rows: u32, params: FaxParams) -> Result<vec.Vec<u8>, FaxError> {
+    if columns == 0 || columns > MAX_COLUMNS {
+        return Result.Err(FaxError.InvalidParams);
+    }
+    let cols = columns as usize;
+    let row_bytes = (cols + 7) / 8;
+    if (bitmap.len() as u64) < (rows as u64) * (row_bytes as u64) {
+        return Result.Err(FaxError.InvalidParams);
+    }
+
+    let mut cur_line = vec.Vec.filled(cols, 0u8);
+
+    let mut w = BitWriter.with_capacity(bitmap.len() / 4 + 64);
+    for r in 0..(rows as usize) {
+        if params.encoded_byte_align {
+            w.align_byte();
+        }
+        if params.end_of_line {
+            w.write_eol();
+        }
+        unpack_bitmap_row(bitmap, r, cols, row_bytes, params.black_is_1, cur_line.as_mut_slice());
+        encode_1d_row(&mut w, cur_line.as_slice(), cols);
+    }
+    if params.end_of_block {
+        for _ in 0..6usize {
+            w.write_eol();
+        }
+    }
+    return Result.Ok(w.finish());
+}
+
+fn ref_encode_g3_2d(bitmap: &[u8], columns: u32, rows: u32, k: i32, black_is_1: bool) -> Result<vec.Vec<u8>, FaxError> {
+    if columns == 0 || columns > MAX_COLUMNS || k <= 0 {
+        return Result.Err(FaxError.InvalidParams);
+    }
+    let cols = columns as usize;
+    let row_bytes = (cols + 7) / 8;
+    if (bitmap.len() as u64) < (rows as u64) * (row_bytes as u64) {
+        return Result.Err(FaxError.InvalidParams);
+    }
+
+    let mut ref_line = vec.Vec.filled(cols, 0u8);
+    let mut cur_line = vec.Vec.filled(cols, 0u8);
+
+    let mut w = BitWriter.with_capacity(bitmap.len() / 4 + 64);
+    let k_usize = k as% usize;
+    for r in 0..(rows as usize) {
+        unpack_bitmap_row(bitmap, r, cols, row_bytes, black_is_1, cur_line.as_mut_slice());
+        w.write_eol();
+        if (r % k_usize) == 0 {
+            w.write_bit(1);
+            encode_1d_row(&mut w, cur_line.as_slice(), cols);
+        } else {
+            w.write_bit(0);
+            encode_2d_row(&mut w, ref_line.as_slice(), cur_line.as_slice(), cols as% i32);
+        }
+        mem.swap(&mut ref_line, &mut cur_line);
+    }
+    // ITU-T T.4 §4.2.1.3.2 RTC: 6 consecutive (EOL + 1) patterns.
+    for _ in 0..6usize {
+        w.write_eol();
+        w.write_bit(1);
+    }
+    return Result.Ok(w.finish());
+}
+
+// ---- Encoder ----
+//
+// Rows are turned into changing-element lists straight from the packed bitmap (64 pixels per
+// step), and modes are chosen from those lists: a1 is the first current-row change after a0
+// (the pixel at a0 always has colour `color`), a2 the one after it, b1/b2 as in the decoder.
+// Codes go into a 64-bit accumulator that stores 4 bytes whenever 32 bits are pending; the
+// output is the same bit sequence as the reference `BitWriter`, zero-padded to a byte.
+
+// Bit sink: `buf[0..n]` is output; `acc` holds `used` pending bits (MSB first, < 32 between
+// codes). `buf` always has at least `n + 8` bytes plus whatever `ensure` reserved.
+struct Enc {
+    buf: vec.Vec<u8>,
+    n: usize,
+    acc: u64,
+    used: u32,
+}
+
+static ZERO_CHUNK: [u8; 4096] = [0; 4096];
+
+impl Enc {
+    fn new(cap: usize) -> Enc {
+        let mut e = Enc.{ buf: vec.Vec::<u8>.with_capacity(cap + 64), n: 0, acc: 0, used: 0 };
+        e.ensure(64);
+        return e;
+    }
+
+    // Makes `buf` hold at least `n + extra + 8` bytes.
+    fn ensure(&mut self, extra: usize) {
+        let want = self.n + extra + 8;
+        while self.buf.len() < want {
+            let k = want - self.buf.len();
+            self.buf.extend_from_slice(&ZERO_CHUNK[0..(k < 4096).select(k, 4096)]);
+        }
+    }
+
+    // Appends `len` (<= 26) bits; `code` holds no bits above them. Needs 4 spare bytes (`ensure`).
+    fn put(&mut self, code: u64, len: u32) {
+        self.acc = self.acc | (code << ((64 - self.used - len) as u64));
+        self.used = self.used + len;
+        if self.used >= 32 {
+            let n = self.n;
+            let top = self.acc >> 32;
+            let o = &mut self.buf.as_mut_slice()[n..n + 4];
+            o[0] = (top >> 24) as% u8;
+            o[1] = (top >> 16) as% u8;
+            o[2] = (top >> 8) as% u8;
+            o[3] = top as% u8;
+            self.n = n + 4;
+            self.acc = self.acc << 32;
+            self.used = self.used - 32;
+        }
+    }
+
+    // Pads with zero bits to a byte boundary and stores all whole bytes.
+    fn align_byte(&mut self) {
+        self.ensure(8);
+        self.used = (self.used + 7) & 0xF8;
+        while self.used >= 8 {
+            let n = self.n;
+            self.buf[n] = (self.acc >> 56) as% u8;
+            self.n = n + 1;
+            self.acc = self.acc << 8;
+            self.used = self.used - 8;
+        }
+    }
+
+    fn finish(self) -> vec.Vec<u8> {
+        let mut e = self;
+        e.align_byte();
+        let Enc.{ buf, n, acc: _, used: _ } = e;
+        let mut out = buf;
+        out.truncate(n);
+        return out;
+    }
+}
+
+// Changing elements of one packed bitmap row (`src`, MSB first; `flip` = 0xFF when 0 bits are
+// black) into `out`: strictly increasing positions, then three `cols` sentinels. Returns the
+// list length. `scratch` = 16 bytes, the row, zero bytes up to a multiple of 16 (see
+// `enc_rows`); `scratch[15]` is set to `flip` so the pixel before the row reads as white.
+//
+// 16 bytes at a time: t = v ^ (v >> 1 | previous byte << 7) has a bit set at each change, so
+// chunks without changes cost one test.
+fn row_changes(src: &[u8], cols: usize, flip: u8, scratch: &mut [u8], out: &mut [u32]) -> usize {
+    scratch[16..16 + src.len()].copy_from(src);
+    scratch[15] = flip;
+    let chunks = (src.len() + 15) >> 4;
+    let fv = u8x16.splat(flip);
+    let cols_u = cols as% u32;
+    let mut tw: [u64; 2] = [0, 0];
+    let mut k: usize = 0;
+    for ci in 0..chunks {
+        let v = u8x16.load(scratch, 16 + ci * 16) ^ fv;
+        let p = u8x16.load(scratch, 15 + ci * 16) ^ fv;
+        let t = v ^ ((v >> 1) | (p << 7));
+        if t.reduce_or() != 0 {
+            // Byte-swap each half so bit 63 of a word is its first pixel.
+            t.bitcast::<u64x2>().bswap().store(&mut tw, 0);
+            let base = (ci * 128) as% u32;
+            let mut w = tw[0];
+            while w != 0 {
+                let lz = w.clz();
+                let x = base +% (lz as% u32);
+                out[k] = x;
+                k = k +% ((x < cols_u) as usize);
+                w = w ^ (0x8000_0000_0000_0000u64 >>% (lz as u64));
+            }
+            w = tw[1];
+            while w != 0 {
+                let lz = w.clz();
+                let x = base +% 64 +% (lz as% u32);
+                out[k] = x;
+                k = k +% ((x < cols_u) as usize);
+                w = w ^ (0x8000_0000_0000_0000u64 >>% (lz as u64));
+            }
+        }
+    }
+    out[k] = cols_u;
+    out[k + 1] = cols_u;
+    out[k + 2] = cols_u;
+    return k + 3;
+}
+
+// Upper bound of the bytes one row can add (a mode per change, two run codes per horizontal
+// mode, 12 bits per 2560 pixels of extra make-up codes).
+fn row_bound(k: usize, m: usize, cols: usize) -> usize {
+    return 8 * (k + m + 4) + cols / 16 + 16;
+}
+
+// Terminating (+ make-up) code of a run below 2560 for `color` (0 white, 1 black), as
+// `bits << 5 | length` (length <= 26).
+fn run_code(run: u32, color: u32) -> u64 {
+    let tr = (run & 63) as usize;
+    let te = (color == 0).select(tables.WHITE_TERM[tr], tables.BLACK_TERM[tr]);
+    let tlen = te.len as u32;
+    let tbits = (te.code as u64) & ((1u64 << (tlen as u64)) - 1);
+    let mk = run >> 6;
+    let is_ext = mk >= 28;
+    let mi = ((mk > 0) & !is_ext).select(mk -% 1, 0) as usize;
+    let xi = is_ext.select(mk -% 28, 0) as usize;
+    let me = is_ext.select(tables.EXT_MAKEUP[xi], (color == 0).select(tables.WHITE_MAKEUP[mi], tables.BLACK_MAKEUP[mi]));
+    let mlen = me.len as u32;
+    let mbits = (me.code as u64) & ((1u64 << (mlen as u64)) - 1);
+    let has = mk > 0;
+    let bits = has.select((mbits << (tlen as u64)) | tbits, tbits);
+    let len = has.select(mlen + tlen, tlen);
+    return (bits << 5) | (len as u64);
+}
+
+fn put_run(e: &mut Enc, run_in: u32, color: u32) {
+    let mut run = run_in;
+    while run >= 2560 {
+        let x = tables.ext_makeup_code(2560);
+        e.put((x.code as u64) & ((1u64 << (x.len as u64)) - 1), x.len as u32);
+        run = run - 2560;
+    }
+    let c = run_code(run, color);
+    e.put(c >> 5, (c & 31) as% u32);
+}
+
+// Stores the top 32 bits of `acc` at `out[n..n + 4]` (big-endian).
+fn store_top32(out: &mut [u8], n: usize, acc: u64) {
+    let o = &mut out[n..n + 4];
+    o[0] = (acc >> 56) as% u8;
+    o[1] = (acc >> 48) as% u8;
+    o[2] = (acc >> 40) as% u8;
+    o[3] = (acc >> 32) as% u8;
+}
+
+// Row encoders keep the sink state in locals (`n`, `acc`, `used`) and append codes branch-free:
+// the top 32 bits are always stored at `out[n..n + 4]` and kept (n += 4) once 32 bits are
+// pending. `ensure(row_bound(..))` before each row provides the room. Codes are at most 29 bits
+// and `used` < 32 between codes, so `acc` never overflows.
+
+fn encode_1d_changes(e: &mut Enc, cur: &[u32])
+    requires(cur.len() >= 3) {
+    let k = cur.len() - 3;
+    let mut acc = e.acc;
+    let mut used = e.used;
+    let mut n = e.n;
+    {
+        let out = e.buf.as_mut_slice();
+        let mut x: u32 = 0;
+        let mut color: u32 = 0;
+        for i in 0..(k + 1) {
+            let nx = cur[i];
+            let mut run = nx - x;
+            while run >= 2560 {
+                // Extended make-up code for 2560: 000000011111 (12 bits).
+                acc = acc | (0x1Fu64 << ((52 - used) as u64));
+                used = used + 12;
+                store_top32(out, n, acc);
+                let f = used >= 32;
+                n = n + f.select(4usize, 0);
+                acc = f.select(acc << 32, acc);
+                used = used - f.select(32u32, 0);
+                run = run - 2560;
+            }
+            let c = run_code(run, color);
+            let len = (c & 31) as% u32;
+            acc = acc | ((c >> 5) << ((64 - used - len) as u64));
+            used = used + len;
+            store_top32(out, n, acc);
+            let f = used >= 32;
+            n = n + f.select(4usize, 0);
+            acc = f.select(acc << 32, acc);
+            used = used - f.select(32u32, 0);
+            x = nx;
+            color = color ^ 1;
+        }
+    }
+    e.acc = acc;
+    e.used = used;
+    e.n = n;
+}
+
+// Vertical mode codes by a1 - b1 + 3, as `bits << 3 | length`.
+static VERT_CODE: [u8; 7] = [0x17, 0x16, 0x13, 0x09, 0x1B, 0x1E, 0x1F];
+
+fn encode_2d_changes(e: &mut Enc, ref_changes: &[u32], cur: &[u32], cols: i32)
+    requires(ref_changes.len() >= 3 && cur.len() >= 3) {
+    let m = ref_changes.len() - 3;
+    let mut acc = e.acc;
+    let mut used = e.used;
+    let mut n = e.n;
+    {
+        let out = e.buf.as_mut_slice();
+        let mut a0: i32 = -1;
+        let mut color: u32 = 0;
+        let mut i0: usize = 0;
+        let mut j0: usize = 0;
+        while a0 < cols {
+            let start = (a0 < 0).select(0, a0);
+            // i0 / j0: first current / reference change after a0. cur[k] = ref_changes[m] =
+            // cols > a0 end both searches; two steps run branch-free.
+            i0 = ((cur[i0] as% i32) <= a0).select(i0 +% 1, i0);
+            i0 = ((cur[i0] as% i32) <= a0).select(i0 +% 1, i0);
+            while (cur[i0] as% i32) <= a0 {
+                i0 = i0 + 1;
+            }
+            j0 = ((ref_changes[j0] as% i32) <= a0).select(j0 +% 1, j0);
+            j0 = ((ref_changes[j0] as% i32) <= a0).select(j0 +% 1, j0);
+            while (ref_changes[j0] as% i32) <= a0 {
+                j0 = j0 + 1;
+            }
+            let a1 = cur[i0] as% i32;
+            let bi = j0 +% (((j0 < m) & ((((j0 as% u32) ^ color) & 1) != 0)) as usize);
+            let b1 = ref_changes[bi] as% i32;
+            let b2 = ref_changes[bi +% 1] as% i32;
+            let d = a1 -% b1;
+            let is_pass = b2 < a1;
+            let is_vert = !is_pass & (d >= -3) & (d <= 3);
+            if is_pass | is_vert {
+                // Pass: 0001; vertical: VERT_CODE.
+                let vc = VERT_CODE[is_vert.select(d +% 3, 0) as% usize] as u32;
+                let code = is_pass.select(1u64, (vc >> 3) as u64);
+                let len = is_pass.select(4u32, vc & 7);
+                acc = acc | (code << ((64 - used - len) as u64));
+                used = used + len;
+                store_top32(out, n, acc);
+                let f = used >= 32;
+                n = n +% f.select(4usize, 0);
+                acc = f.select(acc << 32, acc);
+                used = used -% f.select(32u32, 0);
+                a0 = is_pass.select(b2, a1);
+                color = color ^ (is_vert as u32);
+                continue;
+            }
+            // Horizontal: 001 + run(a1 - a0, color) + run(a2 - a1, 1 - color).
+            let a2 = cur[i0 +% 1] as% i32;
+            let mut half: u32 = 0;
+            while half < 2 {
+                let mut run = (half == 0).select(a1 - start, a2 - a1) as% u32;
+                let mut lead: u64 = (half == 0).select(1u64, 0u64);
+                let mut lead_len: u32 = (half == 0).select(3u32, 0u32);
+                while run >= 2560 {
+                    // [001 +] extended make-up code for 2560: 000000011111 (12 bits).
+                    let len = lead_len + 12;
+                    acc = acc | (((lead << 12) | 0x1F) << ((64 - used - len) as u64));
+                    used = used + len;
+                    store_top32(out, n, acc);
+                    let f = used >= 32;
+                    n = n + f.select(4usize, 0);
+                    acc = f.select(acc << 32, acc);
+                    used = used - f.select(32u32, 0);
+                    lead = 0;
+                    lead_len = 0;
+                    run = run - 2560;
+                }
+                let c = run_code(run, color ^ half);
+                let len = lead_len + ((c & 31) as% u32);
+                acc = acc | (((lead << (c & 31)) | (c >> 5)) << ((64 - used - len) as u64));
+                used = used + len;
+                store_top32(out, n, acc);
+                let f = used >= 32;
+                n = n + f.select(4usize, 0);
+                acc = f.select(acc << 32, acc);
+                used = used - f.select(32u32, 0);
+                half = half + 1;
+            }
+            a0 = a2;
+        }
+    }
+    e.acc = acc;
+    e.used = used;
+    e.n = n;
+}
+
+struct EncRows {
+    scratch: vec.Vec<u8>,
+    ref_changes: vec.Vec<u32>,
+    cur: vec.Vec<u32>,
+    ref_n: usize,
+}
+
+fn enc_rows(cols: usize) -> EncRows {
+    let cols_u = cols as% u32;
+    return EncRows.{
+        scratch: vec.Vec.filled(16 + ((cols + 127) >> 7) * 16, 0u8),
+        ref_changes: vec.Vec.filled(cols + 4, cols_u),
+        cur: vec.Vec.filled(cols + 4, cols_u),
+        ref_n: 3,
+    };
+}
+
+pub fn encode_g4(bitmap: &[u8], columns: u32, rows: u32, black_is_1: bool) -> Result<vec.Vec<u8>, FaxError> {
+    if columns == 0 || columns > MAX_COLUMNS {
+        return Result.Err(FaxError.InvalidParams);
+    }
+    let cols = columns as usize;
+    let row_bytes = (cols + 7) / 8;
+    if (bitmap.len() as u64) < (rows as u64) * (row_bytes as u64) {
+        return Result.Err(FaxError.InvalidParams);
+    }
+    let flip = black_is_1.select(0u8, 0xFFu8);
+    let mut st = enc_rows(cols);
+    let mut e = Enc.new(bitmap.len() / 4 + 64);
+    for r in 0..(rows as usize) {
+        let src = &bitmap[r * row_bytes..(r + 1) * row_bytes];
+        let n = row_changes(src, cols, flip, st.scratch.as_mut_slice(), st.cur.as_mut_slice());
+        e.ensure(row_bound(n, st.ref_n, cols));
+        encode_2d_changes(&mut e, &st.ref_changes.as_slice()[0..st.ref_n], &st.cur.as_slice()[0..n], cols as% i32);
+        mem.swap(&mut st.ref_changes, &mut st.cur);
+        st.ref_n = n;
+    }
+    // EOFB = two consecutive 12-bit EOL codes.
+    e.ensure(16);
+    e.put(0x001, 12);
+    e.put(0x001, 12);
+    return Result.Ok(e.finish());
+}
+
+pub fn encode_g3_1d(bitmap: &[u8], columns: u32, rows: u32, params: FaxParams) -> Result<vec.Vec<u8>, FaxError> {
+    if columns == 0 || columns > MAX_COLUMNS {
+        return Result.Err(FaxError.InvalidParams);
+    }
+    let cols = columns as usize;
+    let row_bytes = (cols + 7) / 8;
+    if (bitmap.len() as u64) < (rows as u64) * (row_bytes as u64) {
+        return Result.Err(FaxError.InvalidParams);
+    }
+    let flip = params.black_is_1.select(0u8, 0xFFu8);
+    let mut st = enc_rows(cols);
+    let mut e = Enc.new(bitmap.len() / 4 + 64);
+    for r in 0..(rows as usize) {
+        if params.encoded_byte_align {
+            e.align_byte();
+        }
+        let src = &bitmap[r * row_bytes..(r + 1) * row_bytes];
+        let n = row_changes(src, cols, flip, st.scratch.as_mut_slice(), st.cur.as_mut_slice());
+        e.ensure(row_bound(n, 0, cols));
+        if params.end_of_line {
+            e.put(0x001, 12);
+        }
+        encode_1d_changes(&mut e, &st.cur.as_slice()[0..n]);
+    }
+    if params.end_of_block {
+        e.ensure(16);
+        for _ in 0..6usize {
+            e.put(0x001, 12);
+        }
+    }
+    return Result.Ok(e.finish());
+}
+
+pub fn encode_g3_2d(bitmap: &[u8], columns: u32, rows: u32, k: i32, black_is_1: bool) -> Result<vec.Vec<u8>, FaxError> {
+    if columns == 0 || columns > MAX_COLUMNS || k <= 0 {
+        return Result.Err(FaxError.InvalidParams);
+    }
+    let cols = columns as usize;
+    let row_bytes = (cols + 7) / 8;
+    if (bitmap.len() as u64) < (rows as u64) * (row_bytes as u64) {
+        return Result.Err(FaxError.InvalidParams);
+    }
+    let flip = black_is_1.select(0u8, 0xFFu8);
+    let mut st = enc_rows(cols);
+    let mut e = Enc.new(bitmap.len() / 4 + 64);
+    let k_usize = k as% usize;
+    for r in 0..(rows as usize) {
+        let src = &bitmap[r * row_bytes..(r + 1) * row_bytes];
+        let n = row_changes(src, cols, flip, st.scratch.as_mut_slice(), st.cur.as_mut_slice());
+        e.ensure(row_bound(n, st.ref_n, cols));
+        e.put(0x001, 12);
+        if (r % k_usize) == 0 {
+            e.put(1, 1);
+            encode_1d_changes(&mut e, &st.cur.as_slice()[0..n]);
+        } else {
+            e.put(0, 1);
+            encode_2d_changes(&mut e, &st.ref_changes.as_slice()[0..st.ref_n], &st.cur.as_slice()[0..n], cols as% i32);
+        }
+        mem.swap(&mut st.ref_changes, &mut st.cur);
+        st.ref_n = n;
+    }
+    // ITU-T T.4 §4.2.1.3.2 RTC: 6 consecutive (EOL + 1) patterns.
+    e.ensure(16);
+    for _ in 0..6usize {
+        e.put(0x001, 12);
+        e.put(1, 1);
+    }
+    return Result.Ok(e.finish());
+}
+
+fn make_test_bitmap(cols: u32, rows: u32, pattern: u8, black_is_1: bool) -> vec.Vec<u8> {
+    let c = cols as usize;
+    let mut out = vec.Vec::<u8>.new();
+    let mut line = vec.Vec.filled(c, 0u8);
+    for y in 0..(rows as usize) {
+        for x in 0..c {
+            let mut blk = 0u8;
+            if pattern == 0 {
+                blk = 0; // all white
+            } else if pattern == 1 {
+                blk = 1; // all black
+            } else if pattern == 2 {
+                blk = ((x + y) & 1) as% u8; // checkerboard
+            } else if pattern == 3 {
+                blk = if ((x + y) % 7) < 3 then 1 else 0; // diagonal stripes
+            } else {
+                blk = if (x % 31) == 0 || (y % 5) == 0 then 1 else 0;
+            }
+            line[x] = blk;
+        }
+        let _ = pack_row(line.as_slice(), c, black_is_1, &mut out);
+    }
+    return out;
+}
+
+test fn g4_roundtrip_various_widths_and_patterns() {
+    let widths: [u32; 6] = [1, 7, 9, 13, 37, 1728];
+    for cols_ref in &widths {
+        let cols = *cols_ref;
+        let rows = 12u32;
+        for pat in 0..5u8 {
+            let black_is_1 = (pat & 1) == 0;
+            let raw = make_test_bitmap(cols, rows, pat, black_is_1);
+            let enc = encode_g4(raw.as_slice(), cols, rows, black_is_1).unwrap();
+
+            let mut p = DEFAULT_PARAMS;
+            p.k = -1;
+            p.columns = cols;
+            p.rows = rows;
+            p.black_is_1 = black_is_1;
+            let dec = decode(enc.as_slice(), p).unwrap();
+            debug.assert(dec.as_slice().eq(raw.as_slice()), "G4 explicit rows roundtrip");
+
+            p.rows = 0;
+            let dec_eob = decode(enc.as_slice(), p).unwrap();
+            debug.assert(dec_eob.as_slice().eq(raw.as_slice()), "G4 auto rows via EOFB");
+        }
+    }
+}
+
+test fn g3_1d_and_2d_roundtrip_and_extended_runs() {
+    // Exercise wide lines (3000 px) to hit extended make-up codes (>= 1792 and 2560).
+    let raw_wide = make_test_bitmap(3000, 4, 0, true);
+    let mut p1 = DEFAULT_PARAMS;
+    p1.k = 0;
+    p1.columns = 3000;
+    p1.rows = 4;
+    p1.black_is_1 = true;
+    p1.end_of_line = true;
+    p1.encoded_byte_align = true;
+    p1.end_of_block = true;
+    let enc_wide = encode_g3_1d(raw_wide.as_slice(), 3000, 4, p1).unwrap();
+    let dec_wide = decode(enc_wide.as_slice(), p1).unwrap();
+    debug.assert(dec_wide.as_slice().eq(raw_wide.as_slice()), "G3 1D 3000px EOL+byte-align");
+
+    // G3 1D without EOL, BlackIs1=false, byte-aligned.
+    let raw_diag = make_test_bitmap(67, 10, 3, false);
+    let mut p_no_eol = DEFAULT_PARAMS;
+    p_no_eol.k = 0;
+    p_no_eol.columns = 67;
+    p_no_eol.rows = 10;
+    p_no_eol.black_is_1 = false;
+    p_no_eol.end_of_line = false;
+    p_no_eol.encoded_byte_align = true;
+    p_no_eol.end_of_block = false;
+    let enc_no_eol = encode_g3_1d(raw_diag.as_slice(), 67, 10, p_no_eol).unwrap();
+    let dec_no_eol = decode(enc_no_eol.as_slice(), p_no_eol).unwrap();
+    debug.assert(dec_no_eol.as_slice().eq(raw_diag.as_slice()), "G3 1D no-EOL byte-aligned");
+
+    // G3 2D with k = 2 and k = 4, auto rows via RTC.
+    let raw_2d = make_test_bitmap(125, 15, 2, true);
+    let enc_k2 = encode_g3_2d(raw_2d.as_slice(), 125, 15, 2, true).unwrap();
+    let mut p2 = DEFAULT_PARAMS;
+    p2.k = 2;
+    p2.columns = 125;
+    p2.rows = 0;
+    p2.black_is_1 = true;
+    p2.end_of_line = true;
+    let dec_k2 = decode(enc_k2.as_slice(), p2).unwrap();
+    debug.assert(dec_k2.as_slice().eq(raw_2d.as_slice()), "G3 2D k=2 auto rows");
+
+    let enc_k4 = encode_g3_2d(raw_2d.as_slice(), 125, 15, 4, true).unwrap();
+    p2.k = 4;
+    p2.rows = 15;
+    let dec_k4 = decode(enc_k4.as_slice(), p2).unwrap();
+    debug.assert(dec_k4.as_slice().eq(raw_2d.as_slice()), "G3 2D k=4 explicit rows");
+}
+
+test fn fax_error_paths() {
+    let mut p = DEFAULT_PARAMS;
+    p.columns = 0;
+    let empty: [u8; 0] = [];
+    debug.assert(match decode(&empty, p) { Result.Err(FaxError.InvalidParams) => true, _ => false }, "columns == 0 invalid");
+
+    p.columns = 16;
+    p.rows = 2;
+    p.k = -1;
+    debug.assert(match decode(&empty, p) { Result.Err(FaxError.UnexpectedEof) => true, _ => false }, "G4 empty with rows=2 -> EOF");
+
+    // G4 line overflow: Horizontal mode `001` with white(20) (0001000 = 7 bits) + black(0) (0000110111 = 10 bits).
+    // Bits: 001_0001000_0000110111 -> 0x22 0x06 0xE0
+    let overflow_g4: [u8; 3] = [0x22, 0x06, 0xE0];
+    p.rows = 1;
+    debug.assert(match decode(&overflow_g4, p) { Result.Err(FaxError.LineOverflow) => true, _ => false }, "G4 line overflow");
+
+    // Invalid 2D code: 8 zeros followed by 1 (neither valid 2D mode nor 11-zero EOL).
+    let bad_2d: [u8; 2] = [0x00, 0x80];
+    debug.assert(match decode(&bad_2d, p) { Result.Err(FaxError.InvalidCode) => true, _ => false }, "G4 invalid 8-zero code");
+
+    // 32-bit usize multiplication overflow guard on pathological rows.
+    p.columns = 65536;
+    p.rows = 0xFFFF_FFFF;
+    debug.assert(match decode(&empty, p) { Result.Err(FaxError.InvalidParams) => true, _ => false }, "rows=0xFFFFFFFF -> InvalidParams");
+}
+
+test fn fax_spec_regressions_65536_align_and_short_g4() {
+    // 1. 65536-column all-white and all-black run roundtrip (previously truncated to 0u16).
+    let cols: u32 = 65536;
+    let row_bytes = (cols as usize) / 8;
+    let mut white_bmp = vec.Vec.filled(row_bytes, 0x00u8);
+    let enc_w = encode_g4(white_bmp.as_slice(), cols, 1, true).unwrap();
+    let mut pw = DEFAULT_PARAMS;
+    pw.k = -1;
+    pw.columns = cols;
+    pw.rows = 1;
+    pw.black_is_1 = true;
+    let dec_w = decode(enc_w.as_slice(), pw).unwrap();
+    debug.assert(dec_w.as_slice().eq(white_bmp.as_slice()), "65536 all-white G4 roundtrip");
+
+    let mut black_bmp = vec.Vec.filled(row_bytes, 0xFFu8);
+    let mut p_g3 = DEFAULT_PARAMS;
+    p_g3.k = 0;
+    p_g3.columns = cols;
+    p_g3.rows = 1;
+    p_g3.black_is_1 = true;
+    let enc_b = encode_g3_1d(black_bmp.as_slice(), cols, 1, p_g3).unwrap();
+    let dec_b = decode(enc_b.as_slice(), p_g3).unwrap();
+    debug.assert(dec_b.as_slice().eq(black_bmp.as_slice()), "65536 all-black G3 1D roundtrip");
+
+    // 2. External G3 1D stream with EndOfLine=true + EncodedByteAlign=true (columns=1, white(1)=000111).
+    // Aligns BEFORE each EOL: [EOL(000000000001) + white(1)(000111) + 6 zero-pad] x 2.
+    let ext_g3: [u8; 6] = [0x00, 0x11, 0xC0, 0x00, 0x11, 0xC0];
+    let mut p_align = DEFAULT_PARAMS;
+    p_align.k = 0;
+    p_align.columns = 1;
+    p_align.rows = 2;
+    p_align.end_of_line = true;
+    p_align.encoded_byte_align = true;
+    p_align.end_of_block = false;
+    p_align.black_is_1 = true;
+    let dec_align = decode(&ext_g3, p_align).unwrap();
+    debug.assert(dec_align.len() == 2 && dec_align[0] == 0 && dec_align[1] == 0, "external EOL+ByteAlign");
+
+    // 3. G4 with rows=0 and 4 V(0) rows in 1 byte (`0xF0` = `1111_0000`): < 8 bits remain after row 1.
+    let g4_short: [u8; 1] = [0xF0];
+    let mut p_short = DEFAULT_PARAMS;
+    p_short.k = -1;
+    p_short.columns = 8;
+    p_short.rows = 0;
+    p_short.end_of_block = false;
+    p_short.black_is_1 = true;
+    let dec_short = decode(&g4_short, p_short).unwrap();
+    debug.assert(dec_short.len() == 4, "4 trailing V(0) rows in 1 byte not truncated");
+}
+
+fn slow_read_2d_mode(reader: &mut BitReader, min_eol_zeros: u32) -> Result<Mode2d, FaxError> {
+    let b0 = reader.read_bit()?;
+    if b0 == 1 {
+        return Result.Ok(Mode2d.Vert(0));
+    }
+    let b1 = reader.read_bit()?;
+    if b1 == 1 {
+        let b2 = reader.read_bit()?;
+        return if b2 == 1 then Result.Ok(Mode2d.Vert(1)) else Result.Ok(Mode2d.Vert(-1));
+    }
+    let b2 = reader.read_bit()?;
+    if b2 == 1 {
+        return Result.Ok(Mode2d.Horiz);
+    }
+    let b3 = reader.read_bit()?;
+    if b3 == 1 {
+        return Result.Ok(Mode2d.Pass);
+    }
+    let b4 = reader.read_bit()?;
+    if b4 == 1 {
+        let b5 = reader.read_bit()?;
+        return if b5 == 1 then Result.Ok(Mode2d.Vert(2)) else Result.Ok(Mode2d.Vert(-2));
+    }
+    let b5 = reader.read_bit()?;
+    if b5 == 1 {
+        let b6 = reader.read_bit()?;
+        return if b6 == 1 then Result.Ok(Mode2d.Vert(3)) else Result.Ok(Mode2d.Vert(-3));
+    }
+    let mut zeros: u32 = 6;
+    loop {
+        let b = reader.read_bit()?;
+        if b == 0 {
+            zeros = zeros + 1;
+            if zeros > 65536 {
+                return Result.Err(FaxError.InvalidCode);
+            }
+        } else {
+            if zeros >= min_eol_zeros {
+                return Result.Ok(Mode2d.Eol);
+            }
+            return Result.Err(FaxError.InvalidCode);
+        }
+    }
+}
+
+fn make_mixed_bitmap(cols: u32, rows: u32, seed_in: u32, black_is_1: bool) -> vec.Vec<u8> {
+    let c = cols as usize;
+    let mut out = vec.Vec::<u8>.new();
+    let mut line = vec.Vec.filled(c, 0u8);
+    let mut state = (seed_in ^ GOLDEN_RATIO_32) | 1;
+    for y in 0..(rows as usize) {
+        let mut x: usize = 0;
+        let mut color: u8 = ((y & 1) as% u8);
+        while x < c {
+            state = state ^ (state << 13);
+            state = state ^ (state >> 17);
+            state = state ^ (state << 5);
+            let sel = (state >> 24) & 0x0F;
+            let mut run: usize = 1;
+            if sel == 0 {
+                run = 1;
+            } else if sel < 4 {
+                run = ((state >> 16) & 0x07) as usize + 1;
+            } else if sel < 10 {
+                run = ((state >> 12) & 0x3F) as usize + 1;
+            } else {
+                run = ((state >> 8) & 0x3FF) as usize + 64;
+            }
+            let end = if x + run < c then x + run else c;
+            line.as_mut_slice()[x..end].fill(color);
+            x = end;
+            color = 1 - color;
+        }
+        // On alternating rows, inject slight shifts (-3..+3) from previous row via pattern overlay
+        if (y & 1) == 1 && c > 10 {
+            let shift = (seed_in % 3) as usize + 1;
+            for px in &mut line.as_mut_slice()[0..shift] {
+                *px = 1 - *px;
+            }
+        }
+        let _ = pack_row(line.as_slice(), c, black_is_1, &mut out);
+    }
+    return out;
+}
+
+fn check_width_roundtrip(cols: u32, pat: u8) {
+    let rows = 6u32;
+    let black_is_1 = (cols & 1) == 1;
+    let raw = if pat == 5 then make_mixed_bitmap(cols, rows, cols, black_is_1) else make_test_bitmap(cols, rows, pat, black_is_1);
+
+    // 1. Group 4 (explicit rows and EOFB)
+    let enc_g4 = encode_g4(raw.as_slice(), cols, rows, black_is_1).unwrap();
+    let mut p_g4 = DEFAULT_PARAMS;
+    p_g4.k = -1;
+    p_g4.columns = cols;
+    p_g4.rows = rows;
+    p_g4.black_is_1 = black_is_1;
+    let dec_g4 = decode(enc_g4.as_slice(), p_g4).unwrap();
+    debug.assert(dec_g4.as_slice().eq(raw.as_slice()), "diff G4 explicit rows bit-exact");
+
+    p_g4.rows = 0;
+    let dec_g4_eob = decode(enc_g4.as_slice(), p_g4).unwrap();
+    debug.assert(dec_g4_eob.as_slice().eq(raw.as_slice()), "diff G4 EOFB bit-exact");
+
+    // 2. Group 3 1D (with EOL + byte align on even cols, without EOL on odd cols)
+    let mut p_g3_1d = DEFAULT_PARAMS;
+    p_g3_1d.k = 0;
+    p_g3_1d.columns = cols;
+    p_g3_1d.rows = rows;
+    p_g3_1d.black_is_1 = black_is_1;
+    p_g3_1d.end_of_line = (cols & 1) == 0;
+    p_g3_1d.encoded_byte_align = (cols % 3) == 0;
+    p_g3_1d.end_of_block = p_g3_1d.end_of_line;
+    let enc_g3_1d = encode_g3_1d(raw.as_slice(), cols, rows, p_g3_1d).unwrap();
+    let dec_g3_1d = decode(enc_g3_1d.as_slice(), p_g3_1d).unwrap();
+    debug.assert(dec_g3_1d.as_slice().eq(raw.as_slice()), "diff G3 1D bit-exact");
+
+    // 3. Group 3 2D (k = 3)
+    let enc_g3_2d = encode_g3_2d(raw.as_slice(), cols, rows, 3, black_is_1).unwrap();
+    let mut p_g3_2d = DEFAULT_PARAMS;
+    p_g3_2d.k = 3;
+    p_g3_2d.columns = cols;
+    p_g3_2d.rows = 0;
+    p_g3_2d.black_is_1 = black_is_1;
+    p_g3_2d.end_of_line = true;
+    let dec_g3_2d = decode(enc_g3_2d.as_slice(), p_g3_2d).unwrap();
+    debug.assert(dec_g3_2d.as_slice().eq(raw.as_slice()), "diff G3 2D bit-exact");
+}
+
+test fn differential_fast_vs_slow_tokens_and_modes() {
+    // Test every white and black terminal + makeup + extended run code + EOL via decode_huff_token.
+    let mut w = BitWriter.new();
+    for r in 0..64u16 {
+        let wc = tables.white_term_code(r);
+        w.write_bits(wc.code, wc.len);
+        let bc = tables.black_term_code(r);
+        w.write_bits(bc.code, bc.len);
+    }
+    let mut m: u16 = 64;
+    while m <= 2560 {
+        let wm = tables.white_makeup_code(m);
+        w.write_bits(wm.code, wm.len);
+        let bm = tables.black_makeup_code(m);
+        w.write_bits(bm.code, bm.len);
+        m = m + 64;
+    }
+    w.write_eol();
+    let stream = w.finish();
+
+    let mut r_fast = BitReader.new(stream.as_slice());
+    for r in 0..64u32 {
+        let tf_w = decode_huff_token(&mut r_fast, 0).unwrap();
+        debug.assert(tf_w.eq(&RunToken.Run(r)), "white term decodes cleanly");
+
+        let tf_b = decode_huff_token(&mut r_fast, 1).unwrap();
+        debug.assert(tf_b.eq(&RunToken.Run(r)), "black term decodes cleanly");
+    }
+    let mut m2: u32 = 64;
+    while m2 <= 2560 {
+        let tf_wm = decode_huff_token(&mut r_fast, 0).unwrap();
+        debug.assert(tf_wm.eq(&RunToken.Run(m2)), "white makeup decodes cleanly");
+
+        let tf_bm = decode_huff_token(&mut r_fast, 1).unwrap();
+        debug.assert(tf_bm.eq(&RunToken.Run(m2)), "black makeup decodes cleanly");
+        m2 = m2 + 64;
+    }
+    let eol_f = decode_huff_token(&mut r_fast, 0).unwrap();
+    debug.assert(eol_f.eq(&RunToken.Eol), "EOL decodes cleanly");
+
+    // Test every 2D mode + EOL + near-EOF short codes via fast vs slow read_2d_mode.
+    let mut w2 = BitWriter.new();
+    w2.write_bits(0x01, 1); // V(0)
+    w2.write_bits(0x03, 3); // VR(1)
+    w2.write_bits(0x02, 3); // VL(1)
+    w2.write_bits(0x01, 3); // H
+    w2.write_bits(0x01, 4); // P
+    w2.write_bits(0x03, 6); // VR(2)
+    w2.write_bits(0x02, 6); // VL(2)
+    w2.write_bits(0x03, 7); // VR(3)
+    w2.write_bits(0x02, 7); // VL(3)
+    w2.write_eol();         // EOL (11 zeros + 1)
+    w2.write_bits(0x01, 1); // trailing V(0) near EOF (< 7 bits left)
+    let stream2 = w2.finish();
+
+    let mut m_fast = BitReader.new(stream2.as_slice());
+    let mut m_slow = BitReader.new(stream2.as_slice());
+    for _ in 0..11usize {
+        let mf = read_2d_mode(&mut m_fast, 11).unwrap();
+        let ms = slow_read_2d_mode(&mut m_slow, 11).unwrap();
+        debug.assert(mf.eq(&ms), "fast vs slow 2D mode");
+    }
+}
+
+test fn differential_g3_g4_widths_1_to_3000() {
+    // Exhaustively check small widths 1..=65 across mixed pattern.
+    for w in 1..66u32 {
+        check_width_roundtrip(w, 5);
+        check_width_roundtrip(w, (w % 5) as% u8);
+    }
+
+    // Sweep 66..=3000 with dense coverage plus critical boundary widths.
+    let mut stride_w: u32 = 66;
+    while stride_w <= 3000 {
+        check_width_roundtrip(stride_w, 5);
+        check_width_roundtrip(stride_w, (stride_w % 5) as% u8);
+        stride_w = stride_w + 17;
+    }
+
+    let boundaries: [u32; 28] = [
+        127, 128, 129, 255, 256, 257, 511, 512, 513,
+        1023, 1024, 1025, 1727, 1728, 1729, 1791, 1792, 1793,
+        2559, 2560, 2561, 2994, 2995, 2996, 2997, 2998, 2999, 3000,
+    ];
+    for bw_ref in &boundaries {
+        let bw = *bw_ref;
+        for pat in 0..6u8 {
+            check_width_roundtrip(bw, pat);
+        }
+    }
+}
+
+fn scalar_find_b1(ref_line: &[u8], a0: i32, color: u8, cols: i32) -> i32 {
+    let start = if a0 < 0 then 0 else a0 + 1;
+    let opp = 1 - color;
+    let mut i = start;
+    while i < cols {
+        let prev = if i == 0 then 0 else ref_line[(i - 1) as% usize];
+        if ref_line[i as% usize] == opp && prev != opp {
+            return i;
+        }
+        i = i + 1;
+    }
+    return cols;
+}
+
+fn scalar_find_b2(ref_line: &[u8], b1: i32, cols: i32) -> i32 {
+    if b1 >= cols {
+        return cols;
+    }
+    let c = ref_line[b1 as% usize];
+    let mut i = b1 + 1;
+    while i < cols {
+        if ref_line[i as% usize] != c {
+            return i;
+        }
+        i = i + 1;
+    }
+    return cols;
+}
+
+fn scalar_find_a1(cur_line: &[u8], a0: i32, color: u8, cols: i32) -> i32 {
+    let start = if a0 < 0 then 0 else a0;
+    let mut i = start;
+    while i < cols {
+        if cur_line[i as% usize] != color {
+            return i;
+        }
+        i = i + 1;
+    }
+    return cols;
+}
+
+test fn simd_vs_scalar_edge_cases() {
+    // Test find_b1, find_b2, find_a1 against scalar reference across:
+    // - widths 1..40 and 72
+    // - a0 = -1 with ref_line[0] == 1 and ref_line[0] == 0
+    // - every a0 in -1..=cols and both colors 0 and 1
+    let mut state: u32 = 0x12345678;
+    let mut cols: i32 = 1;
+    while cols <= 72 {
+        let cu = cols as% usize;
+        let mut line = vec.Vec.filled(cu, 0u8);
+        for pat in 0..6u8 {
+            for i in 0..cu {
+                if pat == 0 {
+                    line[i] = 0;
+                } else if pat == 1 {
+                    line[i] = 1;
+                } else if pat == 2 {
+                    line[i] = if i == 0 || i >= 17 && i <= 34 then 1 else 0;
+                } else if pat == 3 {
+                    line[i] = if i == 15 || i == 16 || i == 31 || i == 32 then 1 else 0;
+                } else if pat == 4 {
+                    line[i] = if i == 0 || (i & 1) == 1 then 1 else 0;
+                } else {
+                    state = state ^ (state << 13);
+                    state = state ^ (state >> 17);
+                    state = state ^ (state << 5);
+                    line[i] = (state & 1) as% u8;
+                }
+            }
+
+            for a0 in -1..(cols + 1) {
+                for c in 0..2u8 {
+                    let sb1 = scalar_find_b1(line.as_slice(), a0, c, cols);
+                    let vb1 = find_b1(line.as_slice(), a0, c, cols);
+                    debug.assert(sb1 == vb1, "SIMD find_b1 matches scalar");
+
+                    let sb2 = scalar_find_b2(line.as_slice(), sb1, cols);
+                    let vb2 = find_b2(line.as_slice(), vb1, cols);
+                    debug.assert(sb2 == vb2, "SIMD find_b2 matches scalar");
+
+                    let sa1 = scalar_find_a1(line.as_slice(), a0, c, cols);
+                    let va1 = find_a1(line.as_slice(), a0, c, cols);
+                    debug.assert(sa1 == va1, "SIMD find_a1 matches scalar");
+                }
+            }
+        }
+        cols = if cols < 40 then cols + 1 else cols + 32;
+    }
+
+    // Test fill_run, pack_row, unpack_bitmap_row across lengths 1..40.
+    for len in 1..41usize {
+        let mut src = vec.Vec::<u8>.new();
+        let mut unpacked = vec.Vec::<u8>.new();
+        for i in 0..len {
+            src.push(((i * 3 + len) & 1) as% u8);
+            unpacked.push(0);
+        }
+
+        let mut packed = vec.Vec::<u8>.new();
+        pack_row(src.as_slice(), len, true, &mut packed).unwrap();
+        let row_bytes = (len + 7) / 8;
+        unpack_bitmap_row(packed.as_slice(), 0, len, row_bytes, true, unpacked.as_mut_slice());
+        debug.assert(unpacked.as_slice().eq(src.as_slice()), "pack/unpack black_is_1=true roundtrip");
+
+        let mut packed_inv = vec.Vec::<u8>.new();
+        pack_row(src.as_slice(), len, false, &mut packed_inv).unwrap();
+        unpack_bitmap_row(packed_inv.as_slice(), 0, len, row_bytes, false, unpacked.as_mut_slice());
+        debug.assert(unpacked.as_slice().eq(src.as_slice()), "pack/unpack black_is_1=false roundtrip");
+
+        let mut fill_buf = vec.Vec.filled(len, 9u8);
+        let mid = len / 3;
+        fill_run(fill_buf.as_mut_slice(), mid, len, 1);
+        for i in 0..len {
+            let expected = if i < mid then 9u8 else 1u8;
+            debug.assert(fill_buf[i] == expected, "SIMD fill_run exact");
+        }
+    }
+}
+
+test fn run_list_zero_run_and_step_back_edge_cases() {
+    // Exercise G4 with a0=-1 zero-run starts, zero trailing runs, and VL(-3) step-backs across 16 rows.
+    let cols: u32 = 40;
+    let rows: u32 = 8;
+    let mut ref_lines = vec.Vec::<u8>.new();
+    // Row 0: [0..10)=W, [10..20)=B, [20..30)=W, [30..40)=B
+    // Row 1: [0..7)=W, [7..17)=B (VL(-3) from 10 and VL(-3) from 20), [17..27)=W, [27..40)=B
+    // Row 2: [0..40)=B (white(0) start!)
+    // Row 3: [0..40)=W (zero-run edge)
+    // Rows 4..7: alternating single-pixel and VL(-3) patterns
+    let row_bytes = 5usize;
+    let mut unpacked = vec.Vec.filled((rows as usize) * (cols as usize), 0u8);
+    for x in 10..20usize {
+        unpacked[x] = 1;
+    }
+    for x in 30..40usize {
+        unpacked[x] = 1;
+    }
+    for x in 7..17usize {
+        unpacked[40 + x] = 1;
+    }
+    for x in 27..40usize {
+        unpacked[40 + x] = 1;
+    }
+    for x in 0..40usize {
+        unpacked[80 + x] = 1;
+    }
+    for x in 0..40usize {
+        if (x & 3) == 0 {
+            unpacked[160 + x] = 1;
+        }
+        if ((x + 3) & 3) == 0 {
+            unpacked[200 + x] = 1;
+        }
+    }
+    for r in 0..8usize {
+        let _ = pack_row(&unpacked.as_slice()[r * 40..(r + 1) * 40], 40, true, &mut ref_lines);
+    }
+
+    let enc = encode_g4(ref_lines.as_slice(), cols, rows, true).unwrap();
+    let mut p = DEFAULT_PARAMS;
+    p.k = -1;
+    p.columns = cols;
+    p.rows = rows;
+    p.black_is_1 = true;
+    let dec = decode(enc.as_slice(), p).unwrap();
+    debug.assert(dec.as_slice().eq(ref_lines.as_slice()), "G4 zero-run & VL(-3) step-back exact");
+    debug.assert(row_bytes == 5, "row_bytes check");
+}
+
+fn scalar_row_changes(bitmap: &[u8], row: usize, cols: usize, black_is_1: bool) -> vec.Vec<u32> {
+    let row_bytes = (cols + 7) / 8;
+    let mut out = vec.Vec::<u32>.new();
+    let mut prev: u8 = 0;
+    for x in 0..cols {
+        let bit = (bitmap[row * row_bytes + x / 8] >>% ((7 - (x & 7)) as% u8)) & 1;
+        let px = if black_is_1 then bit else 1 - bit;
+        if px != prev {
+            out.push(x as% u32);
+            prev = px;
+        }
+    }
+    for _ in 0..3usize {
+        out.push(cols as% u32);
+    }
+    return out;
+}
+
+fn check_fast_encoders(raw: &[u8], cols: u32, rows: u32, black_is_1: bool) {
+    let c = cols as usize;
+    let mut st = enc_rows(c);
+    let flip = black_is_1.select(0u8, 0xFFu8);
+    let row_bytes = (c + 7) / 8;
+    for r in 0..(rows as usize) {
+        let n = row_changes(&raw[r * row_bytes..(r + 1) * row_bytes], c, flip, st.scratch.as_mut_slice(), st.cur.as_mut_slice());
+        let want = scalar_row_changes(raw, r, c, black_is_1);
+        debug.assert(st.cur.as_slice()[0..n].eq(want.as_slice()), "row_changes matches scalar scan");
+    }
+
+    let g4 = encode_g4(raw, cols, rows, black_is_1).unwrap();
+    let g4_ref = ref_encode_g4(raw, cols, rows, black_is_1).unwrap();
+    debug.assert(g4.as_slice().eq(g4_ref.as_slice()), "G4 encoder matches reference");
+
+    for k in 1..4i32 {
+        let g32 = encode_g3_2d(raw, cols, rows, k, black_is_1).unwrap();
+        let g32_ref = ref_encode_g3_2d(raw, cols, rows, k, black_is_1).unwrap();
+        debug.assert(g32.as_slice().eq(g32_ref.as_slice()), "G3 2D encoder matches reference");
+    }
+
+    let mut p = DEFAULT_PARAMS;
+    p.black_is_1 = black_is_1;
+    for f in 0..8u32 {
+        p.end_of_line = (f & 1) != 0;
+        p.encoded_byte_align = (f & 2) != 0;
+        p.end_of_block = (f & 4) != 0;
+        let g31 = encode_g3_1d(raw, cols, rows, p).unwrap();
+        let g31_ref = ref_encode_g3_1d(raw, cols, rows, p).unwrap();
+        debug.assert(g31.as_slice().eq(g31_ref.as_slice()), "G3 1D encoder matches reference");
+    }
+}
+
+test fn fast_encoders_match_reference() {
+    let widths: [u32; 12] = [1, 2, 7, 8, 9, 63, 64, 65, 127, 129, 1728, 2600];
+    for w_ref in &widths {
+        let w = *w_ref;
+        for pat in 0..6u8 {
+            let black_is_1 = (pat & 1) == 0;
+            let raw = if pat == 5 then make_mixed_bitmap(w, 9, w, black_is_1) else make_test_bitmap(w, 9, pat, black_is_1);
+            check_fast_encoders(raw.as_slice(), w, 9, black_is_1);
+            check_fast_encoders(raw.as_slice(), w, 9, !black_is_1);
+        }
+    }
+    // Random noise: many short runs, all vertical deltas, pass and horizontal modes.
+    let mut state: u32 = 0x2545_F491;
+    let cols: u32 = 333;
+    let rows: u32 = 40;
+    let mut noise = vec.Vec::<u8>.new();
+    for _ in 0..((cols as usize + 7) / 8 * (rows as usize)) {
+        state = state ^ (state << 13);
+        state = state ^ (state >> 17);
+        state = state ^ (state << 5);
+        let b = (state >> 8) as% u8;
+        noise.push(if (state & 0x300) == 0 then b else b & 0x81);
+    }
+    check_fast_encoders(noise.as_slice(), cols, rows, true);
+    check_fast_encoders(noise.as_slice(), cols, rows, false);
+}
+
+// Rows that repeat (copied whole from the row before), with more changes than one word of vertical-0 codes holds and
+// an odd or even number of them, between rows that differ in one place.
+test fn g4_repeated_rows_with_long_vertical_runs() {
+    let mut state: u32 = 0x1F3D_5B79;
+    for cols in 1..420u32 {
+        if cols > 40 && cols % 7 != 0 {
+            continue;
+        }
+        let row_bytes = ((cols + 7) / 8) as usize;
+        let mut raw = vec.Vec::<u8>.new();
+        for y in 0..14usize {
+            for b in 0..row_bytes {
+                state = state ^ (state << 13);
+                state = state ^ (state >> 17);
+                state = state ^ (state << 5);
+                // Padding bits are 0, as decoded with `black_is_1`.
+                let pad = if b + 1 == row_bytes then (0xFFu32 << (row_bytes as% u32 * 8 - cols)) as% u8 else 0xFF;
+                let v = if y % 7 == 0 then (state >> 9) as% u8 else raw[(y - 1) * row_bytes + b];
+                let hit = y % 7 == 4 && b == row_bytes / 2;
+                raw.push((if hit then v ^ 0x18 else v) & pad);
+            }
+        }
+        let enc = encode_g4(raw.as_slice(), cols, 14, true).unwrap();
+        let mut p = DEFAULT_PARAMS;
+        p.k = -1;
+        p.columns = cols;
+        p.rows = 14;
+        p.black_is_1 = true;
+        let dec = decode(enc.as_slice(), p).unwrap();
+        debug.assert(dec.as_slice().eq(raw.as_slice()), "repeated rows");
+        p.black_is_1 = false;
+        let inv = decode(enc.as_slice(), p).unwrap();
+        debug.assert(inv.len() == raw.len(), "size");
+        for i in 0..raw.len() {
+            debug.assert(inv[i] == ~raw[i], "repeated rows, 0 = black");
+        }
+    }
+}
+
+// A row that never gets anywhere (horizontal modes of two empty runs) ends with an error, not an endless loop.
+test fn g4_row_without_progress_is_an_error() {
+    let mut w = BitWriter.new();
+    for _ in 0..200usize {
+        w.write_bits(1, 3);     // H
+        w.write_bits(0x35, 8);  // white 0
+        w.write_bits(0x37, 10); // black 0
+    }
+    let data = w.finish();
+    let mut p = DEFAULT_PARAMS;
+    p.k = -1;
+    p.columns = 64;
+    p.rows = 1;
+    debug.assert(decode(data.as_slice(), p).unwrap_err().eq(&FaxError.InvalidCode), "too many modes in a row");
+}
+
+test fn decode_truncated_and_damaged_streams_do_not_trap() {
+    let raw = make_mixed_bitmap(200, 12, 77, true);
+    let enc = encode_g4(raw.as_slice(), 200, 12, true).unwrap();
+    let mut p = DEFAULT_PARAMS;
+    p.k = -1;
+    p.columns = 200;
+    p.black_is_1 = true;
+    for cut in 0..enc.len() {
+        p.rows = 12;
+        let r = decode(&enc.as_slice()[0..cut], p);
+        match r {
+            Result.Ok(v) => { debug.assert(v.as_slice().eq(raw.as_slice()), "only the EOFB may be cut"); }
+            Result.Err(_) => {}
+        }
+        p.rows = 0;
+        let _ = decode(&enc.as_slice()[0..cut], p);
+    }
+    let mut bad = vec.Vec::<u8>.from_slice(enc.as_slice());
+    for i in 0..bad.len() {
+        bad[i] = bad[i] ^ 0x10;
+        let _ = decode(bad.as_slice(), p);
+        bad[i] = bad[i] ^ 0x10;
+    }
+    let mut p3 = DEFAULT_PARAMS;
+    p3.k = 2;
+    p3.columns = 200;
+    p3.end_of_line = true;
+    p3.black_is_1 = true;
+    p3.damaged_rows_before_error = 3;
+    let enc3 = encode_g3_2d(raw.as_slice(), 200, 12, 2, true).unwrap();
+    let ok3 = decode(enc3.as_slice(), p3).unwrap();
+    debug.assert(ok3.as_slice().eq(raw.as_slice()), "G3 2D roundtrip");
+    let mut bad3 = vec.Vec::<u8>.from_slice(enc3.as_slice());
+    for i in 0..bad3.len() {
+        bad3[i] = bad3[i] ^ 0x04;
+        let _ = decode(bad3.as_slice(), p3);
+        bad3[i] = bad3[i] ^ 0x04;
+    }
+}

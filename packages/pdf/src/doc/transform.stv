@@ -1,0 +1,3606 @@
+// PDF 1.7 document-level transforms: vector watermarking & annotation/AcroForm flattening.
+// Pure PDF/COS processing — zero OS/IO syscalls.
+
+import chars;
+import content.stream;
+import cos.doc;
+import cos.encrypt;
+import cos.types;
+import cos.writer;
+import doc.annot;
+import doc.builder;
+import doc.form;
+import doc.labels;
+import doc.ops;
+import error;
+import filter.pipeline;
+import flate.deflate;
+import render.display_list as dl;
+import render.eval;
+import render.raster;
+import std.debug;
+import std.idx;
+import std.map;
+import std.math;
+import std.mem;
+import std.string;
+import std.vec;
+
+static MAT_IDENTITY: [f64; 6] = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
+const DEG_TO_RAD: f64 = math.PI / 180.0;
+
+fn sin_deg_f64(deg_in: f64) -> f64 {
+    if !deg_in.is_finite() {
+        return 0.0;
+    }
+    let s = math.sin(deg_in * DEG_TO_RAD);
+    return if s.abs() < 1.0e-12 then 0.0 else s;
+}
+
+fn cos_deg_f64(deg_in: f64) -> f64 {
+    if !deg_in.is_finite() {
+        return 0.0;
+    }
+    let s = math.cos(deg_in * DEG_TO_RAD);
+    return if s.abs() < 1.0e-12 then 0.0 else s;
+}
+
+fn copied_as_f64(store: &types.CosStore, objs: &[writer.IndirectObj], id: idx.Id<types.ObjSlot>) -> Option<f64> {
+    let resolved = ops.resolve_dst_obj_id(store, objs, id)?;
+    return store.obj_as_f64(resolved);
+}
+
+fn read_copied_rect(
+    store: &types.CosStore,
+    objs: &[writer.IndirectObj],
+    dict_id: idx.Id<types.ObjSlot>,
+    key: &str,
+) -> Option<ops.Rect> {
+    let raw_id = store.dict_get(dict_id, key)?;
+    let arr_id = ops.resolve_dst_obj_id(store, objs, raw_id)?;
+    let mut elem_ids = vec.Vec::<idx.Id<types.ObjSlot>>.new();
+    match store.get(arr_id) {
+        types.CosObj.Array(arr) => {
+            if arr.len() < 4 {
+                return Option.None;
+            }
+            for i in 0..4usize {
+                elem_ids.push(arr[i]);
+            }
+        }
+        _ => {
+            return Option.None;
+        }
+    }
+    let mut vals: [f64; 4] = [0.0; 4];
+    for i in 0..4usize {
+        vals[i] = copied_as_f64(store, objs, elem_ids[i])?;
+    }
+    return Option.Some(
+        ops.Rect.{
+            llx: vals[0].min(vals[2]),
+            lly: vals[1].min(vals[3]),
+            urx: vals[0].max(vals[2]),
+            ury: vals[1].max(vals[3]),
+        },
+    );
+}
+
+fn read_copied_matrix(
+    store: &types.CosStore,
+    objs: &[writer.IndirectObj],
+    dict_id: idx.Id<types.ObjSlot>,
+) -> [f64; 6] {
+    let Option.Some(raw_id) = store.dict_get(dict_id, "Matrix") else {
+        return MAT_IDENTITY;
+    };
+    let Option.Some(arr_id) = ops.resolve_dst_obj_id(store, objs, raw_id) else {
+        return MAT_IDENTITY;
+    };
+    let mut elem_ids = vec.Vec::<idx.Id<types.ObjSlot>>.new();
+    match store.get(arr_id) {
+        types.CosObj.Array(arr) => {
+            if arr.len() < 6 {
+                return MAT_IDENTITY;
+            }
+            for i in 0..6usize {
+                elem_ids.push(arr[i]);
+            }
+        }
+        _ => {
+            return MAT_IDENTITY;
+        }
+    }
+    let mut m = MAT_IDENTITY;
+    for i in 0..6usize {
+        let Option.Some(v) = copied_as_f64(store, objs, elem_ids[i]) else {
+            return MAT_IDENTITY;
+        };
+        m[i] = v;
+    }
+    return m;
+}
+
+fn transform_rect_bounds(m: [f64; 6], r: ops.Rect) -> ops.Rect {
+    let x0 = m[0] * r.llx + m[2] * r.lly + m[4];
+    let y0 = m[1] * r.llx + m[3] * r.lly + m[5];
+    let x1 = m[0] * r.urx + m[2] * r.lly + m[4];
+    let y1 = m[1] * r.urx + m[3] * r.lly + m[5];
+    let x2 = m[0] * r.urx + m[2] * r.ury + m[4];
+    let y2 = m[1] * r.urx + m[3] * r.ury + m[5];
+    let x3 = m[0] * r.llx + m[2] * r.ury + m[4];
+    let y3 = m[1] * r.llx + m[3] * r.ury + m[5];
+    return ops.Rect.{
+        llx: x0.min(x1).min(x2.min(x3)),
+        lly: y0.min(y1).min(y2.min(y3)),
+        urx: x0.max(x1).max(x2.max(x3)),
+        ury: y0.max(y1).max(y2.max(y3)),
+    };
+}
+
+fn page_box_for_watermark(copied: &ops.CopiedPdf, page_id: idx.Id<types.ObjSlot>) -> ops.Rect {
+    match read_copied_rect(&copied.store, copied.objs.as_slice(), page_id, "CropBox") {
+        Option.Some(r) => {
+            return r;
+        }
+        Option.None => {}
+    }
+    match read_copied_rect(&copied.store, copied.objs.as_slice(), page_id, "MediaBox") {
+        Option.Some(r) => {
+            return r;
+        }
+        Option.None => {}
+    }
+    return ops.Rect.{ llx: 0.0, lly: 0.0, urx: 612.0, ury: 792.0 };
+}
+
+fn resolve_or_create_page_subdict(
+    store: &mut types.CosStore,
+    objs: &[writer.IndirectObj],
+    page_id: idx.Id<types.ObjSlot>,
+    subdict_key: &str,
+) -> idx.Id<types.ObjSlot> {
+    let mut res_id = idx.Id::<types.ObjSlot>.none();
+    let mut has_res = false;
+    match store.dict_get(page_id, "Resources") {
+        Option.Some(rid) => {
+            match ops.resolve_dst_obj_id(store, objs, rid) {
+                Option.Some(resolved) => {
+                    match store.get(resolved) {
+                        types.CosObj.Dict(_) => {
+                            res_id = resolved;
+                            has_res = true;
+                        }
+                        _ => {}
+                    }
+                }
+                Option.None => {}
+            }
+        }
+        Option.None => {}
+    }
+
+    if !has_res {
+        res_id = store.add_dict(vec.Vec::<types.DictEntry>.new());
+        match store.get_mut(page_id) {
+            types.CosObj.Dict(es) => {
+                types.entries_set(es, "Resources", res_id);
+            }
+            _ => {}
+        }
+    }
+
+    match store.dict_get(res_id, subdict_key) {
+        Option.Some(sid) => {
+            match ops.resolve_dst_obj_id(store, objs, sid) {
+                Option.Some(resolved) => {
+                    match store.get(resolved) {
+                        types.CosObj.Dict(_) => {
+                            return resolved;
+                        }
+                        _ => {}
+                    }
+                }
+                Option.None => {}
+            }
+        }
+        Option.None => {}
+    }
+
+    let sub_id = store.add_dict(vec.Vec::<types.DictEntry>.new());
+    match store.get_mut(res_id) {
+        types.CosObj.Dict(es) => {
+            types.entries_set(es, subdict_key, sub_id);
+        }
+        _ => {}
+    }
+    return sub_id;
+}
+
+fn dict_set_ref(store: &mut types.CosStore, dict_id: idx.Id<types.ObjSlot>, key: &str, target: types.ObjRef) {
+    let ref_id = store.add_ref(target);
+    match store.get_mut(dict_id) {
+        types.CosObj.Dict(es) => {
+            types.entries_set(es, key, ref_id);
+        }
+        _ => {}
+    }
+}
+
+fn append_compressed_content_stream(
+    store: &mut types.CosStore,
+    objs: &mut vec.Vec<writer.IndirectObj>,
+    next_num: &mut u32,
+    page_id: idx.Id<types.ObjSlot>,
+    raw_bytes: &[u8],
+) {
+    let compressed = deflate.zlib_compress(raw_bytes);
+    let mut sdict = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut sdict, "Filter", store.add_name("FlateDecode"));
+    types.entries_set(&mut sdict, "Length", store.add_int(compressed.len() as% i64));
+    let new_ref = writer.alloc_indirect(objs, next_num, store.add_stream(sdict, compressed));
+    let new_ref_id = store.add_ref(new_ref);
+
+    let existing_opt = store.dict_get(page_id, "Contents");
+    match existing_opt {
+        Option.None => {
+            let mut arr = vec.Vec::<idx.Id<types.ObjSlot>>.with_capacity(1);
+            arr.push(new_ref_id);
+            let arr_id = store.add_array(arr);
+            match store.get_mut(page_id) {
+                types.CosObj.Dict(es) => {
+                    types.entries_set(es, "Contents", arr_id);
+                }
+                _ => {}
+            }
+        }
+        Option.Some(cid) => {
+            let mut handled = false;
+            let mut direct_arr = false;
+            let mut cloned_items = vec.Vec::<idx.Id<types.ObjSlot>>.new();
+            let mut old_ref_opt: Option<types.ObjRef> = Option.None;
+
+            match store.get(cid) {
+                types.CosObj.Array(_) => {
+                    direct_arr = true;
+                }
+                types.CosObj.Ref(r) => {
+                    let rr = *r;
+                    match ops.find_dst_obj_id(objs.as_slice(), rr.num) {
+                        Option.Some(resolved) => {
+                            match store.get(resolved) {
+                                types.CosObj.Array(items) => {
+                                    cloned_items.extend_from_slice(items.as_slice());
+                                    handled = true;
+                                }
+                                _ => {
+                                    old_ref_opt = Option.Some(rr);
+                                }
+                            }
+                        }
+                        Option.None => {
+                            old_ref_opt = Option.Some(rr);
+                        }
+                    }
+                }
+                _ => {}
+            }
+
+            if direct_arr {
+                match store.get_mut(cid) {
+                    types.CosObj.Array(items) => {
+                        items.push(new_ref_id);
+                    }
+                    _ => {}
+                }
+                return;
+            }
+
+            if handled {
+                cloned_items.push(new_ref_id);
+                let arr_id = store.add_array(cloned_items);
+                match store.get_mut(page_id) {
+                    types.CosObj.Dict(es) => {
+                        types.entries_set(es, "Contents", arr_id);
+                    }
+                    _ => {}
+                }
+                return;
+            }
+
+            let mut arr = vec.Vec::<idx.Id<types.ObjSlot>>.with_capacity(2);
+            match old_ref_opt {
+                Option.Some(old_r) => {
+                    arr.push(store.add_ref(old_r));
+                }
+                Option.None => {}
+            }
+            arr.push(new_ref_id);
+            let arr_id = store.add_array(arr);
+            match store.get_mut(page_id) {
+                types.CosObj.Dict(es) => {
+                    types.entries_set(es, "Contents", arr_id);
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+fn prepend_compressed_content_stream(
+    store: &mut types.CosStore,
+    objs: &mut vec.Vec<writer.IndirectObj>,
+    next_num: &mut u32,
+    page_id: idx.Id<types.ObjSlot>,
+    raw_bytes: &[u8],
+) {
+    let new_ref = create_compressed_stream_obj(store, objs, next_num, raw_bytes);
+    let new_ref_id = store.add_ref(new_ref);
+
+    let existing_opt = store.dict_get(page_id, "Contents");
+    match existing_opt {
+        Option.None => {
+            let mut arr = vec.Vec::<idx.Id<types.ObjSlot>>.with_capacity(1);
+            arr.push(new_ref_id);
+            let arr_id = store.add_array(arr);
+            match store.get_mut(page_id) {
+                types.CosObj.Dict(es) => {
+                    types.entries_set(es, "Contents", arr_id);
+                }
+                _ => {}
+            }
+        }
+        Option.Some(cid) => {
+            let mut new_items = vec.Vec::<idx.Id<types.ObjSlot>>.new();
+            new_items.push(new_ref_id);
+            let mut handled = false;
+            let mut old_ref_opt: Option<types.ObjRef> = Option.None;
+
+            match store.get(cid) {
+                types.CosObj.Array(items) => {
+                    new_items.extend_from_slice(items.as_slice());
+                    handled = true;
+                }
+                types.CosObj.Ref(r) => {
+                    let rr = *r;
+                    match ops.find_dst_obj_id(objs.as_slice(), rr.num) {
+                        Option.Some(resolved) => {
+                            match store.get(resolved) {
+                                types.CosObj.Array(items) => {
+                                    new_items.extend_from_slice(items.as_slice());
+                                    handled = true;
+                                }
+                                _ => {
+                                    old_ref_opt = Option.Some(rr);
+                                }
+                            }
+                        }
+                        Option.None => {
+                            old_ref_opt = Option.Some(rr);
+                        }
+                    }
+                }
+                _ => {}
+            }
+
+            if !handled {
+                match old_ref_opt {
+                    Option.Some(old_r) => {
+                        new_items.push(store.add_ref(old_r));
+                    }
+                    Option.None => {}
+                }
+            }
+            let arr_id = store.add_array(new_items);
+            match store.get_mut(page_id) {
+                types.CosObj.Dict(es) => {
+                    types.entries_set(es, "Contents", arr_id);
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+fn page_media_box(copied: &ops.CopiedPdf, page_id: idx.Id<types.ObjSlot>) -> ops.Rect {
+    match read_copied_rect(&copied.store, copied.objs.as_slice(), page_id, "MediaBox") {
+        Option.Some(r) => {
+            return r;
+        }
+        Option.None => {}
+    }
+    return page_box_for_watermark(copied, page_id);
+}
+
+fn push_cs_real(store: &mut types.CosStore, out: &mut vec.Vec<u8>, v: f64) {
+    let clean = if !v.is_finite() || v.abs() < 1.0e-12 then 0.0 else v;
+    let rid = store.add_real(clean);
+    writer.write_obj(store, rid, out);
+}
+
+fn push_cs_str(store: &mut types.CosStore, out: &mut vec.Vec<u8>, bytes: &[u8]) {
+    let sid = store.add_str(bytes);
+    writer.write_obj(store, sid, out);
+}
+
+fn create_helvetica_type1_font(
+    store: &mut types.CosStore,
+    objs: &mut vec.Vec<writer.IndirectObj>,
+    next_num: &mut u32,
+) -> types.ObjRef {
+    let mut fdict = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut fdict, "Type", store.add_name("Font"));
+    types.entries_set(&mut fdict, "Subtype", store.add_name("Type1"));
+    types.entries_set(&mut fdict, "BaseFont", store.add_name("Helvetica"));
+    return writer.alloc_indirect(objs, next_num, store.add_dict(fdict));
+}
+
+fn create_alpha_extgstate(
+    store: &mut types.CosStore,
+    objs: &mut vec.Vec<writer.IndirectObj>,
+    next_num: &mut u32,
+    alpha: f64,
+) -> types.ObjRef {
+    let mut gs_dict = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut gs_dict, "Type", store.add_name("ExtGState"));
+    types.entries_set(&mut gs_dict, "ca", store.add_real(alpha));
+    types.entries_set(&mut gs_dict, "CA", store.add_real(alpha));
+    return writer.alloc_indirect(objs, next_num, store.add_dict(gs_dict));
+}
+
+pub fn add_watermark_maybe_pw(
+    pdf_bytes: &[u8],
+    pw_opt: Option<&[u8]>,
+    page_idx_opt: Option<usize>,
+    text: &str,
+    font_size: f64,
+    r: f64,
+    g: f64,
+    b: f64,
+    opacity: f64,
+    angle_deg: f64,
+) -> Result<vec.Vec<u8>, error.PdfError> {
+    let mut copied = ops.copy_all_pages_catalog_maybe_pw(pdf_bytes, pw_opt, ops.KEEP_CATALOG_ALL)?;
+    let page_count = copied.page_refs.len();
+    let mut start_idx: usize = 0;
+    let mut end_idx: usize = page_count;
+    match page_idx_opt {
+        Option.Some(idx) => {
+            if idx >= page_count {
+                return Result.Err(error.PdfError.ObjectNotFound);
+            }
+            start_idx = idx;
+            end_idx = idx + 1;
+        }
+        Option.None => {}
+    }
+
+    let fs = if font_size.is_finite() && font_size > 0.0 then font_size else 48.0;
+    let alpha = if !opacity.is_finite() then 0.05 else opacity.clamp(0.05, 1.0);
+    let cr = if !r.is_finite() then 0.0 else r.clamp(0.0, 1.0);
+    let cg = if !g.is_finite() then 0.0 else g.clamp(0.0, 1.0);
+    let cb = if !b.is_finite() then 0.0 else b.clamp(0.0, 1.0);
+    let c = cos_deg_f64(angle_deg);
+    let s = sin_deg_f64(angle_deg);
+
+    let text_bytes = mem.str_bytes(text);
+    let w_est = (text_bytes.len() as~ f64) * fs * 0.52;
+
+    let font_ref = create_helvetica_type1_font(&mut copied.store, &mut copied.objs, &mut copied.next_obj_num);
+    let gs_ref = create_alpha_extgstate(&mut copied.store, &mut copied.objs, &mut copied.next_obj_num, alpha);
+
+    for pi in start_idx..end_idx {
+        let page_id = copied.page_ids[pi];
+        let box_r = page_box_for_watermark(&copied, page_id);
+        let cx = (box_r.llx + box_r.urx) * 0.5;
+        let cy = (box_r.lly + box_r.ury) * 0.5;
+
+        let font_sub_id = resolve_or_create_page_subdict(&mut copied.store, copied.objs.as_slice(), page_id, "Font");
+        dict_set_ref(&mut copied.store, font_sub_id, "ClefWmF1", font_ref);
+
+        let gs_sub_id = resolve_or_create_page_subdict(&mut copied.store, copied.objs.as_slice(), page_id, "ExtGState");
+        dict_set_ref(&mut copied.store, gs_sub_id, "ClefWmGS", gs_ref);
+
+        let mut cs = vec.Vec::<u8>.new();
+        cs.extend_from_slice(mem.str_bytes("q /ClefWmGS gs "));
+        push_cs_real(&mut copied.store, &mut cs, cr);
+        cs.push(chars.SPACE);
+        push_cs_real(&mut copied.store, &mut cs, cg);
+        cs.push(chars.SPACE);
+        push_cs_real(&mut copied.store, &mut cs, cb);
+        cs.extend_from_slice(mem.str_bytes(" rg "));
+        push_cs_real(&mut copied.store, &mut cs, c);
+        cs.push(chars.SPACE);
+        push_cs_real(&mut copied.store, &mut cs, s);
+        cs.push(chars.SPACE);
+        push_cs_real(&mut copied.store, &mut cs, -s);
+        cs.push(chars.SPACE);
+        push_cs_real(&mut copied.store, &mut cs, c);
+        cs.push(chars.SPACE);
+        push_cs_real(&mut copied.store, &mut cs, cx);
+        cs.push(chars.SPACE);
+        push_cs_real(&mut copied.store, &mut cs, cy);
+        cs.extend_from_slice(mem.str_bytes(" cm BT /ClefWmF1 "));
+        push_cs_real(&mut copied.store, &mut cs, fs);
+        cs.extend_from_slice(mem.str_bytes(" Tf "));
+        push_cs_real(&mut copied.store, &mut cs, -w_est * 0.5);
+        cs.push(chars.SPACE);
+        push_cs_real(&mut copied.store, &mut cs, -fs / 3.0);
+        cs.extend_from_slice(mem.str_bytes(" Td "));
+        push_cs_str(&mut copied.store, &mut cs, text_bytes);
+        cs.extend_from_slice(mem.str_bytes(" Tj ET Q\n"));
+
+        append_compressed_content_stream(
+            &mut copied.store,
+            &mut copied.objs,
+            &mut copied.next_obj_num,
+            page_id,
+            cs.as_slice(),
+        );
+    }
+
+    return Result.Ok(writer.write_pdf(&copied.store, copied.objs.as_slice(), copied.cat_ref, copied.info_ref));
+}
+
+pub struct HeaderFooterConfig {
+    pub header_left: string.String,
+    pub header_center: string.String,
+    pub header_right: string.String,
+    pub footer_left: string.String,
+    pub footer_center: string.String,
+    pub footer_right: string.String,
+    pub font_size: f64,
+    pub margin_pt: f64,
+    pub r: f64,
+    pub g: f64,
+    pub b: f64,
+}
+
+fn expand_page_template(tmpl: &str, page_1based: usize, total_pages: usize) -> string.String {
+    let tb = mem.str_bytes(tmpl);
+    if tb.len() == 0 {
+        return string.String.new();
+    }
+    let p_str = f"{page_1based}";
+    let n_str = f"{total_pages}";
+    let pb = p_str.as_bytes();
+    let nb = n_str.as_bytes();
+    let page_pat = mem.str_bytes("{page}");
+    let pages_pat = mem.str_bytes("{pages}");
+
+    let mut out = vec.Vec::<u8>.with_capacity(tb.len());
+    let mut i: usize = 0;
+    while i < tb.len() {
+        if i + 6 <= tb.len() && tb[i..(i + 6)].eq(page_pat) {
+            out.extend_from_slice(pb);
+            i = i + 6;
+        } else if i + 7 <= tb.len() && tb[i..(i + 7)].eq(pages_pat) {
+            out.extend_from_slice(nb);
+            i = i + 7;
+        } else {
+            out.push(tb[i]);
+            i = i + 1;
+        }
+    }
+    return match string.String.from_utf8(out) {
+        Result.Ok(s) => s,
+        Result.Err(_) => string.String.from_str(tmpl),
+    };
+}
+
+fn emit_hf_slot(
+    store: &mut types.CosStore,
+    cs: &mut vec.Vec<u8>,
+    tmpl: &str,
+    page_1based: usize,
+    total_pages: usize,
+    box_r: ops.Rect,
+    fs: f64,
+    margin: f64,
+    cr: f64,
+    cg: f64,
+    cb: f64,
+    is_header: bool,
+    slot_align: u8,
+) -> bool {
+    let expanded = expand_page_template(tmpl, page_1based, total_pages);
+    let eb = expanded.as_bytes();
+    if eb.len() == 0 {
+        return false;
+    }
+    let w_est = (eb.len() as~ f64) * fs * 0.50;
+    let x = if slot_align == 0
+        then box_r.llx + margin
+        else if slot_align == 1
+        then (box_r.llx + box_r.urx - w_est) * 0.5
+        else box_r.urx - margin - w_est;
+    let y = if is_header
+        then box_r.ury - margin - fs * 0.8
+        else box_r.lly + margin;
+
+    cs.extend_from_slice(mem.str_bytes("q "));
+    push_cs_real(store, cs, cr);
+    cs.push(chars.SPACE);
+    push_cs_real(store, cs, cg);
+    cs.push(chars.SPACE);
+    push_cs_real(store, cs, cb);
+    cs.extend_from_slice(mem.str_bytes(" rg BT /ClefHfF1 "));
+    push_cs_real(store, cs, fs);
+    cs.extend_from_slice(mem.str_bytes(" Tf "));
+    push_cs_real(store, cs, x);
+    cs.push(chars.SPACE);
+    push_cs_real(store, cs, y);
+    cs.extend_from_slice(mem.str_bytes(" Td "));
+    push_cs_str(store, cs, eb);
+    cs.extend_from_slice(mem.str_bytes(" Tj ET Q\n"));
+    return true;
+}
+
+pub fn add_header_footer_maybe_pw(
+    pdf_bytes: &[u8],
+    pw_opt: Option<&[u8]>,
+    cfg: &HeaderFooterConfig,
+) -> Result<vec.Vec<u8>, error.PdfError> {
+    let mut copied = ops.copy_all_pages_catalog_maybe_pw(pdf_bytes, pw_opt, ops.KEEP_CATALOG_ALL)?;
+    let total = copied.page_refs.len();
+    let fs = if cfg.font_size.is_finite() && cfg.font_size > 0.0 then cfg.font_size else 10.0;
+    let margin = if cfg.margin_pt.is_finite() && cfg.margin_pt > 0.0 then cfg.margin_pt else 24.0;
+    let cr = if !cfg.r.is_finite() then 0.0 else cfg.r.clamp(0.0, 1.0);
+    let cg = if !cfg.g.is_finite() then 0.0 else cfg.g.clamp(0.0, 1.0);
+    let cb = if !cfg.b.is_finite() then 0.0 else cfg.b.clamp(0.0, 1.0);
+
+    let font_ref = create_helvetica_type1_font(&mut copied.store, &mut copied.objs, &mut copied.next_obj_num);
+    let slots: [(&str, bool, u8); 6] = [
+        (cfg.header_left.as_str(), true, 0),
+        (cfg.header_center.as_str(), true, 1),
+        (cfg.header_right.as_str(), true, 2),
+        (cfg.footer_left.as_str(), false, 0),
+        (cfg.footer_center.as_str(), false, 1),
+        (cfg.footer_right.as_str(), false, 2),
+    ];
+
+    for i in 0..total {
+        let page_id = copied.page_ids[i];
+        let box_r = page_box_for_watermark(&copied, page_id);
+        let mut cs = vec.Vec::<u8>.new();
+        let mut any_emitted = false;
+        for slot in &slots {
+            let (tmpl, is_header, slot_align) = *slot;
+            if emit_hf_slot(
+                &mut copied.store,
+                &mut cs,
+                tmpl,
+                i + 1,
+                total,
+                box_r,
+                fs,
+                margin,
+                cr,
+                cg,
+                cb,
+                is_header,
+                slot_align,
+            ) {
+                any_emitted = true;
+            }
+        }
+        if any_emitted {
+            let font_sub_id = resolve_or_create_page_subdict(&mut copied.store, copied.objs.as_slice(), page_id, "Font");
+            dict_set_ref(&mut copied.store, font_sub_id, "ClefHfF1", font_ref);
+            append_compressed_content_stream(
+                &mut copied.store,
+                &mut copied.objs,
+                &mut copied.next_obj_num,
+                page_id,
+                cs.as_slice(),
+            );
+        }
+    }
+
+    return Result.Ok(writer.write_pdf(&copied.store, copied.objs.as_slice(), copied.cat_ref, copied.info_ref));
+}
+
+pub fn add_header_footer(
+    pdf_bytes: &[u8],
+    cfg: &HeaderFooterConfig,
+) -> Result<vec.Vec<u8>, error.PdfError> {
+    return add_header_footer_maybe_pw(pdf_bytes, Option.None, cfg);
+}
+
+pub fn add_watermark(
+    pdf_bytes: &[u8],
+    page_idx_opt: Option<usize>,
+    text: &str,
+    font_size: f64,
+    r: f64,
+    g: f64,
+    b: f64,
+    opacity: f64,
+    angle_deg: f64,
+) -> Result<vec.Vec<u8>, error.PdfError> {
+    return add_watermark_maybe_pw(
+        pdf_bytes,
+        Option.None,
+        page_idx_opt,
+        text,
+        font_size,
+        r,
+        g,
+        b,
+        opacity,
+        angle_deg,
+    );
+}
+
+static EXTRA_CATALOG_KEYS: [&str; 9] = [
+    "OCProperties",
+    "Names",
+    "PageLabels",
+    "StructTreeRoot",
+    "MarkInfo",
+    "PageLayout",
+    "PageMode",
+    "ViewerPreferences",
+    "Lang",
+];
+
+fn preserve_extra_catalog_entries(
+    pdf_bytes: &[u8],
+    pw_opt: Option<&[u8]>,
+    copied: &mut ops.CopiedPdf,
+) -> Result<(), error.PdfError> {
+    let cat_id = ops.find_dst_obj_id(copied.objs.as_slice(), copied.cat_ref.num)
+        .ok_or(error.PdfError.ObjectNotFound)?;
+
+    let mut src_doc = doc.open_maybe_with_password(vec.Vec.from_slice(pdf_bytes), pw_opt)?;
+    let src_pages = ops.collect_doc_pages(&mut src_doc)?;
+    let mut obj_map = map.HashMap::<u32, u32>.new();
+    let limit = if src_pages.len() < copied.page_refs.len() then src_pages.len() else copied.page_refs.len();
+    for i in 0..limit {
+        let _ = obj_map.insert(src_pages[i].page_num, copied.page_refs[i].num);
+    }
+
+    let mut extra = vec.Vec::<(string.String, idx.Id<types.ObjSlot>)>.new();
+    match src_doc.trailer_ref("Root") {
+        Option.Some(src_root_ref) => {
+            let _ = obj_map.insert(src_root_ref.num, copied.cat_ref.num);
+            let src_cat_id = src_doc.get_object(src_root_ref.num)?;
+            for key in &EXTRA_CATALOG_KEYS {
+                let k = *key;
+                match src_doc.store.dict_get(src_cat_id, k) {
+                    Option.Some(raw_val) => {
+                        let copied_val = ops.copy_obj_tree(
+                            &mut src_doc,
+                            raw_val,
+                            &mut copied.store,
+                            &mut copied.objs,
+                            &mut obj_map,
+                            &mut copied.next_obj_num,
+                            0,
+                        )?;
+                        extra.push((string.String.from_str(k), copied_val));
+                    }
+                    Option.None => {}
+                }
+            }
+        }
+        Option.None => {}
+    }
+
+    if !extra.is_empty() {
+        match copied.store.get_mut(cat_id) {
+            types.CosObj.Dict(es) => {
+                for pair in &extra {
+                    types.entries_set(es, pair.0.as_str(), pair.1);
+                }
+            }
+            _ => {}
+        }
+    }
+    return Result.Ok(());
+}
+
+fn create_compressed_stream_obj(
+    store: &mut types.CosStore,
+    objs: &mut vec.Vec<writer.IndirectObj>,
+    next_num: &mut u32,
+    raw_bytes: &[u8],
+) -> types.ObjRef {
+    let compressed = deflate.zlib_compress(raw_bytes);
+    let mut sdict = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut sdict, "Filter", store.add_name("FlateDecode"));
+    types.entries_set(&mut sdict, "Length", store.add_int(compressed.len() as% i64));
+    return writer.alloc_indirect(objs, next_num, store.add_stream(sdict, compressed));
+}
+
+fn create_page_form_xobject(
+    store: &mut types.CosStore,
+    objs: &mut vec.Vec<writer.IndirectObj>,
+    next_num: &mut u32,
+    bbox: ops.Rect,
+    res_opt: Option<idx.Id<types.ObjSlot>>,
+    raw_cs: &[u8],
+) -> types.ObjRef {
+    let compressed = deflate.zlib_compress(raw_cs);
+    let mut fx_dict = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut fx_dict, "Type", store.add_name("XObject"));
+    types.entries_set(&mut fx_dict, "Subtype", store.add_name("Form"));
+    types.entries_set(&mut fx_dict, "BBox", ops.make_rect_array(store, bbox));
+    match res_opt {
+        Option.Some(res_id) => {
+            types.entries_set(&mut fx_dict, "Resources", res_id);
+        }
+        Option.None => {
+            let empty_res = store.add_dict(vec.Vec::<types.DictEntry>.new());
+            types.entries_set(&mut fx_dict, "Resources", empty_res);
+        }
+    }
+    types.entries_set(&mut fx_dict, "Filter", store.add_name("FlateDecode"));
+    types.entries_set(&mut fx_dict, "Length", store.add_int(compressed.len() as% i64));
+    return writer.alloc_indirect(objs, next_num, store.add_stream(fx_dict, compressed));
+}
+
+/// `/Rotate` of a copied page (the copy puts an inherited value on the page itself), as 0, 90,
+/// 180 or 270. A value that is not a multiple of 90 counts as 0, as viewers treat it.
+fn copied_page_rotation(copied: &ops.CopiedPdf, page_id: idx.Id<types.ObjSlot>) -> i64 {
+    let r = ops.read_page_rotate_i64(copied, page_id) % 360;
+    let n = if r < 0 then r + 360 else r;
+    return if n == 90 || n == 180 || n == 270 then n else 0;
+}
+
+/// Form `/Matrix` that shows page box `b` turned clockwise by `rot` degrees, the way `/Rotate`
+/// displays it, with the turned page's lower-left corner at 0,0; and the box it then occupies.
+fn page_rotation_matrix(b: ops.Rect, rot: i64) -> ([f64; 6], ops.Rect) {
+    let w = b.urx - b.llx;
+    let h = b.ury - b.lly;
+    if rot == 90 {
+        return ([0.0, -1.0, 1.0, 0.0, -b.lly, b.urx], ops.Rect.{ llx: 0.0, lly: 0.0, urx: h, ury: w });
+    }
+    if rot == 180 {
+        return ([-1.0, 0.0, 0.0, -1.0, b.urx, b.ury], ops.Rect.{ llx: 0.0, lly: 0.0, urx: w, ury: h });
+    }
+    if rot == 270 {
+        return ([0.0, 1.0, -1.0, 0.0, b.ury, -b.llx], ops.Rect.{ llx: 0.0, lly: 0.0, urx: h, ury: w });
+    }
+    return (MAT_IDENTITY, b);
+}
+
+/// Copy of the document for an imposition (N-Up, booklet, poster). An imposed sheet draws each
+/// page's content only, so annotations and form fields marked to print (`/F` `Print`) are flattened
+/// into their pages first, or they would not appear (or print) at all; those not marked to print
+/// are left out, as a printer leaves them out. A document without annotations is copied once; if
+/// flattening fails the pages are used as they are.
+fn copy_for_imposition(pdf_bytes: &[u8], pw_opt: Option<&[u8]>) -> Result<ops.CopiedPdf, error.PdfError> {
+    let keep = ops.KEEP_CATALOG_LAYERS | ops.KEEP_CATALOG_VIEW;
+    let copied = ops.copy_all_pages_catalog_maybe_pw(pdf_bytes, pw_opt, keep)?;
+    let mut has_annots = false;
+    for page_id in &copied.page_ids {
+        if copied.store.dict_get(*page_id, "Annots").is_some() {
+            has_annots = true;
+            break;
+        }
+    }
+    if !has_annots {
+        return Result.Ok(copied);
+    }
+    let Result.Ok(flat) = flatten_annotations_for(pdf_bytes, pw_opt, Option.None, true) else {
+        return Result.Ok(copied);
+    };
+    match ops.copy_all_pages_catalog_maybe_pw(flat.as_slice(), Option.None, keep) {
+        Result.Ok(flat_copied) => {
+            return Result.Ok(flat_copied);
+        }
+        Result.Err(_) => {
+            return Result.Ok(copied);
+        }
+    }
+}
+
+/// Each page of `copied` as a Form XObject that shows it as viewers do, with the box it fills:
+/// a page's `/Rotate` goes into the form's `/Matrix`, so a turned page keeps the orientation it
+/// is read in and its box is the turned one (origin 0,0). `media_box` uses the MediaBox rather
+/// than the CropBox.
+fn imposition_page_forms(
+    copied: &mut ops.CopiedPdf,
+    media_box: bool,
+) -> Result<vec.Vec<(types.ObjRef, ops.Rect)>, error.PdfError> {
+    let n = copied.page_ids.len();
+    let mut forms = vec.Vec::<(types.ObjRef, ops.Rect)>.with_capacity(n);
+    for i in 0..n {
+        let page_id = copied.page_ids[i];
+        let src_box = if media_box then page_media_box(copied, page_id) else page_box_for_watermark(copied, page_id);
+        let rot = copied_page_rotation(copied, page_id);
+        let orig_cs = ops.gather_page_contents(copied, page_id)?;
+        let res_opt = copied.store.dict_get(page_id, "Resources");
+        let fx_ref = create_page_form_xobject(
+            &mut copied.store,
+            &mut copied.objs,
+            &mut copied.next_obj_num,
+            src_box,
+            res_opt,
+            orig_cs.as_slice(),
+        );
+        if rot == 0 {
+            forms.push((fx_ref, src_box));
+            continue;
+        }
+        let (m, shown) = page_rotation_matrix(src_box, rot);
+        let mut items = vec.Vec::<idx.Id<types.ObjSlot>>.with_capacity(6);
+        for k in 0..6usize {
+            items.push(copied.store.add_real(m[k]));
+        }
+        let mat_id = copied.store.add_array(items);
+        let fx_id = ops.find_dst_obj_id(copied.objs.as_slice(), fx_ref.num)
+            .ok_or(error.PdfError.ObjectNotFound)?;
+        match copied.store.get_mut(fx_id) {
+            types.CosObj.Stream(st) => {
+                types.entries_set(&mut st.dict, "Matrix", mat_id);
+            }
+            _ => {}
+        }
+        forms.push((fx_ref, shown));
+    }
+    return Result.Ok(forms);
+}
+
+/// After an imposition the old pages are no longer in the page tree: drop what pointed at them
+/// (bookmarks, the open action, PDF 1.1 named destinations, article threads) and the interactive
+/// form, whose fields lived on them (their values are flattened into the sheets).
+fn drop_old_page_links(copied: &mut ops.CopiedPdf) {
+    let Option.Some(cat_id) = ops.find_dst_obj_id(copied.objs.as_slice(), copied.cat_ref.num) else {
+        return;
+    };
+    match copied.store.get_mut(cat_id) {
+        types.CosObj.Dict(es) => {
+            types.entries_remove(es, "Outlines");
+            types.entries_remove(es, "OpenAction");
+            types.entries_remove(es, "Dests");
+            types.entries_remove(es, "Threads");
+            types.entries_remove(es, "AcroForm");
+        }
+        _ => {}
+    }
+}
+
+/// Keep only the objects the catalog or the document info still reach, so the old pages of an
+/// imposition, their annotations and their bookmarks are not written into the file. Walks a work
+/// list, not the call stack: deep or long object chains are followed to the end.
+fn prune_unreachable(copied: &mut ops.CopiedPdf) {
+    let mut seen = map.HashMap::<u32, bool>.new();
+    let mut work = vec.Vec::<idx.Id<types.ObjSlot>>.new();
+    let mut roots = vec.Vec::<types.ObjRef>.new();
+    roots.push(copied.cat_ref);
+    match copied.info_ref {
+        Option.Some(r) => { roots.push(r); }
+        Option.None => {}
+    }
+    for r in &roots {
+        if !seen.contains_key(&r.num) {
+            let _ = seen.insert(r.num, true);
+            match ops.find_dst_obj_id(copied.objs.as_slice(), r.num) {
+                Option.Some(id) => { work.push(id); }
+                Option.None => {}
+            }
+        }
+    }
+    loop {
+        let Option.Some(id) = work.pop() else {
+            break;
+        };
+        match copied.store.get(id) {
+            types.CosObj.Ref(r) => {
+                if !seen.contains_key(&r.num) {
+                    let _ = seen.insert(r.num, true);
+                    match ops.find_dst_obj_id(copied.objs.as_slice(), r.num) {
+                        Option.Some(target) => { work.push(target); }
+                        Option.None => {}
+                    }
+                }
+            }
+            types.CosObj.Array(arr) => {
+                for c in arr {
+                    work.push(*c);
+                }
+            }
+            types.CosObj.Dict(es) => {
+                for e in es {
+                    work.push(e.val);
+                }
+            }
+            types.CosObj.Stream(st) => {
+                for e in &st.dict {
+                    work.push(e.val);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut kept = vec.Vec::<writer.IndirectObj>.with_capacity(copied.objs.len());
+    for o in &copied.objs {
+        if seen.contains_key(&o.obj_ref.num) {
+            kept.push(*o);
+        }
+    }
+    copied.objs = kept;
+}
+
+pub fn resize_pages_maybe_pw(
+    bytes: &[u8],
+    pw_opt: Option<&[u8]>,
+    page_idx: Option<usize>,
+    target_w: f64,
+    target_h: f64,
+    stretch: bool,
+) -> Result<vec.Vec<u8>, error.PdfError> {
+    if !target_w.is_finite() || !target_h.is_finite() || target_w <= 0.0 || target_h <= 0.0 {
+        return Result.Err(error.PdfError.InvalidSyntax);
+    }
+
+    let mut copied = ops.copy_all_pages_catalog_maybe_pw(bytes, pw_opt, ops.KEEP_CATALOG_ALL)?;
+    preserve_extra_catalog_entries(bytes, pw_opt, &mut copied)?;
+
+    let page_count = copied.page_refs.len();
+    let mut start_idx: usize = 0;
+    let mut end_idx: usize = page_count;
+    match page_idx {
+        Option.Some(idx) => {
+            if idx >= page_count {
+                return Result.Err(error.PdfError.ObjectNotFound);
+            }
+            start_idx = idx;
+            end_idx = idx + 1;
+        }
+        Option.None => {}
+    }
+
+    for pi in start_idx..end_idx {
+        let page_id = copied.page_ids[pi];
+        let src_box = page_box_for_watermark(&copied, page_id);
+        let src_w = src_box.urx - src_box.llx;
+        let src_h = src_box.ury - src_box.lly;
+        let safe_w = if src_w > 1.0e-6 then src_w else 1.0;
+        let safe_h = if src_h > 1.0e-6 then src_h else 1.0;
+
+        let orig_cs = ops.gather_page_contents(&copied, page_id)?;
+        let res_opt = copied.store.dict_get(page_id, "Resources");
+        let fx_ref = create_page_form_xobject(
+            &mut copied.store,
+            &mut copied.objs,
+            &mut copied.next_obj_num,
+            src_box,
+            res_opt,
+            orig_cs.as_slice(),
+        );
+
+        let (sx, sy, tx, ty): (f64, f64, f64, f64) = if stretch
+            then (
+                target_w / safe_w,
+                target_h / safe_h,
+                -src_box.llx * (target_w / safe_w),
+                -src_box.lly * (target_h / safe_h),
+            )
+            else (
+                (target_w / safe_w).min(target_h / safe_h),
+                (target_w / safe_w).min(target_h / safe_h),
+                (target_w - src_w * (target_w / safe_w).min(target_h / safe_h)) * 0.5
+                    - src_box.llx * (target_w / safe_w).min(target_h / safe_h),
+                (target_h - src_h * (target_w / safe_w).min(target_h / safe_h)) * 0.5
+                    - src_box.lly * (target_w / safe_w).min(target_h / safe_h),
+            );
+
+        let mut cs = vec.Vec::<u8>.new();
+        cs.extend_from_slice(mem.str_bytes("q "));
+        push_cs_real(&mut copied.store, &mut cs, sx);
+        cs.extend_from_slice(mem.str_bytes(" 0 0 "));
+        push_cs_real(&mut copied.store, &mut cs, sy);
+        cs.push(chars.SPACE);
+        push_cs_real(&mut copied.store, &mut cs, tx);
+        cs.push(chars.SPACE);
+        push_cs_real(&mut copied.store, &mut cs, ty);
+        cs.extend_from_slice(mem.str_bytes(" cm /ClefResizeForm Do Q\n"));
+
+        let cs_ref = create_compressed_stream_obj(
+            &mut copied.store,
+            &mut copied.objs,
+            &mut copied.next_obj_num,
+            cs.as_slice(),
+        );
+
+        let mut xo_dict = vec.Vec::<types.DictEntry>.new();
+        types.entries_set(&mut xo_dict, "ClefResizeForm", copied.store.add_ref(fx_ref));
+        let mut res_dict = vec.Vec::<types.DictEntry>.new();
+        types.entries_set(&mut res_dict, "XObject", copied.store.add_dict(xo_dict));
+        let res_dict_id = copied.store.add_dict(res_dict);
+
+        let dst_box = ops.Rect.{ llx: 0.0, lly: 0.0, urx: target_w, ury: target_h };
+        let mbox_id = ops.make_rect_array(&mut copied.store, dst_box);
+        let cbox_id = ops.make_rect_array(&mut copied.store, dst_box);
+        let cs_ref_id = copied.store.add_ref(cs_ref);
+
+        match copied.store.get_mut(page_id) {
+            types.CosObj.Dict(es) => {
+                types.entries_set(es, "MediaBox", mbox_id);
+                types.entries_set(es, "CropBox", cbox_id);
+                types.entries_set(es, "Contents", cs_ref_id);
+                types.entries_set(es, "Resources", res_dict_id);
+            }
+            _ => {}
+        }
+    }
+
+    return Result.Ok(writer.write_pdf(&copied.store, copied.objs.as_slice(), copied.cat_ref, copied.info_ref));
+}
+
+pub fn resize_pages(
+    bytes: &[u8],
+    page_idx: Option<usize>,
+    target_w: f64,
+    target_h: f64,
+    stretch: bool,
+) -> Result<vec.Vec<u8>, error.PdfError> {
+    return resize_pages_maybe_pw(bytes, Option.None, page_idx, target_w, target_h, stretch);
+}
+
+pub fn impose_nup_maybe_pw(
+    bytes: &[u8],
+    pw_opt: Option<&[u8]>,
+    cols: usize,
+    rows: usize,
+    sheet_w: f64,
+    sheet_h: f64,
+    margin_pt: f64,
+    draw_border: bool,
+) -> Result<vec.Vec<u8>, error.PdfError> {
+    if cols < 1 || cols > 8 || rows < 1 || rows > 8 {
+        return Result.Err(error.PdfError.InvalidSyntax);
+    }
+    if !sheet_w.is_finite() || !sheet_h.is_finite() || sheet_w <= 0.0 || sheet_h <= 0.0 {
+        return Result.Err(error.PdfError.InvalidSyntax);
+    }
+
+    let mut copied = copy_for_imposition(bytes, pw_opt)?;
+    let src_count = copied.page_ids.len();
+    let per_sheet = cols * rows;
+    let out_sheets = (src_count + per_sheet - 1) / per_sheet;
+
+    let m = if !margin_pt.is_finite() then 0.0 else margin_pt.clamp(0.0, 200.0);
+    let avail_w = 10.0f64.max(sheet_w - m * ((cols + 1) as~ f64));
+    let avail_h = 10.0f64.max(sheet_h - m * ((rows + 1) as~ f64));
+    let cell_w = avail_w / (cols as~ f64);
+    let cell_h = avail_h / (rows as~ f64);
+
+    let src_forms = imposition_page_forms(&mut copied, false)?;
+
+    let cat_id = ops.find_dst_obj_id(copied.objs.as_slice(), copied.cat_ref.num)
+        .ok_or(error.PdfError.ObjectNotFound)?;
+    let pages_ref = copied.store.dict_get_ref(cat_id, "Pages")
+        .ok_or(error.PdfError.ObjectNotFound)?;
+    let pages_id = ops.find_dst_obj_id(copied.objs.as_slice(), pages_ref.num)
+        .ok_or(error.PdfError.ObjectNotFound)?;
+
+    let mut new_kids = vec.Vec::<idx.Id<types.ObjSlot>>.with_capacity(out_sheets);
+    let sheet_box = ops.Rect.{ llx: 0.0, lly: 0.0, urx: sheet_w, ury: sheet_h };
+
+    for sheet_i in 0..out_sheets {
+        let start_p = sheet_i * per_sheet;
+        let end_p = if start_p + per_sheet < src_count then start_p + per_sheet else src_count;
+        let mut cs = vec.Vec::<u8>.new();
+        let mut xo_dict = vec.Vec::<types.DictEntry>.new();
+
+        for k in start_p..end_p {
+            let slot = k - start_p;
+            let r = slot / cols;
+            let c = slot % cols;
+            let cell_x = m + (c as~ f64) * (cell_w + m);
+            let cell_y = sheet_h - m - ((r + 1) as~ f64) * cell_h - (r as~ f64) * m;
+
+            let (fx_ref, src_box) = src_forms[k];
+            let src_w = src_box.urx - src_box.llx;
+            let src_h = src_box.ury - src_box.lly;
+            let safe_w = if src_w > 1.0e-6 then src_w else 1.0;
+            let safe_h = if src_h > 1.0e-6 then src_h else 1.0;
+            let s = (cell_w / safe_w).min(cell_h / safe_h);
+            let fitted_w = src_w * s;
+            let fitted_h = src_h * s;
+            let fitted_x = cell_x + (cell_w - fitted_w) * 0.5;
+            let fitted_y = cell_y + (cell_h - fitted_h) * 0.5;
+            let tx = fitted_x - src_box.llx * s;
+            let ty = fitted_y - src_box.lly * s;
+
+            let xo_name = f"ClefNup{slot}";
+            types.entries_set(&mut xo_dict, xo_name.as_str(), copied.store.add_ref(fx_ref));
+
+            cs.extend_from_slice(mem.str_bytes("q "));
+            push_cs_real(&mut copied.store, &mut cs, s);
+            cs.extend_from_slice(mem.str_bytes(" 0 0 "));
+            push_cs_real(&mut copied.store, &mut cs, s);
+            cs.push(chars.SPACE);
+            push_cs_real(&mut copied.store, &mut cs, tx);
+            cs.push(chars.SPACE);
+            push_cs_real(&mut copied.store, &mut cs, ty);
+            cs.extend_from_slice(mem.str_bytes(" cm /"));
+            cs.extend_from_slice(xo_name.as_bytes());
+            cs.extend_from_slice(mem.str_bytes(" Do Q\n"));
+
+            if draw_border {
+                cs.extend_from_slice(mem.str_bytes("q 0.5 w 0.5 0.5 0.5 RG "));
+                push_cs_real(&mut copied.store, &mut cs, fitted_x);
+                cs.push(chars.SPACE);
+                push_cs_real(&mut copied.store, &mut cs, fitted_y);
+                cs.push(chars.SPACE);
+                push_cs_real(&mut copied.store, &mut cs, fitted_w);
+                cs.push(chars.SPACE);
+                push_cs_real(&mut copied.store, &mut cs, fitted_h);
+                cs.extend_from_slice(mem.str_bytes(" re S Q\n"));
+            }
+        }
+
+        let cs_ref = create_compressed_stream_obj(
+            &mut copied.store,
+            &mut copied.objs,
+            &mut copied.next_obj_num,
+            cs.as_slice(),
+        );
+        let mut res_dict = vec.Vec::<types.DictEntry>.new();
+        types.entries_set(&mut res_dict, "XObject", copied.store.add_dict(xo_dict));
+
+        let mut sheet_dict = vec.Vec::<types.DictEntry>.new();
+        types.entries_set(&mut sheet_dict, "Type", copied.store.add_name("Page"));
+        types.entries_set(&mut sheet_dict, "Parent", copied.store.add_ref(pages_ref));
+        types.entries_set(&mut sheet_dict, "MediaBox", ops.make_rect_array(&mut copied.store, sheet_box));
+        types.entries_set(&mut sheet_dict, "CropBox", ops.make_rect_array(&mut copied.store, sheet_box));
+        types.entries_set(&mut sheet_dict, "Resources", copied.store.add_dict(res_dict));
+        types.entries_set(&mut sheet_dict, "Contents", copied.store.add_ref(cs_ref));
+
+        let sheet_ref = writer.alloc_indirect(
+            &mut copied.objs,
+            &mut copied.next_obj_num,
+            copied.store.add_dict(sheet_dict),
+        );
+        new_kids.push(copied.store.add_ref(sheet_ref));
+    }
+
+    let kids_arr_id = copied.store.add_array(new_kids);
+    let count_id = copied.store.add_int(out_sheets as% i64);
+    match copied.store.get_mut(pages_id) {
+        types.CosObj.Dict(es) => {
+            types.entries_set(es, "Kids", kids_arr_id);
+            types.entries_set(es, "Count", count_id);
+        }
+        _ => { return Result.Err(error.PdfError.InvalidSyntax); }
+    }
+
+    drop_old_page_links(&mut copied);
+    prune_unreachable(&mut copied);
+    return Result.Ok(writer.write_pdf(&copied.store, copied.objs.as_slice(), copied.cat_ref, copied.info_ref));
+}
+
+pub fn impose_nup(
+    bytes: &[u8],
+    cols: usize,
+    rows: usize,
+    sheet_w: f64,
+    sheet_h: f64,
+    margin_pt: f64,
+    draw_border: bool,
+) -> Result<vec.Vec<u8>, error.PdfError> {
+    return impose_nup_maybe_pw(bytes, Option.None, cols, rows, sheet_w, sheet_h, margin_pt, draw_border);
+}
+
+pub struct BatesConfig {
+    pub prefix: string.String,
+    pub suffix: string.String,
+    pub start_num: u32,
+    pub digits: u32,
+    pub position: u32,
+    pub font_size: f64,
+    pub margin_pt: f64,
+    pub r: f64,
+    pub g: f64,
+    pub b: f64,
+}
+
+fn format_bates_label(prefix: &str, suffix: &str, seq: u64, digits: u32) -> string.String {
+    let raw_num = f"{seq}";
+    let raw_b = raw_num.as_bytes();
+    let pb = mem.str_bytes(prefix);
+    let sb = mem.str_bytes(suffix);
+    let pad = if (digits as usize) > raw_b.len() then (digits as usize) - raw_b.len() else 0;
+    let mut out = vec.Vec::<u8>.with_capacity(pb.len() + pad + raw_b.len() + sb.len());
+    out.extend_from_slice(pb);
+    for _ in 0..pad {
+        out.push(chars.ZERO);
+    }
+    out.extend_from_slice(raw_b);
+    out.extend_from_slice(sb);
+    return match string.String.from_utf8(out) {
+        Result.Ok(s) => s,
+        Result.Err(_) => raw_num,
+    };
+}
+
+pub fn add_bates_numbering_maybe_pw(
+    bytes: &[u8],
+    pw_opt: Option<&[u8]>,
+    cfg: &BatesConfig,
+) -> Result<vec.Vec<u8>, error.PdfError> {
+    if cfg.position > 5 || cfg.digits > 12 {
+        return Result.Err(error.PdfError.InvalidSyntax);
+    }
+
+    let eff_digits = if cfg.digits == 0 then 6 else cfg.digits;
+    let fs = if cfg.font_size.is_finite() && cfg.font_size > 0.0 then cfg.font_size else 10.0;
+    let margin = if cfg.margin_pt.is_finite() && cfg.margin_pt >= 0.0 then cfg.margin_pt else 24.0;
+    let cr = if !cfg.r.is_finite() then 0.0 else cfg.r.clamp(0.0, 1.0);
+    let cg = if !cfg.g.is_finite() then 0.0 else cfg.g.clamp(0.0, 1.0);
+    let cb = if !cfg.b.is_finite() then 0.0 else cfg.b.clamp(0.0, 1.0);
+
+    let mut copied = ops.copy_all_pages_catalog_maybe_pw(bytes, pw_opt, ops.KEEP_CATALOG_ALL)?;
+    preserve_extra_catalog_entries(bytes, pw_opt, &mut copied)?;
+
+    let total = copied.page_refs.len();
+    let font_ref = create_helvetica_type1_font(&mut copied.store, &mut copied.objs, &mut copied.next_obj_num);
+    let slot_align = cfg.position % 3;
+    let is_top = cfg.position < 3;
+
+    for i in 0..total {
+        let page_id = copied.page_ids[i];
+        let box_r = page_box_for_watermark(&copied, page_id);
+        let label = format_bates_label(
+            cfg.prefix.as_str(),
+            cfg.suffix.as_str(),
+            (cfg.start_num as u64) + (i as u64),
+            eff_digits,
+        );
+        let lb = label.as_bytes();
+        let w_est = (lb.len() as~ f64) * fs * 0.50;
+        let x = if slot_align == 0
+            then box_r.llx + margin
+            else if slot_align == 1
+            then (box_r.llx + box_r.urx - w_est) * 0.5
+            else box_r.urx - margin - w_est;
+        let y = if is_top
+            then box_r.ury - margin - fs * 0.8
+            else box_r.lly + margin;
+
+        let mut cs = vec.Vec::<u8>.new();
+        cs.extend_from_slice(mem.str_bytes("q "));
+        push_cs_real(&mut copied.store, &mut cs, cr);
+        cs.push(chars.SPACE);
+        push_cs_real(&mut copied.store, &mut cs, cg);
+        cs.push(chars.SPACE);
+        push_cs_real(&mut copied.store, &mut cs, cb);
+        cs.extend_from_slice(mem.str_bytes(" rg BT /F_ClefBates "));
+        push_cs_real(&mut copied.store, &mut cs, fs);
+        cs.extend_from_slice(mem.str_bytes(" Tf "));
+        push_cs_real(&mut copied.store, &mut cs, x);
+        cs.push(chars.SPACE);
+        push_cs_real(&mut copied.store, &mut cs, y);
+        cs.extend_from_slice(mem.str_bytes(" Td "));
+        push_cs_str(&mut copied.store, &mut cs, lb);
+        cs.extend_from_slice(mem.str_bytes(" Tj ET Q\n"));
+
+        let font_sub_id = resolve_or_create_page_subdict(&mut copied.store, copied.objs.as_slice(), page_id, "Font");
+        dict_set_ref(&mut copied.store, font_sub_id, "F_ClefBates", font_ref);
+        append_compressed_content_stream(
+            &mut copied.store,
+            &mut copied.objs,
+            &mut copied.next_obj_num,
+            page_id,
+            cs.as_slice(),
+        );
+    }
+
+    return Result.Ok(writer.write_pdf(&copied.store, copied.objs.as_slice(), copied.cat_ref, copied.info_ref));
+}
+
+pub fn add_bates_numbering(
+    bytes: &[u8],
+    cfg: &BatesConfig,
+) -> Result<vec.Vec<u8>, error.PdfError> {
+    return add_bates_numbering_maybe_pw(bytes, Option.None, cfg);
+}
+
+fn read_copied_name(
+    store: &types.CosStore,
+    objs: &[writer.IndirectObj],
+    dict_id: idx.Id<types.ObjSlot>,
+    key: &str,
+) -> string.String {
+    let Option.Some(raw) = store.dict_get(dict_id, key) else {
+        return string.String.new();
+    };
+    let Option.Some(resolved) = ops.resolve_dst_obj_id(store, objs, raw) else {
+        return string.String.new();
+    };
+    return match store.get(resolved) {
+        types.CosObj.Name(nm) => string.String.from_str(nm.as_str()),
+        _ => string.String.new(),
+    };
+}
+
+fn read_copied_text_entry(
+    store: &types.CosStore,
+    objs: &[writer.IndirectObj],
+    dict_id: idx.Id<types.ObjSlot>,
+    key: &str,
+) -> string.String {
+    let Option.Some(raw) = store.dict_get(dict_id, key) else {
+        return string.String.new();
+    };
+    let Option.Some(resolved) = ops.resolve_dst_obj_id(store, objs, raw) else {
+        return string.String.new();
+    };
+    return match store.get(resolved) {
+        types.CosObj.Str(b) => ops.decode_pdf_text_string(b.as_slice()),
+        types.CosObj.Name(nm) => string.String.from_str(nm.as_str()),
+        _ => string.String.new(),
+    };
+}
+
+fn read_copied_color_rgb(
+    store: &types.CosStore,
+    objs: &[writer.IndirectObj],
+    annot_id: idx.Id<types.ObjSlot>,
+) -> Option<(f64, f64, f64)> {
+    let raw = store.dict_get(annot_id, "C")?;
+    let arr_id = ops.resolve_dst_obj_id(store, objs, raw)?;
+    let mut item_ids = vec.Vec::<idx.Id<types.ObjSlot>>.new();
+    match store.get(arr_id) {
+        types.CosObj.Array(arr) => {
+            item_ids.extend_from_slice(arr.as_slice());
+        }
+        _ => {
+            return Option.None;
+        }
+    }
+    if item_ids.len() >= 3 {
+        let mut rgb: [f64; 3] = [0.0; 3];
+        for i in 0..3usize {
+            let v = copied_as_f64(store, objs, item_ids[i])?;
+            rgb[i] = if !v.is_finite() then 0.0 else v.clamp(0.0, 1.0);
+        }
+        return Option.Some((rgb[0], rgb[1], rgb[2]));
+    }
+    if item_ids.len() == 1 {
+        let gray_v = copied_as_f64(store, objs, item_ids[0])?;
+        let gray = if !gray_v.is_finite() then 0.0 else gray_v.clamp(0.0, 1.0);
+        return Option.Some((gray, gray, gray));
+    }
+    return Option.None;
+}
+
+fn resolve_copied_annot_ap_n(
+    store: &mut types.CosStore,
+    objs: &mut vec.Vec<writer.IndirectObj>,
+    next_num: &mut u32,
+    annot_id: idx.Id<types.ObjSlot>,
+) -> Option<(types.ObjRef, idx.Id<types.ObjSlot>)> {
+    let ap_raw = store.dict_get(annot_id, "AP")?;
+    let ap_id = ops.resolve_dst_obj_id(store, objs.as_slice(), ap_raw)?;
+    let n_raw = store.dict_get(ap_id, "N")?;
+    let (n_ref_opt, n_id) = ops.resolve_dst_with_ref(store, objs.as_slice(), n_raw)?;
+
+    let mut is_stm = false;
+    let mut is_dict = false;
+    let mut dict_keys = vec.Vec::<string.String>.new();
+    match store.get(n_id) {
+        types.CosObj.Stream(_) => {
+            is_stm = true;
+        }
+        types.CosObj.Dict(entries) => {
+            is_dict = true;
+            for entry in entries {
+                dict_keys.push(string.String.from_str(entry.key.as_str()));
+            }
+        }
+        _ => {}
+    }
+
+    if is_stm {
+        let ap_ref = match n_ref_opt {
+            Option.Some(r) => r,
+            Option.None => writer.alloc_indirect(objs, next_num, n_id),
+        };
+        return Option.Some((ap_ref, n_id));
+    }
+    if !is_dict {
+        return Option.None;
+    }
+
+    let mut state_name = read_copied_name(store, objs.as_slice(), annot_id, "AS");
+    if state_name.is_empty() {
+        state_name = read_copied_name(store, objs.as_slice(), annot_id, "V");
+    }
+    if !state_name.is_empty() {
+        match store.dict_get(n_id, state_name.as_str()) {
+            Option.Some(st_raw) => {
+                match ops.resolve_dst_with_ref(store, objs.as_slice(), st_raw) {
+                    Option.Some((st_ref_opt, st_id)) => {
+                        let mut found_stm = false;
+                        match store.get(st_id) {
+                            types.CosObj.Stream(_) => { found_stm = true; }
+                            _ => {}
+                        }
+                        if found_stm {
+                            let ap_ref = match st_ref_opt {
+                                Option.Some(r) => r,
+                                Option.None => writer.alloc_indirect(objs, next_num, st_id),
+                            };
+                            return Option.Some((ap_ref, st_id));
+                        }
+                    }
+                    Option.None => {}
+                }
+            }
+            Option.None => {}
+        }
+    }
+
+    for dkey in &dict_keys {
+        match store.dict_get(n_id, dkey.as_str()) {
+            Option.Some(st_raw) => {
+                match ops.resolve_dst_with_ref(store, objs.as_slice(), st_raw) {
+                    Option.Some((st_ref_opt, st_id)) => {
+                        let mut found_stm = false;
+                        match store.get(st_id) {
+                            types.CosObj.Stream(_) => { found_stm = true; }
+                            _ => {}
+                        }
+                        if found_stm {
+                            let ap_ref = match st_ref_opt {
+                                Option.Some(r) => r,
+                                Option.None => writer.alloc_indirect(objs, next_num, st_id),
+                            };
+                            return Option.Some((ap_ref, st_id));
+                        }
+                    }
+                    Option.None => {}
+                }
+            }
+            Option.None => {}
+        }
+    }
+    return Option.None;
+}
+
+fn ensure_form_xobject_dict(store: &mut types.CosStore, stm_id: idx.Id<types.ObjSlot>) {
+    let has_type = store.dict_get(stm_id, "Type").is_some();
+    let has_sub = store.dict_get(stm_id, "Subtype").is_some();
+    if has_type && has_sub {
+        return;
+    }
+    let type_val = store.add_name("XObject");
+    let sub_val = store.add_name("Form");
+    match store.get_mut(stm_id) {
+        types.CosObj.Stream(st) => {
+            if !has_type {
+                types.entries_set(&mut st.dict, "Type", type_val);
+            }
+            if !has_sub {
+                types.entries_set(&mut st.dict, "Subtype", sub_val);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn read_ink_stroke_width(store: &types.CosStore, objs: &[writer.IndirectObj], annot_id: idx.Id<types.ObjSlot>) -> f64 {
+    match store.dict_get(annot_id, "BS") {
+        Option.Some(bs_raw) => {
+            match ops.resolve_dst_obj_id(store, objs, bs_raw) {
+                Option.Some(bs_id) => {
+                    match store.dict_get(bs_id, "W") {
+                        Option.Some(w_id) => {
+                            match copied_as_f64(store, objs, w_id) {
+                                Option.Some(w) => {
+                                    if w > 0.0 {
+                                        return w;
+                                    }
+                                }
+                                Option.None => {}
+                            }
+                        }
+                        Option.None => {}
+                    }
+                }
+                Option.None => {}
+            }
+        }
+        Option.None => {}
+    }
+    match store.dict_get(annot_id, "Border") {
+        Option.Some(b_raw) => {
+            match ops.resolve_dst_obj_id(store, objs, b_raw) {
+                Option.Some(b_id) => {
+                    let mut w_id_opt: Option<idx.Id<types.ObjSlot>> = Option.None;
+                    match store.get(b_id) {
+                        types.CosObj.Array(arr) => {
+                            if arr.len() >= 3 {
+                                w_id_opt = Option.Some(arr[2]);
+                            }
+                        }
+                        _ => {}
+                    }
+                    match w_id_opt {
+                        Option.Some(w_id) => {
+                            match copied_as_f64(store, objs, w_id) {
+                                Option.Some(w) => {
+                                    if w > 0.0 {
+                                        return w;
+                                    }
+                                }
+                                Option.None => {}
+                            }
+                        }
+                        Option.None => {}
+                    }
+                }
+                Option.None => {}
+            }
+        }
+        Option.None => {}
+    }
+    return 1.0;
+}
+
+fn emit_fallback_rect_cmd(
+    store: &mut types.CosStore,
+    cs: &mut vec.Vec<u8>,
+    r: f64,
+    g: f64,
+    b: f64,
+    rect: ops.Rect,
+    is_stroke: bool,
+    line_width: f64,
+) {
+    let rw = rect.urx - rect.llx;
+    let rh = rect.ury - rect.lly;
+    if rw <= 0.0 || rh <= 0.0 {
+        return;
+    }
+    cs.extend_from_slice(mem.str_bytes("q "));
+    push_cs_real(store, cs, r);
+    cs.push(chars.SPACE);
+    push_cs_real(store, cs, g);
+    cs.push(chars.SPACE);
+    push_cs_real(store, cs, b);
+    if is_stroke {
+        cs.extend_from_slice(mem.str_bytes(" RG "));
+        push_cs_real(store, cs, line_width);
+        cs.extend_from_slice(mem.str_bytes(" w "));
+    } else {
+        cs.extend_from_slice(mem.str_bytes(" rg "));
+    }
+    push_cs_real(store, cs, rect.llx);
+    cs.push(chars.SPACE);
+    push_cs_real(store, cs, rect.lly);
+    cs.push(chars.SPACE);
+    push_cs_real(store, cs, rw);
+    cs.push(chars.SPACE);
+    push_cs_real(store, cs, rh);
+    if is_stroke {
+        cs.extend_from_slice(mem.str_bytes(" re S Q\n"));
+    } else {
+        cs.extend_from_slice(mem.str_bytes(" re f Q\n"));
+    }
+}
+
+fn get_or_create_hl_gs(
+    copied: &mut ops.CopiedPdf,
+    hl_gs_ref_opt: &mut Option<types.ObjRef>,
+) -> types.ObjRef {
+    match *hl_gs_ref_opt {
+        Option.Some(r) => { return r; }
+        Option.None => {
+            let r = create_alpha_extgstate(&mut copied.store, &mut copied.objs, &mut copied.next_obj_num, 0.35);
+            *hl_gs_ref_opt = Option.Some(r);
+            return r;
+        }
+    }
+}
+
+fn get_or_create_helv_font(
+    copied: &mut ops.CopiedPdf,
+    helv_ref_opt: &mut Option<types.ObjRef>,
+) -> types.ObjRef {
+    match *helv_ref_opt {
+        Option.Some(r) => { return r; }
+        Option.None => {
+            let r = create_helvetica_type1_font(&mut copied.store, &mut copied.objs, &mut copied.next_obj_num);
+            *helv_ref_opt = Option.Some(r);
+            return r;
+        }
+    }
+}
+
+fn emit_fallback_annot(
+    copied: &mut ops.CopiedPdf,
+    page_id: idx.Id<types.ObjSlot>,
+    annot_id: idx.Id<types.ObjSlot>,
+    rect: ops.Rect,
+    hl_gs_ref_opt: &mut Option<types.ObjRef>,
+    helv_ref_opt: &mut Option<types.ObjRef>,
+    cs: &mut vec.Vec<u8>,
+) {
+    let subtype = read_copied_name(&copied.store, copied.objs.as_slice(), annot_id, "Subtype");
+    let st = subtype.as_str();
+    let rw = rect.urx - rect.llx;
+    let rh = rect.ury - rect.lly;
+
+    if st.eq("Highlight") {
+        let mut cr: f64 = 1.0;
+        let mut cg: f64 = 1.0;
+        let mut cb: f64 = 0.0;
+        match read_copied_color_rgb(&copied.store, copied.objs.as_slice(), annot_id) {
+            Option.Some(rgb) => {
+                cr = rgb.0;
+                cg = rgb.1;
+                cb = rgb.2;
+            }
+            Option.None => {}
+        }
+        let gs_ref = get_or_create_hl_gs(copied, hl_gs_ref_opt);
+        let gs_sub = resolve_or_create_page_subdict(&mut copied.store, copied.objs.as_slice(), page_id, "ExtGState");
+        dict_set_ref(&mut copied.store, gs_sub, "ClefFlatHL", gs_ref);
+
+        cs.extend_from_slice(mem.str_bytes("q /ClefFlatHL gs "));
+        push_cs_real(&mut copied.store, cs, cr);
+        cs.push(chars.SPACE);
+        push_cs_real(&mut copied.store, cs, cg);
+        cs.push(chars.SPACE);
+        push_cs_real(&mut copied.store, cs, cb);
+        cs.extend_from_slice(mem.str_bytes(" rg "));
+        push_cs_real(&mut copied.store, cs, rect.llx);
+        cs.push(chars.SPACE);
+        push_cs_real(&mut copied.store, cs, rect.lly);
+        cs.push(chars.SPACE);
+        push_cs_real(&mut copied.store, cs, rw);
+        cs.push(chars.SPACE);
+        push_cs_real(&mut copied.store, cs, rh);
+        cs.extend_from_slice(mem.str_bytes(" re f Q\n"));
+        return;
+    }
+
+    if st.eq("Ink") {
+        let mut cr: f64 = 0.0;
+        let mut cg: f64 = 0.0;
+        let mut cb: f64 = 0.0;
+        match read_copied_color_rgb(&copied.store, copied.objs.as_slice(), annot_id) {
+            Option.Some(rgb) => {
+                cr = rgb.0;
+                cg = rgb.1;
+                cb = rgb.2;
+            }
+            Option.None => {}
+        }
+        let lw = read_ink_stroke_width(&copied.store, copied.objs.as_slice(), annot_id);
+        let Option.Some(ink_raw) = copied.store.dict_get(annot_id, "InkList") else {
+            return;
+        };
+        let Option.Some(ink_id) = ops.resolve_dst_obj_id(&copied.store, copied.objs.as_slice(), ink_raw) else {
+            return;
+        };
+        let mut stroke_ids = vec.Vec::<idx.Id<types.ObjSlot>>.new();
+        match copied.store.get(ink_id) {
+            types.CosObj.Array(arr) => {
+                stroke_ids.extend_from_slice(arr.as_slice());
+            }
+            _ => {
+                return;
+            }
+        }
+        cs.extend_from_slice(mem.str_bytes("q "));
+        push_cs_real(&mut copied.store, cs, cr);
+        cs.push(chars.SPACE);
+        push_cs_real(&mut copied.store, cs, cg);
+        cs.push(chars.SPACE);
+        push_cs_real(&mut copied.store, cs, cb);
+        cs.extend_from_slice(mem.str_bytes(" RG "));
+        push_cs_real(&mut copied.store, cs, lw);
+        cs.extend_from_slice(mem.str_bytes(" w 1 J 1 j"));
+        let mut has_path = false;
+        for stroke_id in &stroke_ids {
+            let mut s_id = idx.Id::<types.ObjSlot>.none();
+            match ops.resolve_dst_obj_id(&copied.store, copied.objs.as_slice(), *stroke_id) {
+                Option.Some(id) => { s_id = id; }
+                Option.None => { continue; }
+            }
+            let mut pt_ids = vec.Vec::<idx.Id<types.ObjSlot>>.new();
+            match copied.store.get(s_id) {
+                types.CosObj.Array(arr) => {
+                    pt_ids.extend_from_slice(arr.as_slice());
+                }
+                _ => {
+                    continue;
+                }
+            }
+            if pt_ids.len() < 2 {
+                continue;
+            }
+            let mut x0: f64 = 0.0;
+            let mut y0: f64 = 0.0;
+            let mut ok0 = false;
+            match copied_as_f64(&copied.store, copied.objs.as_slice(), pt_ids[0]) {
+                Option.Some(vx) => {
+                    match copied_as_f64(&copied.store, copied.objs.as_slice(), pt_ids[1]) {
+                        Option.Some(vy) => {
+                            x0 = vx;
+                            y0 = vy;
+                            ok0 = true;
+                        }
+                        Option.None => {}
+                    }
+                }
+                Option.None => {}
+            }
+            if !ok0 {
+                continue;
+            }
+            has_path = true;
+            cs.push(chars.SPACE);
+            push_cs_real(&mut copied.store, cs, x0);
+            cs.push(chars.SPACE);
+            push_cs_real(&mut copied.store, cs, y0);
+            cs.extend_from_slice(mem.str_bytes(" m"));
+            if pt_ids.len() < 4 {
+                cs.push(chars.SPACE);
+                push_cs_real(&mut copied.store, cs, x0);
+                cs.push(chars.SPACE);
+                push_cs_real(&mut copied.store, cs, y0);
+                cs.extend_from_slice(mem.str_bytes(" l"));
+            } else {
+                let mut pi: usize = 2;
+                while pi + 1 < pt_ids.len() {
+                    let px = copied_as_f64(&copied.store, copied.objs.as_slice(), pt_ids[pi]);
+                    let py = copied_as_f64(&copied.store, copied.objs.as_slice(), pt_ids[pi + 1]);
+                    match (px, py) {
+                        (Option.Some(vx), Option.Some(vy)) => {
+                            cs.push(chars.SPACE);
+                            push_cs_real(&mut copied.store, cs, vx);
+                            cs.push(chars.SPACE);
+                            push_cs_real(&mut copied.store, cs, vy);
+                            cs.extend_from_slice(mem.str_bytes(" l"));
+                        }
+                        _ => {}
+                    }
+                    pi = pi + 2;
+                }
+            }
+        }
+        if has_path {
+            cs.extend_from_slice(mem.str_bytes(" S Q\n"));
+        } else {
+            cs.extend_from_slice(mem.str_bytes(" Q\n"));
+        }
+        return;
+    }
+
+    if st.eq("Text") {
+        emit_fallback_rect_cmd(&mut copied.store, cs, 250.0 / 255.0, 190.0 / 255.0, 45.0 / 255.0, rect, false, 1.0);
+        emit_fallback_rect_cmd(&mut copied.store, cs, 175.0 / 255.0, 115.0 / 255.0, 15.0 / 255.0, rect, true, 1.0);
+        return;
+    }
+
+    if st.eq("FreeText") {
+        emit_fallback_rect_cmd(&mut copied.store, cs, 1.0, 1.0, 240.0 / 255.0, rect, false, 1.0);
+        emit_fallback_rect_cmd(&mut copied.store, cs, 80.0 / 255.0, 80.0 / 255.0, 80.0 / 255.0, rect, true, 1.0);
+        let txt = read_copied_text_entry(&copied.store, copied.objs.as_slice(), annot_id, "Contents");
+        if !txt.is_empty() {
+            let helv_ref = get_or_create_helv_font(copied, helv_ref_opt);
+            let font_sub = resolve_or_create_page_subdict(&mut copied.store, copied.objs.as_slice(), page_id, "Font");
+            dict_set_ref(&mut copied.store, font_sub, "ClefFlatHelv", helv_ref);
+            let fs = if !rh.is_finite() then 6.0 else (rh * 0.55).clamp(6.0, 12.0);
+            let ty = if rh > fs then rect.ury - fs - 2.0 else rect.lly + 2.0;
+            cs.extend_from_slice(mem.str_bytes("q BT /ClefFlatHelv "));
+            push_cs_real(&mut copied.store, cs, fs);
+            cs.extend_from_slice(mem.str_bytes(" Tf 0.08 0.08 0.08 rg "));
+            push_cs_real(&mut copied.store, cs, rect.llx + 3.0);
+            cs.push(chars.SPACE);
+            push_cs_real(&mut copied.store, cs, ty);
+            cs.extend_from_slice(mem.str_bytes(" Td "));
+            push_cs_str(&mut copied.store, cs, txt.as_bytes());
+            cs.extend_from_slice(mem.str_bytes(" Tj ET Q\n"));
+        }
+        return;
+    }
+
+    if st.eq("Widget") {
+        emit_fallback_rect_cmd(&mut copied.store, cs, 245.0 / 255.0, 246.0 / 255.0, 250.0 / 255.0, rect, false, 1.0);
+        emit_fallback_rect_cmd(&mut copied.store, cs, 120.0 / 255.0, 125.0 / 255.0, 135.0 / 255.0, rect, true, 1.0);
+        let ft = read_copied_name(&copied.store, copied.objs.as_slice(), annot_id, "FT");
+        if ft.as_str().eq("Btn") {
+            let mut v_str = read_copied_text_entry(&copied.store, copied.objs.as_slice(), annot_id, "V");
+            if v_str.is_empty() {
+                v_str = read_copied_text_entry(&copied.store, copied.objs.as_slice(), annot_id, "AS");
+            }
+            if !v_str.is_empty() && !v_str.as_str().eq("Off") {
+                let min_dim = rw.min(rh);
+                let cw = 1.5f64.max(min_dim * 0.12);
+                cs.extend_from_slice(mem.str_bytes("q 0.08 0.08 0.08 RG "));
+                push_cs_real(&mut copied.store, cs, cw);
+                cs.extend_from_slice(mem.str_bytes(" w "));
+                push_cs_real(&mut copied.store, cs, rect.llx + rw * 0.20);
+                cs.push(chars.SPACE);
+                push_cs_real(&mut copied.store, cs, rect.lly + rh * 0.50);
+                cs.extend_from_slice(mem.str_bytes(" m "));
+                push_cs_real(&mut copied.store, cs, rect.llx + rw * 0.42);
+                cs.push(chars.SPACE);
+                push_cs_real(&mut copied.store, cs, rect.lly + rh * 0.24);
+                cs.extend_from_slice(mem.str_bytes(" l "));
+                push_cs_real(&mut copied.store, cs, rect.llx + rw * 0.80);
+                cs.push(chars.SPACE);
+                push_cs_real(&mut copied.store, cs, rect.lly + rh * 0.78);
+                cs.extend_from_slice(mem.str_bytes(" l S Q\n"));
+            }
+        } else {
+            let v_str = read_copied_text_entry(&copied.store, copied.objs.as_slice(), annot_id, "V");
+            if !v_str.is_empty() {
+                let helv_ref = get_or_create_helv_font(copied, helv_ref_opt);
+                let font_sub = resolve_or_create_page_subdict(&mut copied.store, copied.objs.as_slice(), page_id, "Font");
+                dict_set_ref(&mut copied.store, font_sub, "ClefFlatHelv", helv_ref);
+                let fs = if !rh.is_finite() then 6.0 else (rh * 0.60).clamp(6.0, 12.0);
+                let ty = if rh > fs then rect.lly + (rh - fs) * 0.5 + 1.0 else rect.lly + 1.0;
+                cs.extend_from_slice(mem.str_bytes("q BT /ClefFlatHelv "));
+                push_cs_real(&mut copied.store, cs, fs);
+                cs.extend_from_slice(mem.str_bytes(" Tf 0.08 0.08 0.08 rg "));
+                push_cs_real(&mut copied.store, cs, rect.llx + 2.0);
+                cs.push(chars.SPACE);
+                push_cs_real(&mut copied.store, cs, ty);
+                cs.extend_from_slice(mem.str_bytes(" Td "));
+                push_cs_str(&mut copied.store, cs, v_str.as_bytes());
+                cs.extend_from_slice(mem.str_bytes(" Tj ET Q\n"));
+            }
+        }
+    }
+}
+
+pub fn flatten_annotations_maybe_pw(
+    pdf_bytes: &[u8],
+    pw_opt: Option<&[u8]>,
+    page_idx_opt: Option<usize>,
+) -> Result<vec.Vec<u8>, error.PdfError> {
+    return flatten_annotations_for(pdf_bytes, pw_opt, page_idx_opt, false);
+}
+
+/// True when an annotation with `/F` flags `flags` (absent: 0) is drawn: on screen (`for_print`
+/// false) unless `Hidden` or `NoView`; on paper (`for_print` true) only with `Print` and not
+/// `Hidden` (PDF 1.7 Table 165).
+fn annot_flags_shown(flags_opt: Option<i64>, for_print: bool) -> bool {
+    let flags = flags_opt.unwrap_or(0);
+    if (flags & 2) != 0 {
+        return false;
+    }
+    if for_print {
+        return (flags & 4) != 0;
+    }
+    return (flags & 32) == 0;
+}
+
+/// Flattens annotations into their pages' content. `for_print` keeps only those that print (the
+/// `Print` flag); otherwise those shown on screen. Either way every annotation is then removed.
+fn flatten_annotations_for(
+    pdf_bytes: &[u8],
+    pw_opt: Option<&[u8]>,
+    page_idx_opt: Option<usize>,
+    for_print: bool,
+) -> Result<vec.Vec<u8>, error.PdfError> {
+    let mut copied = ops.copy_all_pages_catalog_maybe_pw(pdf_bytes, pw_opt, ops.KEEP_CATALOG_ALL)?;
+    let page_count = copied.page_refs.len();
+    let mut start_idx: usize = 0;
+    let mut end_idx: usize = page_count;
+    let mut whole_doc = true;
+    match page_idx_opt {
+        Option.Some(idx) => {
+            if idx >= page_count {
+                return Result.Err(error.PdfError.ObjectNotFound);
+            }
+            start_idx = idx;
+            end_idx = idx + 1;
+            whole_doc = false;
+        }
+        Option.None => {}
+    }
+
+    let mut hl_gs_ref_opt: Option<types.ObjRef> = Option.None;
+    let mut helv_ref_opt: Option<types.ObjRef> = Option.None;
+
+    for pi in start_idx..end_idx {
+        let page_id = copied.page_ids[pi];
+        let mut annot_items = vec.Vec::<idx.Id<types.ObjSlot>>.new();
+        match copied.store.dict_get(page_id, "Annots") {
+            Option.Some(annots_raw) => {
+                match ops.resolve_dst_obj_id(&copied.store, copied.objs.as_slice(), annots_raw) {
+                    Option.Some(annots_id) => {
+                        match copied.store.get(annots_id) {
+                            types.CosObj.Array(arr) => {
+                                annot_items.extend_from_slice(arr.as_slice());
+                            }
+                            _ => {}
+                        }
+                    }
+                    Option.None => {}
+                }
+            }
+            Option.None => {}
+        }
+
+        if !annot_items.is_empty() {
+            let mut flat_cs = vec.Vec::<u8>.new();
+            let mut xo_counter: usize = 0;
+
+            for annot_item in &annot_items {
+                let mut annot_id = idx.Id::<types.ObjSlot>.none();
+                match ops.resolve_dst_obj_id(&copied.store, copied.objs.as_slice(), *annot_item) {
+                    Option.Some(id) => { annot_id = id; }
+                    Option.None => { continue; }
+                }
+                let flags_opt = ops.read_copied_int(&copied.store, copied.objs.as_slice(), annot_id, "F");
+                if !annot_flags_shown(flags_opt, for_print) {
+                    continue;
+                }
+                let mut rect = ops.Rect.{ llx: 0.0, lly: 0.0, urx: 0.0, ury: 0.0 };
+                match read_copied_rect(&copied.store, copied.objs.as_slice(), annot_id, "Rect") {
+                    Option.Some(r) => { rect = r; }
+                    Option.None => { continue; }
+                }
+
+                match resolve_copied_annot_ap_n(
+                    &mut copied.store,
+                    &mut copied.objs,
+                    &mut copied.next_obj_num,
+                    annot_id,
+                ) {
+                    Option.Some((ap_ref, ap_stm_id)) => {
+                        ensure_form_xobject_dict(&mut copied.store, ap_stm_id);
+                        let mut bbox = rect;
+                        match read_copied_rect(&copied.store, copied.objs.as_slice(), ap_stm_id, "BBox") {
+                            Option.Some(b) => { bbox = b; }
+                            Option.None => {}
+                        }
+                        let mat = read_copied_matrix(&copied.store, copied.objs.as_slice(), ap_stm_id);
+                        let tb = transform_rect_bounds(mat, bbox);
+                        let bw = tb.urx - tb.llx;
+                        let bh = tb.ury - tb.lly;
+                        let rw = rect.urx - rect.llx;
+                        let rh = rect.ury - rect.lly;
+                        let (sx, sy, tx, ty) = if bw > 1.0e-6 && bh > 1.0e-6
+                            then (
+                                rw / bw,
+                                rh / bh,
+                                rect.llx - (rw / bw) * tb.llx,
+                                rect.lly - (rh / bh) * tb.lly,
+                            )
+                            else (1.0, 1.0, rect.llx - tb.llx, rect.lly - tb.lly);
+
+                        let xo_sub = resolve_or_create_page_subdict(
+                            &mut copied.store,
+                            copied.objs.as_slice(),
+                            page_id,
+                            "XObject",
+                        );
+                        let mut xo_name = f"ClefFlat{xo_counter}";
+                        while copied.store.dict_get(xo_sub, xo_name.as_str()).is_some() {
+                            xo_counter = xo_counter + 1;
+                            xo_name = f"ClefFlat{xo_counter}";
+                        }
+                        xo_counter = xo_counter + 1;
+                        dict_set_ref(&mut copied.store, xo_sub, xo_name.as_str(), ap_ref);
+
+                        flat_cs.extend_from_slice(mem.str_bytes("q "));
+                        push_cs_real(&mut copied.store, &mut flat_cs, sx);
+                        flat_cs.extend_from_slice(mem.str_bytes(" 0 0 "));
+                        push_cs_real(&mut copied.store, &mut flat_cs, sy);
+                        flat_cs.push(chars.SPACE);
+                        push_cs_real(&mut copied.store, &mut flat_cs, tx);
+                        flat_cs.push(chars.SPACE);
+                        push_cs_real(&mut copied.store, &mut flat_cs, ty);
+                        flat_cs.extend_from_slice(mem.str_bytes(" cm /"));
+                        flat_cs.extend_from_slice(xo_name.as_bytes());
+                        flat_cs.extend_from_slice(mem.str_bytes(" Do Q\n"));
+                    }
+                    Option.None => {
+                        emit_fallback_annot(
+                            &mut copied,
+                            page_id,
+                            annot_id,
+                            rect,
+                            &mut hl_gs_ref_opt,
+                            &mut helv_ref_opt,
+                            &mut flat_cs,
+                        );
+                    }
+                }
+            }
+
+            if !flat_cs.is_empty() {
+                append_compressed_content_stream(
+                    &mut copied.store,
+                    &mut copied.objs,
+                    &mut copied.next_obj_num,
+                    page_id,
+                    flat_cs.as_slice(),
+                );
+            }
+        }
+
+        match copied.store.get_mut(page_id) {
+            types.CosObj.Dict(es) => {
+                types.entries_remove(es, "Annots");
+            }
+            _ => {}
+        }
+    }
+
+    if whole_doc {
+        match ops.find_dst_obj_id(copied.objs.as_slice(), copied.cat_ref.num) {
+            Option.Some(cat_id) => {
+                match copied.store.get_mut(cat_id) {
+                    types.CosObj.Dict(es) => {
+                        types.entries_remove(es, "AcroForm");
+                    }
+                    _ => {}
+                }
+            }
+            Option.None => {}
+        }
+    }
+
+    return Result.Ok(writer.write_pdf(&copied.store, copied.objs.as_slice(), copied.cat_ref, copied.info_ref));
+}
+
+pub fn flatten_annotations(pdf_bytes: &[u8], page_idx_opt: Option<usize>) -> Result<vec.Vec<u8>, error.PdfError> {
+    return flatten_annotations_maybe_pw(pdf_bytes, Option.None, page_idx_opt);
+}
+
+fn test_extract_all_plain_text(pdf_bytes: &[u8]) -> string.String {
+    let mut d = doc.open(vec.Vec.from_slice(pdf_bytes)).unwrap();
+    let pages = ops.collect_doc_pages(&mut d).unwrap();
+    let mut out = string.String.new();
+    for p in &pages {
+        let page_id = d.get_object(p.page_num).unwrap();
+        let Option.Some(cid) = d.store.dict_get(page_id, "Contents") else {
+            continue;
+        };
+        let mut refs = vec.Vec::<types.ObjRef>.new();
+        let mut single_ref: Option<types.ObjRef> = Option.None;
+        match d.store.get(cid) {
+            types.CosObj.Ref(r) => {
+                single_ref = Option.Some(*r);
+            }
+            types.CosObj.Array(arr) => {
+                for item_id in arr {
+                    match d.store.get(*item_id) {
+                        types.CosObj.Ref(r) => {
+                            refs.push(*r);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+        match single_ref {
+            Option.Some(r) => {
+                let tid = d.get_object(r.num).unwrap();
+                let mut is_arr = false;
+                match d.store.get(tid) {
+                    types.CosObj.Array(arr) => {
+                        is_arr = true;
+                        for item_id in arr {
+                            match d.store.get(*item_id) {
+                                types.CosObj.Ref(ir) => {
+                                    refs.push(*ir);
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                if !is_arr {
+                    refs.push(r);
+                }
+            }
+            Option.None => {}
+        }
+        let mut page_buf = vec.Vec::<u8>.new();
+        for r in &refs {
+            let st_id = d.get_object(r.num).unwrap();
+            let decoded = d.decode_stream(st_id).unwrap();
+            if !page_buf.is_empty() {
+                page_buf.push(chars.LF);
+            }
+            page_buf.extend_from_slice(decoded.as_slice());
+        }
+        let parsed = stream.parse_content_stream(page_buf.as_slice(), &mut d.store).unwrap();
+        let txt = stream.extract_text(parsed.as_slice(), &d.store);
+        if !txt.is_empty() {
+            if !out.is_empty() {
+                out.push('\n');
+            }
+            out.push_str(txt.as_str());
+        }
+    }
+    return out;
+}
+
+test fn transform_watermark_all_and_single_page() {
+    let mut db = builder.DocumentBuilder.new();
+    db.set_title("WatermarkTest");
+    let _ = db.add_page(200.0, 200.0, mem.str_bytes("BT /F1 12 Tf 20 180 Td (PageOne) Tj ET\n"));
+    let _ = db.add_page(200.0, 200.0, mem.str_bytes("BT /F1 12 Tf 20 180 Td (PageTwo) Tj ET\n"));
+    let base = db.build();
+
+    // 1. All pages with clamped opacity (0.0 -> 0.05) and default font_size (0.0 -> 48.0)
+    let wm_all = add_watermark(base.as_slice(), Option.None, "CONFIDENTIAL", 0.0, 1.0, 0.0, 0.0, 0.0, 45.0).unwrap();
+    let txt_all = test_extract_all_plain_text(wm_all.as_slice());
+    debug.assert(txt_all.as_str().contains("PageOne"), "existing text preserved p0");
+    debug.assert(txt_all.as_str().contains("PageTwo"), "existing text preserved p1");
+    debug.assert(txt_all.as_str().contains("CONFIDENTIAL"), "watermark text extracted");
+
+    // Check /ExtGState /ClefWmGS /ca == 0.05 on page 0
+    let mut d = doc.open(vec.Vec.from_slice(wm_all.as_slice())).unwrap();
+    let pages = ops.collect_doc_pages(&mut d).unwrap();
+    let p0_id = d.get_object(pages[0].page_num).unwrap();
+    let res_id = d.store.dict_get(p0_id, "Resources").unwrap();
+    let mut res_ref_opt: Option<types.ObjRef> = Option.None;
+    match d.store.get(res_id) {
+        types.CosObj.Ref(r) => { res_ref_opt = Option.Some(*r); }
+        _ => {}
+    }
+    let res_resolved = match res_ref_opt {
+        Option.Some(r) => d.get_object(r.num).unwrap(),
+        Option.None => res_id,
+    };
+    let gs_dict_raw = d.store.dict_get(res_resolved, "ExtGState").unwrap();
+    let mut gs_ref_opt: Option<types.ObjRef> = Option.None;
+    match d.store.get(gs_dict_raw) {
+        types.CosObj.Ref(r) => { gs_ref_opt = Option.Some(*r); }
+        _ => {}
+    }
+    let gs_dict_id = match gs_ref_opt {
+        Option.Some(r) => d.get_object(r.num).unwrap(),
+        Option.None => gs_dict_raw,
+    };
+    let wm_gs_ref = d.store.dict_get_ref(gs_dict_id, "ClefWmGS").unwrap();
+    let wm_gs_id = d.get_object(wm_gs_ref.num).unwrap();
+    let ca_id = d.store.dict_get(wm_gs_id, "ca").unwrap();
+    let mut ca_val: f64 = -1.0;
+    match d.store.get(ca_id) {
+        types.CosObj.Real(v) => { ca_val = *v; }
+        _ => {}
+    }
+    debug.assert((ca_val - 0.05).abs() < 1.0e-6, "opacity clamped to 0.05 in /ExtGState /ca");
+
+    // Render page 0 & verify non-white watermark pixels near center (100, 100)
+    let list0 = eval.build_display_list_from_bytes(wm_all.as_slice(), 0).unwrap();
+    let mut tile = vec.Vec.filled(200 * 200 * 4, 0u8);
+    raster.render_tile_into(
+        &list0,
+        1.0,
+        0,
+        0,
+        200,
+        200,
+        dl.Rgba8.new(255, 255, 255, 255),
+        tile.as_mut_slice(),
+    ).unwrap();
+    let mut non_white: usize = 0;
+    for y in 40..160usize {
+        for x in 40..160usize {
+            let po = (y * 200 + x) * 4;
+            if tile[po] < 255 || tile[po + 1] < 255 || tile[po + 2] < 255 {
+                non_white = non_white + 1;
+            }
+        }
+    }
+    debug.assert(non_white > 10, "watermark rasterized non-white pixels");
+
+    // 2. Single-page watermark on page 1 only -> page 0 has no watermark
+    let wm_p1 = add_watermark(base.as_slice(), Option.Some(1), "DRAFT", 24.0, 0.2, 0.2, 0.8, 0.5, 0.0).unwrap();
+    let dl_p0 = eval.build_display_list_from_bytes(wm_p1.as_slice(), 0).unwrap();
+    let dl_p1 = eval.build_display_list_from_bytes(wm_p1.as_slice(), 1).unwrap();
+    debug.assert(dl_p0.text_runs.len() == 1, "single-page watermark leaves page 0 untouched");
+    debug.assert(dl_p1.text_runs.len() == 2, "single-page watermark adds text run to page 1");
+
+    // 3. Out-of-bounds page index returns ObjectNotFound
+    match add_watermark(base.as_slice(), Option.Some(9), "OOB", 24.0, 0.5, 0.5, 0.5, 0.3, 0.0) {
+        Result.Err(error.PdfError.ObjectNotFound) => {}
+        _ => {
+            debug.assert(false, "OOB watermark page returns ObjectNotFound");
+        }
+    }
+}
+
+test fn transform_flatten_annotations_and_acroform() {
+    let mut db = builder.DocumentBuilder.new();
+    let p0 = db.add_page(200.0, 200.0, mem.str_bytes("BT /F1 12 Tf 10 180 Td (DocBody) Tj ET\n"));
+    let _ = db.add_page(200.0, 200.0, mem.str_bytes("BT /F1 12 Tf 10 180 Td (PageTwo) Tj ET\n"));
+
+    // Ink annotation (has /AP /N) on page 0
+    let mut stroke = vec.Vec::<(f64, f64)>.new();
+    stroke.push((20.0, 140.0));
+    stroke.push((80.0, 140.0));
+    let mut strokes = vec.Vec::<vec.Vec<(f64, f64)>>.new();
+    strokes.push(stroke);
+    db.add_annotation(annot.ink(p0, strokes, (0.0, 0.0, 1.0), 4.0));
+
+    // Highlight annotation (no /AP /N -> fallback semi-transparent yellow fill) on page 0
+    db.add_annotation(annot.highlight(p0, ops.Rect.{ llx: 20.0, lly: 90.0, urx: 100.0, ury: 110.0 }, "HL"));
+
+    // AcroForm text field on page 0 (has /AP /N) and checkbox + note on page 1
+    db.add_form_field(form.text_field("user", p0, ops.Rect.{ llx: 20.0, lly: 30.0, urx: 140.0, ury: 55.0 }, "Alice"));
+    db.add_form_field(form.checkbox_field("agree", 1, ops.Rect.{ llx: 20.0, lly: 30.0, urx: 40.0, ury: 50.0 }, true));
+    db.add_annotation(annot.text_note(1, ops.Rect.{ llx: 100.0, lly: 100.0, urx: 120.0, ury: 120.0 }, "KeepP1"));
+    let pdf = db.build();
+
+    // Verify single-page flatten on page 0 removes page 0 annots but preserves page 1 field & /AcroForm
+    let flat_p0 = flatten_annotations(pdf.as_slice(), Option.Some(0)).unwrap();
+    let ann_after_p0 = annot.read_annotations(flat_p0.as_slice()).unwrap();
+    debug.assert(ann_after_p0.len() == 1 && ann_after_p0[0].page_index == 1, "single-page flatten keeps page 1 annot");
+    let fields_after_p0 = form.read_form_fields(flat_p0.as_slice()).unwrap();
+    debug.assert(!fields_after_p0.is_empty(), "single-page flatten keeps AcroForm");
+
+    // Flatten whole document
+    let flat_all = flatten_annotations(pdf.as_slice(), Option.None).unwrap();
+    debug.assert(annot.read_annotations(flat_all.as_slice()).unwrap().is_empty(), "flatten_annotations removes all Annots");
+    debug.assert(form.read_form_fields(flat_all.as_slice()).unwrap().is_empty(), "flatten_annotations removes AcroForm");
+
+    // Verify /AcroForm key absent from Catalog
+    let mut fd = doc.open(vec.Vec.from_slice(flat_all.as_slice())).unwrap();
+    let root_ref = fd.trailer_ref("Root").unwrap();
+    let cat_id = fd.get_object(root_ref.num).unwrap();
+    debug.assert(fd.store.dict_get(cat_id, "AcroForm").is_none(), "Catalog /AcroForm removed");
+
+    // Render page 0 and verify flattened visuals are still painted!
+    let list = eval.build_display_list_from_bytes(flat_all.as_slice(), 0).unwrap();
+    let mut tile = vec.Vec.filled(200 * 200 * 4, 0u8);
+    raster.render_tile_into(
+        &list,
+        1.0,
+        0,
+        0,
+        200,
+        200,
+        dl.Rgba8.new(255, 255, 255, 255),
+        tile.as_mut_slice(),
+    ).unwrap();
+
+    // 1. Blue Ink stroke at (50, 140) -> y_px = 199 - 140 = 59
+    let po_ink = (59usize * 200 + 50) * 4;
+    debug.assert(tile[po_ink] < 40 && tile[po_ink + 2] > 200, "flattened Ink stroke rendered blue");
+
+    // 2. Yellow Highlight at (60, 100) -> y_px = 199 - 100 = 99 (blended with white: R~255, G~255, B<200)
+    let po_hl = (99usize * 200 + 60) * 4;
+    debug.assert(tile[po_hl] > 240 && tile[po_hl + 1] > 240 && tile[po_hl + 2] < 200, "flattened Highlight rendered yellow");
+
+    // 3. Text field box/text in [20..140, 30..55] -> y_px [144..169] has dark text pixels ("Alice")
+    let mut dark_px: usize = 0;
+    for y in 144..170usize {
+        for x in 20..120usize {
+            let po = (y * 200 + x) * 4;
+            if tile[po] < 80 && tile[po + 1] < 80 && tile[po + 2] < 80 {
+                dark_px = dark_px + 1;
+            }
+        }
+    }
+    debug.assert(dark_px > 10, "flattened text field /AP /N rendered visible text pixels");
+
+    // Verify OOB page index returns ObjectNotFound
+    match flatten_annotations(pdf.as_slice(), Option.Some(5)) {
+        Result.Err(error.PdfError.ObjectNotFound) => {}
+        _ => {
+            debug.assert(false, "OOB flatten page returns ObjectNotFound");
+        }
+    }
+}
+
+test fn transform_header_footer_template_expansion() {
+    let mut db = builder.DocumentBuilder.new();
+    db.set_title("HeaderFooterTest");
+    let _ = db.add_page(400.0, 600.0, mem.str_bytes("BT /F1 12 Tf 40 500 Td (Body1) Tj ET\n"));
+    let _ = db.add_page(400.0, 600.0, mem.str_bytes("BT /F1 12 Tf 40 500 Td (Body2) Tj ET\n"));
+    let _ = db.add_page(400.0, 600.0, mem.str_bytes("BT /F1 12 Tf 40 500 Td (Body3) Tj ET\n"));
+    let base = db.build();
+
+    let exp = expand_page_template("Sec {page}/{pages}", 2, 3);
+    debug.assert(exp.as_str().eq("Sec 2/3"), "expand_page_template replaces {page} and {pages}");
+
+    let cfg = HeaderFooterConfig.{
+        header_left: string.String.from_str("Doc Title"),
+        header_center: string.String.new(),
+        header_right: string.String.from_str("({page})"),
+        footer_left: string.String.new(),
+        footer_center: string.String.from_str("Page {page} of {pages}"),
+        footer_right: string.String.new(),
+        font_size: 0.0,
+        margin_pt: 0.0,
+        r: 0.2,
+        g: 0.2,
+        b: 0.2,
+    };
+    let out = add_header_footer(base.as_slice(), &cfg).unwrap();
+    let txt = test_extract_all_plain_text(out.as_slice());
+    debug.assert(txt.as_str().contains("Body1"), "page 1 body preserved");
+    debug.assert(txt.as_str().contains("Body2"), "page 2 body preserved");
+    debug.assert(txt.as_str().contains("Body3"), "page 3 body preserved");
+    debug.assert(txt.as_str().contains("Doc Title"), "header_left present");
+    debug.assert(txt.as_str().contains("(1)"), "header_right escaped parens p1");
+    debug.assert(txt.as_str().contains("Page 1 of 3"), "footer_center expanded p1");
+    debug.assert(txt.as_str().contains("Page 2 of 3"), "footer_center expanded p2");
+    debug.assert(txt.as_str().contains("Page 3 of 3"), "footer_center expanded p3");
+
+    // Info metadata preserved
+    let meta = ops.read_metadata(out.as_slice()).unwrap();
+    debug.assert(meta.title.as_str().eq("HeaderFooterTest"), "header/footer preserves /Info");
+
+    // All empty slots skip emitting extra font resource/stream
+    let empty_cfg = HeaderFooterConfig.{
+        header_left: string.String.new(),
+        header_center: string.String.new(),
+        header_right: string.String.new(),
+        footer_left: string.String.new(),
+        footer_center: string.String.new(),
+        footer_right: string.String.new(),
+        font_size: 10.0,
+        margin_pt: 24.0,
+        r: 0.0,
+        g: 0.0,
+        b: 0.0,
+    };
+    let unchanged = add_header_footer(base.as_slice(), &empty_cfg).unwrap();
+    let dl0 = eval.build_display_list_from_bytes(unchanged.as_slice(), 0).unwrap();
+    debug.assert(dl0.text_runs.len() == 1, "empty header/footer skips emitting extra stream");
+}
+
+test fn transform_resize_pages_fit_and_stretch() {
+    let mut db = builder.DocumentBuilder.new();
+    db.set_title("ResizeTest");
+    let _ = db.add_page(200.0, 200.0, mem.str_bytes("0 0 1 rg 0 0 200 200 re f\n"));
+    let _ = db.add_page(200.0, 200.0, mem.str_bytes("0 1 0 rg 10 10 180 180 re f\n"));
+    let base = db.build();
+
+    // 1. Fit single page 0 to 400 x 600 -> centered letterbox (blue in y=[100..500], white outside)
+    let fit_p0 = resize_pages(base.as_slice(), Option.Some(0), 400.0, 600.0, false).unwrap();
+    let dl_fit0 = eval.build_display_list_from_bytes(fit_p0.as_slice(), 0).unwrap();
+    let dl_fit1 = eval.build_display_list_from_bytes(fit_p0.as_slice(), 1).unwrap();
+    let fit0_w = (dl_fit0.crop_box.max_x - dl_fit0.crop_box.min_x) as f64;
+    let fit0_h = (dl_fit0.crop_box.max_y - dl_fit0.crop_box.min_y) as f64;
+    let fit1_w = (dl_fit1.crop_box.max_x - dl_fit1.crop_box.min_x) as f64;
+    let fit1_h = (dl_fit1.crop_box.max_y - dl_fit1.crop_box.min_y) as f64;
+    debug.assert((fit0_w - 400.0).abs() < 0.5 && (fit0_h - 600.0).abs() < 0.5, "page 0 resized to 400x600");
+    debug.assert((fit1_w - 200.0).abs() < 0.5 && (fit1_h - 200.0).abs() < 0.5, "page 1 untouched at 200x200");
+
+    let buf_fit = raster.render_page_rgba(&dl_fit0, 1.0).unwrap();
+    debug.assert(buf_fit.width == 400 && buf_fit.height == 600, "fit rendered dims 400x600");
+    let top_px = (20usize * 400 + 200) * 4;
+    let mid_px = (300usize * 400 + 200) * 4;
+    debug.assert(buf_fit.rgba[top_px] > 240 && buf_fit.rgba[top_px + 1] > 240 && buf_fit.rgba[top_px + 2] > 240, "fit top margin white");
+    debug.assert(buf_fit.rgba[mid_px] < 40 && buf_fit.rgba[mid_px + 2] > 200, "fit center blue");
+
+    // 2. Stretch all pages to 400 x 600 -> blue fills entire height
+    let str_all = resize_pages(base.as_slice(), Option.None, 400.0, 600.0, true).unwrap();
+    let dl_str0 = eval.build_display_list_from_bytes(str_all.as_slice(), 0).unwrap();
+    let dl_str1 = eval.build_display_list_from_bytes(str_all.as_slice(), 1).unwrap();
+    let str1_h = (dl_str1.crop_box.max_y - dl_str1.crop_box.min_y) as f64;
+    debug.assert((str1_h - 600.0).abs() < 0.5, "stretch all resized page 1");
+    let buf_str = raster.render_page_rgba(&dl_str0, 1.0).unwrap();
+    let str_top = (20usize * 400 + 200) * 4;
+    debug.assert(buf_str.rgba[str_top] < 40 && buf_str.rgba[str_top + 2] > 200, "stretch fills top area");
+
+    // 3. Metadata preserved & invalid args rejected
+    let meta = ops.read_metadata(str_all.as_slice()).unwrap();
+    debug.assert(meta.title.as_str().eq("ResizeTest"), "resize preserves /Info");
+    debug.assert(resize_pages(base.as_slice(), Option.None, 0.0, 600.0, false).is_err(), "zero width rejected");
+    debug.assert(resize_pages(base.as_slice(), Option.Some(5), 400.0, 600.0, false).is_err(), "OOB page rejected");
+}
+
+test fn transform_impose_nup_2up_and_4up_with_border() {
+    let mut db = builder.DocumentBuilder.new();
+    db.set_title("NupTest");
+    let _ = db.add_page(200.0, 300.0, mem.str_bytes("1 0 0 rg 0 0 200 300 re f\n"));
+    let _ = db.add_page(200.0, 300.0, mem.str_bytes("0 1 0 rg 0 0 200 300 re f\n"));
+    let _ = db.add_page(200.0, 300.0, mem.str_bytes("0 0 1 rg 0 0 200 300 re f\n"));
+    let base = db.build();
+
+    // 1. 2-up (2x1) on 600x400 with border -> 2 output sheets
+    let nup2 = impose_nup(base.as_slice(), 2, 1, 600.0, 400.0, 20.0, true).unwrap();
+    let mut d2 = doc.open(vec.Vec.from_slice(nup2.as_slice())).unwrap();
+    debug.assert(d2.page_count().unwrap() == 2, "2-up of 3 pages produces 2 sheets");
+
+    let dl_s0 = eval.build_display_list_from_bytes(nup2.as_slice(), 0).unwrap();
+    let buf_s0 = raster.render_page_rgba(&dl_s0, 1.0).unwrap();
+    let left_px = (200usize * 600 + 150) * 4;
+    let right_px = (200usize * 600 + 450) * 4;
+    debug.assert(buf_s0.rgba[left_px] > 200 && buf_s0.rgba[left_px + 1] < 40, "2-up sheet 0 left cell red");
+    debug.assert(buf_s0.rgba[right_px + 1] > 200 && buf_s0.rgba[right_px] < 40, "2-up sheet 0 right cell green");
+
+    let dl_s1 = eval.build_display_list_from_bytes(nup2.as_slice(), 1).unwrap();
+    let buf_s1 = raster.render_page_rgba(&dl_s1, 1.0).unwrap();
+    debug.assert(buf_s1.rgba[left_px + 2] > 200 && buf_s1.rgba[left_px] < 40, "2-up sheet 1 left cell blue");
+    debug.assert(buf_s1.rgba[right_px] > 240 && buf_s1.rgba[right_px + 1] > 240 && buf_s1.rgba[right_px + 2] > 240, "2-up sheet 1 empty slot white");
+
+    // 2. 4-up (2x2) on 612x792 without border -> 1 output sheet, /Info preserved
+    let nup4 = impose_nup(base.as_slice(), 2, 2, 612.0, 792.0, 18.0, false).unwrap();
+    let mut d4 = doc.open(vec.Vec.from_slice(nup4.as_slice())).unwrap();
+    debug.assert(d4.page_count().unwrap() == 1, "4-up of 3 pages produces 1 sheet");
+    let meta = ops.read_metadata(nup4.as_slice()).unwrap();
+    debug.assert(meta.title.as_str().eq("NupTest"), "impose_nup preserves /Info");
+
+    debug.assert(impose_nup(base.as_slice(), 0, 2, 612.0, 792.0, 18.0, false).is_err(), "cols=0 rejected");
+    debug.assert(impose_nup(base.as_slice(), 9, 1, 612.0, 792.0, 18.0, false).is_err(), "cols=9 rejected");
+}
+
+test fn transform_bates_numbering_zero_pad_and_positions() {
+    let mut db = builder.DocumentBuilder.new();
+    db.set_title("BatesTest");
+    let _ = db.add_page(400.0, 600.0, mem.str_bytes("BT /F1 12 Tf 40 300 Td (DocA) Tj ET\n"));
+    let _ = db.add_page(400.0, 600.0, mem.str_bytes("BT /F1 12 Tf 40 300 Td (DocB) Tj ET\n"));
+    let base = db.build();
+
+    let cfg = BatesConfig.{
+        prefix: string.String.from_str("EX-"),
+        suffix: string.String.from_str("-CONF"),
+        start_num: 42,
+        digits: 0,
+        position: 5,
+        font_size: 0.0,
+        margin_pt: -1.0,
+        r: 0.2,
+        g: 0.2,
+        b: 0.2,
+    };
+    let out = add_bates_numbering(base.as_slice(), &cfg).unwrap();
+    let txt = test_extract_all_plain_text(out.as_slice());
+    debug.assert(txt.as_str().contains("DocA"), "bates preserves body p0");
+    debug.assert(txt.as_str().contains("DocB"), "bates preserves body p1");
+    debug.assert(txt.as_str().contains("EX-000042-CONF"), "bates page 0 zero-padded 6 digits");
+    debug.assert(txt.as_str().contains("EX-000043-CONF"), "bates page 1 incremented");
+    debug.assert(ops.read_metadata(out.as_slice()).unwrap().title.as_str().eq("BatesTest"), "bates preserves /Info");
+
+    let dl_br = eval.build_display_list_from_bytes(out.as_slice(), 0).unwrap();
+    debug.assert(dl_br.text_runs.len() == 2, "bates added text run");
+    debug.assert(dl_br.text_runs[1].bbox.min_x > 200.0 && dl_br.text_runs[1].bbox.min_y < 50.0, "BottomRight placement");
+
+    let cfg_tl = BatesConfig.{
+        prefix: string.String.from_str("B-"),
+        suffix: string.String.new(),
+        start_num: 1,
+        digits: 4,
+        position: 0,
+        font_size: 12.0,
+        margin_pt: 20.0,
+        r: 0.0,
+        g: 0.0,
+        b: 0.0,
+    };
+    let out_tl = add_bates_numbering(base.as_slice(), &cfg_tl).unwrap();
+    let txt_tl = test_extract_all_plain_text(out_tl.as_slice());
+    debug.assert(txt_tl.as_str().contains("B-0001"), "bates 4-digit format");
+    let dl_tl = eval.build_display_list_from_bytes(out_tl.as_slice(), 0).unwrap();
+    debug.assert(dl_tl.text_runs[1].bbox.min_x < 50.0 && dl_tl.text_runs[1].bbox.min_y > 540.0, "TopLeft placement");
+
+    let bad_pos = BatesConfig.{
+        prefix: string.String.new(),
+        suffix: string.String.new(),
+        start_num: 1,
+        digits: 6,
+        position: 6,
+        font_size: 10.0,
+        margin_pt: 24.0,
+        r: 0.0,
+        g: 0.0,
+        b: 0.0,
+    };
+    debug.assert(add_bates_numbering(base.as_slice(), &bad_pos).is_err(), "position > 5 rejected");
+}
+
+pub fn add_page_background_maybe_pw(
+    pdf_bytes: &[u8],
+    pw_opt: Option<&[u8]>,
+    page_idx: i32,
+    r: f64,
+    g: f64,
+    b: f64,
+    opacity: f64,
+) -> Result<vec.Vec<u8>, error.PdfError> {
+    let mut copied = ops.copy_all_pages_full_maybe_pw(pdf_bytes, pw_opt)?;
+    let page_count = copied.page_refs.len();
+    let mut start_idx: usize = 0;
+    let mut end_idx: usize = page_count;
+    if page_idx >= 0 {
+        let p_idx = page_idx as% usize;
+        if p_idx >= page_count {
+            return Result.Err(error.PdfError.ObjectNotFound);
+        }
+        start_idx = p_idx;
+        end_idx = p_idx + 1;
+    }
+
+    let cr = if !r.is_finite() then 0.0 else r.clamp(0.0, 1.0);
+    let cg = if !g.is_finite() then 0.0 else g.clamp(0.0, 1.0);
+    let cb = if !b.is_finite() then 0.0 else b.clamp(0.0, 1.0);
+    let alpha = if !opacity.is_finite() then 0.0 else opacity.clamp(0.0, 1.0);
+    let use_gs = alpha < 0.999;
+
+    let mut gs_ref_opt: Option<types.ObjRef> = Option.None;
+    if use_gs {
+        let mut gs_dict = vec.Vec::<types.DictEntry>.new();
+        types.entries_set(&mut gs_dict, "Type", copied.store.add_name("ExtGState"));
+        types.entries_set(&mut gs_dict, "ca", copied.store.add_real(alpha));
+        let gs_ref = writer.alloc_indirect(&mut copied.objs, &mut copied.next_obj_num, copied.store.add_dict(gs_dict));
+        gs_ref_opt = Option.Some(gs_ref);
+    }
+
+    for pi in start_idx..end_idx {
+        let page_id = copied.page_ids[pi];
+        let box_r = page_media_box(&copied, page_id);
+        let w = box_r.urx - box_r.llx;
+        let h = box_r.ury - box_r.lly;
+
+        let mut cs = vec.Vec::<u8>.new();
+        match gs_ref_opt {
+            Option.Some(gs_ref) => {
+                let gs_sub_id = resolve_or_create_page_subdict(
+                    &mut copied.store,
+                    copied.objs.as_slice(),
+                    page_id,
+                    "ExtGState",
+                );
+                dict_set_ref(&mut copied.store, gs_sub_id, "ClefBgGs", gs_ref);
+                cs.extend_from_slice(mem.str_bytes("q /ClefBgGs gs "));
+            }
+            Option.None => {
+                cs.extend_from_slice(mem.str_bytes("q "));
+            }
+        }
+        push_cs_real(&mut copied.store, &mut cs, cr);
+        cs.push(chars.SPACE);
+        push_cs_real(&mut copied.store, &mut cs, cg);
+        cs.push(chars.SPACE);
+        push_cs_real(&mut copied.store, &mut cs, cb);
+        cs.extend_from_slice(mem.str_bytes(" rg "));
+        push_cs_real(&mut copied.store, &mut cs, box_r.llx);
+        cs.push(chars.SPACE);
+        push_cs_real(&mut copied.store, &mut cs, box_r.lly);
+        cs.push(chars.SPACE);
+        push_cs_real(&mut copied.store, &mut cs, w);
+        cs.push(chars.SPACE);
+        push_cs_real(&mut copied.store, &mut cs, h);
+        cs.extend_from_slice(mem.str_bytes(" re f Q\n"));
+
+        prepend_compressed_content_stream(
+            &mut copied.store,
+            &mut copied.objs,
+            &mut copied.next_obj_num,
+            page_id,
+            cs.as_slice(),
+        );
+    }
+
+    return Result.Ok(writer.write_pdf(&copied.store, copied.objs.as_slice(), copied.cat_ref, copied.info_ref));
+}
+
+pub fn add_page_background(
+    pdf_bytes: &[u8],
+    page_idx: i32,
+    r: f64,
+    g: f64,
+    b: f64,
+    opacity: f64,
+) -> Result<vec.Vec<u8>, error.PdfError> {
+    return add_page_background_maybe_pw(pdf_bytes, Option.None, page_idx, r, g, b, opacity);
+}
+
+fn push_crop_mark_corner(
+    store: &mut types.CosStore,
+    cs: &mut vec.Vec<u8>,
+    x0: f64,
+    y0: f64,
+    x1: f64,
+    y1: f64,
+    x2: f64,
+    y2: f64,
+) {
+    push_cs_real(store, cs, x0);
+    cs.push(chars.SPACE);
+    push_cs_real(store, cs, y0);
+    cs.extend_from_slice(mem.str_bytes(" m "));
+    push_cs_real(store, cs, x1);
+    cs.push(chars.SPACE);
+    push_cs_real(store, cs, y1);
+    cs.extend_from_slice(mem.str_bytes(" l "));
+    push_cs_real(store, cs, x2);
+    cs.push(chars.SPACE);
+    push_cs_real(store, cs, y2);
+    cs.extend_from_slice(mem.str_bytes(" l S "));
+}
+
+pub fn poster_tile_pages_maybe_pw(
+    pdf_bytes: &[u8],
+    pw_opt: Option<&[u8]>,
+    cols: usize,
+    rows: usize,
+    overlap_pt: f64,
+    draw_crop_marks: bool,
+) -> Result<vec.Vec<u8>, error.PdfError> {
+    if cols < 1 || cols > 8 || rows < 1 || rows > 8 {
+        return Result.Err(error.PdfError.InvalidSyntax);
+    }
+    let ov = if overlap_pt.is_finite() && overlap_pt > 0.0 then overlap_pt else 0.0;
+
+    let mut copied = copy_for_imposition(pdf_bytes, pw_opt)?;
+    let src_count = copied.page_ids.len();
+
+    let src_forms = imposition_page_forms(&mut copied, true)?;
+
+    let cat_id = ops.find_dst_obj_id(copied.objs.as_slice(), copied.cat_ref.num)
+        .ok_or(error.PdfError.ObjectNotFound)?;
+    let pages_ref = copied.store.dict_get_ref(cat_id, "Pages")
+        .ok_or(error.PdfError.ObjectNotFound)?;
+    let pages_id = ops.find_dst_obj_id(copied.objs.as_slice(), pages_ref.num)
+        .ok_or(error.PdfError.ObjectNotFound)?;
+
+    let total_tiles = src_count * cols * rows;
+    let mut new_kids = vec.Vec::<idx.Id<types.ObjSlot>>.with_capacity(total_tiles);
+
+    for si in 0..src_count {
+        let (fx_ref, src_box) = src_forms[si];
+        let w_src = src_box.urx - src_box.llx;
+        let h_src = src_box.ury - src_box.lly;
+        let tile_w = w_src / (cols as~ f64);
+        let tile_h = h_src / (rows as~ f64);
+
+        for r in 0..rows {
+            for c in 0..cols {
+                let sx0 = src_box.llx + (c as~ f64) * tile_w - (if c > 0 then ov else 0.0);
+                let sx1 = src_box.llx + ((c + 1) as~ f64) * tile_w + (if c + 1 < cols then ov else 0.0);
+                let sy1 = src_box.ury - (r as~ f64) * tile_h + (if r > 0 then ov else 0.0);
+                let sy0 = src_box.ury - ((r + 1) as~ f64) * tile_h - (if r + 1 < rows then ov else 0.0);
+                let out_w = sx1 - sx0;
+                let out_h = sy1 - sy0;
+
+                let mut cs = vec.Vec::<u8>.new();
+                cs.extend_from_slice(mem.str_bytes("q 1 0 0 1 "));
+                push_cs_real(&mut copied.store, &mut cs, -sx0);
+                cs.push(chars.SPACE);
+                push_cs_real(&mut copied.store, &mut cs, -sy0);
+                cs.extend_from_slice(mem.str_bytes(" cm /Fm0 Do Q\n"));
+
+                if draw_crop_marks {
+                    let tick = 10.0f64.min(out_w.min(out_h) * 0.25);
+                    if tick > 0.5 {
+                        cs.extend_from_slice(mem.str_bytes("q 0.5 w 0.5 0.5 0.5 RG "));
+                        push_crop_mark_corner(&mut copied.store, &mut cs, 0.0, tick, 0.0, 0.0, tick, 0.0);
+                        push_crop_mark_corner(&mut copied.store, &mut cs, out_w - tick, 0.0, out_w, 0.0, out_w, tick);
+                        push_crop_mark_corner(&mut copied.store, &mut cs, 0.0, out_h - tick, 0.0, out_h, tick, out_h);
+                        push_crop_mark_corner(&mut copied.store, &mut cs, out_w - tick, out_h, out_w, out_h, out_w, out_h - tick);
+                        cs.extend_from_slice(mem.str_bytes("Q\n"));
+                    }
+                }
+
+                let cs_ref = create_compressed_stream_obj(
+                    &mut copied.store,
+                    &mut copied.objs,
+                    &mut copied.next_obj_num,
+                    cs.as_slice(),
+                );
+                let mut xo_dict = vec.Vec::<types.DictEntry>.new();
+                types.entries_set(&mut xo_dict, "Fm0", copied.store.add_ref(fx_ref));
+                let mut res_dict = vec.Vec::<types.DictEntry>.new();
+                types.entries_set(&mut res_dict, "XObject", copied.store.add_dict(xo_dict));
+
+                let tile_box = ops.Rect.{ llx: 0.0, lly: 0.0, urx: out_w, ury: out_h };
+                let mut tile_dict = vec.Vec::<types.DictEntry>.new();
+                types.entries_set(&mut tile_dict, "Type", copied.store.add_name("Page"));
+                types.entries_set(&mut tile_dict, "Parent", copied.store.add_ref(pages_ref));
+                types.entries_set(&mut tile_dict, "MediaBox", ops.make_rect_array(&mut copied.store, tile_box));
+                types.entries_set(&mut tile_dict, "CropBox", ops.make_rect_array(&mut copied.store, tile_box));
+                types.entries_set(&mut tile_dict, "Resources", copied.store.add_dict(res_dict));
+                types.entries_set(&mut tile_dict, "Contents", copied.store.add_ref(cs_ref));
+
+                let tile_ref = writer.alloc_indirect(
+                    &mut copied.objs,
+                    &mut copied.next_obj_num,
+                    copied.store.add_dict(tile_dict),
+                );
+                new_kids.push(copied.store.add_ref(tile_ref));
+            }
+        }
+    }
+
+    let kids_arr_id = copied.store.add_array(new_kids);
+    let count_id = copied.store.add_int(total_tiles as% i64);
+    match copied.store.get_mut(pages_id) {
+        types.CosObj.Dict(es) => {
+            types.entries_set(es, "Kids", kids_arr_id);
+            types.entries_set(es, "Count", count_id);
+        }
+        _ => { return Result.Err(error.PdfError.InvalidSyntax); }
+    }
+
+    drop_old_page_links(&mut copied);
+    prune_unreachable(&mut copied);
+    return Result.Ok(writer.write_pdf(&copied.store, copied.objs.as_slice(), copied.cat_ref, copied.info_ref));
+}
+
+pub fn poster_tile_pages(
+    pdf_bytes: &[u8],
+    cols: usize,
+    rows: usize,
+    overlap_pt: f64,
+    draw_crop_marks: bool,
+) -> Result<vec.Vec<u8>, error.PdfError> {
+    return poster_tile_pages_maybe_pw(pdf_bytes, Option.None, cols, rows, overlap_pt, draw_crop_marks);
+}
+
+test fn transform_add_page_background_and_encrypted() {
+    let mut db = builder.DocumentBuilder.new();
+    db.set_title("BgTest");
+    // Page 0: small dark blue square in center + text
+    let p0 = db.add_page(200.0, 200.0, mem.str_bytes("0 0 1 rg 80 80 40 40 re f\nBT /F1 12 Tf 20 170 Td (HelloBg) Tj ET\n"));
+    let _ = db.add_page(200.0, 200.0, mem.str_bytes("BT /F1 12 Tf 20 170 Td (PageTwo) Tj ET\n"));
+    db.add_outline("P0", p0);
+    db.add_annotation(annot.link_uri(p0, ops.Rect.{ llx: 10.0, lly: 10.0, urx: 50.0, ury: 30.0 }, "https://example.com"));
+    db.add_form_field(form.text_field("bg_f", 1, ops.Rect.{ llx: 20.0, lly: 20.0, urx: 100.0, ury: 40.0 }, "Val"));
+    let base_raw = db.build();
+    let pl_ranges: [labels.PageLabelRange; 1] = [
+        labels.PageLabelRange.{
+            start_page: 0,
+            style: labels.PageLabelStyle.Decimal,
+            prefix: string.String.from_str("BG-"),
+            start_num: 1,
+        },
+    ];
+    let base = labels.set_page_labels(base_raw.as_slice(), &pl_ranges).unwrap();
+
+    // 1. Single-page opaque yellow background on page 0 only
+    let bg0 = add_page_background(base.as_slice(), 0, 1.0, 1.0, 0.0, 1.0).unwrap();
+    let dl0 = eval.build_display_list_from_bytes(bg0.as_slice(), 0).unwrap();
+    let dl1 = eval.build_display_list_from_bytes(bg0.as_slice(), 1).unwrap();
+    debug.assert(dl0.text_runs.len() == 1, "bg0 keeps page 0 text");
+    debug.assert(dl1.text_runs.len() == 2, "bg0 keeps page 1 text + form field text");
+
+    // Verify background is behind existing blue rect at center (100,100), while corner (10,10) is yellow!
+    let buf0 = raster.render_page_rgba(&dl0, 1.0).unwrap();
+    let corner_px = (189usize * 200 + 10) * 4; // pdf (10, 10) -> y_px = 189
+    let center_px = (99usize * 200 + 100) * 4; // pdf (100, 100) -> y_px = 99
+    debug.assert(buf0.rgba[corner_px] > 240 && buf0.rgba[corner_px + 1] > 240 && buf0.rgba[corner_px + 2] < 20, "page 0 corner yellow background");
+    debug.assert(buf0.rgba[center_px] < 20 && buf0.rgba[center_px + 2] > 240, "existing blue square renders ON TOP of background");
+
+    // Page 1 corner remains white (untouched)
+    let buf1 = raster.render_page_rgba(&dl1, 1.0).unwrap();
+    debug.assert(buf1.rgba[corner_px] > 240 && buf1.rgba[corner_px + 1] > 240 && buf1.rgba[corner_px + 2] > 240, "page 1 untouched white");
+
+    // Preserves /Info, /Outlines, /Annots, /AcroForm, /PageLabels
+    debug.assert(ops.read_metadata(bg0.as_slice()).unwrap().title.as_str().eq("BgTest"), "bg preserves /Info");
+    debug.assert(ops.read_outlines(bg0.as_slice()).unwrap().len() == 1, "bg preserves /Outlines");
+    debug.assert(annot.read_annotations(bg0.as_slice()).unwrap().len() == 1, "bg preserves /Annots");
+    debug.assert(form.read_form_fields(bg0.as_slice()).unwrap().len() == 1, "bg preserves /AcroForm");
+    debug.assert(labels.read_page_labels(bg0.as_slice()).unwrap().len() == 1, "bg preserves /PageLabels");
+
+    // 2. All-page translucent background (page_idx = -1, opacity = 0.5) on encrypted PDF
+    let pw = mem.str_bytes("bg-pw");
+    let enc = encrypt.encrypt_pdf(base.as_slice(), pw, pw, -4, true).unwrap();
+    let bg_all = add_page_background_maybe_pw(enc.as_slice(), Option.Some(pw), -1, 1.0, 0.0, 0.0, 0.5).unwrap();
+    let dl_e1 = eval.build_display_list_from_bytes(bg_all.as_slice(), 1).unwrap();
+    let buf_e1 = raster.render_page_rgba(&dl_e1, 1.0).unwrap();
+    // 50% red over white => R ~ 255, G ~ 128, B ~ 128
+    debug.assert(buf_e1.rgba[corner_px] > 240 && buf_e1.rgba[corner_px + 1] >= 115 && buf_e1.rgba[corner_px + 1] <= 140, "all-page translucent red bg");
+
+    // 3. OOB page_idx rejected
+    debug.assert(add_page_background(base.as_slice(), 5, 1.0, 1.0, 1.0, 1.0).is_err(), "OOB page_idx rejected");
+}
+
+test fn transform_poster_tile_split_and_overlap() {
+    let mut db = builder.DocumentBuilder.new();
+    db.set_title("PosterTest");
+    // 200x200 page with 4 distinct colored quadrants:
+    // Top-left (0..100, 100..200) = Red
+    // Top-right (100..200, 100..200) = Green
+    // Bottom-left (0..100, 0..100) = Blue
+    // Bottom-right (100..200, 0..100) = Yellow
+    let _ = db.add_page(
+        200.0,
+        200.0,
+        mem.str_bytes(
+            "1 0 0 rg 0 100 100 100 re f\n0 1 0 rg 100 100 100 100 re f\n0 0 1 rg 0 0 100 100 re f\n1 1 0 rg 100 0 100 100 re f\n",
+        ),
+    );
+    let base = db.build();
+
+    // 1. 2x1 spread split (0 overlap, no crop marks) -> 2 pages of 100x200
+    let split2 = poster_tile_pages(base.as_slice(), 2, 1, 0.0, false).unwrap();
+    let mut d2 = doc.open(vec.Vec.from_slice(split2.as_slice())).unwrap();
+    debug.assert(d2.page_count().unwrap() == 2, "2x1 poster produces 2 pages");
+    let dl_l = eval.build_display_list_from_bytes(split2.as_slice(), 0).unwrap();
+    let dl_r = eval.build_display_list_from_bytes(split2.as_slice(), 1).unwrap();
+    debug.assert(((dl_l.crop_box.max_x - dl_l.crop_box.min_x) as f64 - 100.0).abs() < 0.5, "left half width 100");
+    debug.assert(((dl_l.crop_box.max_y - dl_l.crop_box.min_y) as f64 - 200.0).abs() < 0.5, "left half height 200");
+    let buf_l = raster.render_page_rgba(&dl_l, 1.0).unwrap();
+    let buf_r = raster.render_page_rgba(&dl_r, 1.0).unwrap();
+    // Top-mid (x=50, y_px=50 -> pdf y=150) is Red on left page, Green on right page
+    let top_px = (50usize * 100 + 50) * 4;
+    debug.assert(buf_l.rgba[top_px] > 240 && buf_l.rgba[top_px + 1] < 20, "left page top is red");
+    debug.assert(buf_r.rgba[top_px + 1] > 240 && buf_r.rgba[top_px] < 20, "right page top is green");
+
+    // 2. 2x2 poster with 10pt overlap and crop marks -> 4 pages of 110x110
+    let p4 = poster_tile_pages(base.as_slice(), 2, 2, 10.0, true).unwrap();
+    let mut d4 = doc.open(vec.Vec.from_slice(p4.as_slice())).unwrap();
+    debug.assert(d4.page_count().unwrap() == 4, "2x2 poster produces 4 pages");
+    debug.assert(ops.read_metadata(p4.as_slice()).unwrap().title.as_str().eq("PosterTest"), "poster preserves /Info");
+
+    let dl_tl = eval.build_display_list_from_bytes(p4.as_slice(), 0).unwrap();
+    let dl_tr = eval.build_display_list_from_bytes(p4.as_slice(), 1).unwrap();
+    let dl_bl = eval.build_display_list_from_bytes(p4.as_slice(), 2).unwrap();
+    let dl_br = eval.build_display_list_from_bytes(p4.as_slice(), 3).unwrap();
+    debug.assert(((dl_tl.crop_box.max_x - dl_tl.crop_box.min_x) as f64 - 110.0).abs() < 0.5, "2x2 + 10pt overlap tile width 110");
+    debug.assert(((dl_tl.crop_box.max_y - dl_tl.crop_box.min_y) as f64 - 110.0).abs() < 0.5, "2x2 + 10pt overlap tile height 110");
+
+    let b_tl = raster.render_page_rgba(&dl_tl, 1.0).unwrap();
+    let b_tr = raster.render_page_rgba(&dl_tr, 1.0).unwrap();
+    let b_bl = raster.render_page_rgba(&dl_bl, 1.0).unwrap();
+    let b_br = raster.render_page_rgba(&dl_br, 1.0).unwrap();
+    let mid4 = (55usize * 110 + 55) * 4;
+    debug.assert(b_tl.rgba[mid4] > 240 && b_tl.rgba[mid4 + 1] < 20, "tile (0,0) top-left is red");
+    debug.assert(b_tr.rgba[mid4 + 1] > 240 && b_tr.rgba[mid4] < 20, "tile (0,1) top-right is green");
+    debug.assert(b_bl.rgba[mid4 + 2] > 240 && b_bl.rgba[mid4] < 20, "tile (1,0) bottom-left is blue");
+    debug.assert(b_br.rgba[mid4] > 240 && b_br.rgba[mid4 + 1] > 240 && b_br.rgba[mid4 + 2] < 20, "tile (1,1) bottom-right is yellow");
+    // Crop mark at top-left corner (0..10, 110) -> pixel (row=0, col=4) has gray stroke over red (G > 40)
+    let cm_px = 4usize * 4;
+    debug.assert(b_tl.rgba[cm_px + 1] > 40 && b_tl.rgba[cm_px + 2] > 40, "crop mark stroke drawn at corner");
+
+    // 3. Invalid grid rejected
+    debug.assert(poster_tile_pages(base.as_slice(), 0, 2, 0.0, false).is_err(), "cols=0 rejected");
+    debug.assert(poster_tile_pages(base.as_slice(), 2, 9, 0.0, false).is_err(), "rows=9 rejected");
+}
+
+pub const AUTO_CROP_UPDATE_MEDIA_BOX: u32 = 1;
+pub const AUTO_CROP_UNIFORM_BOX: u32 = 2;
+
+pub const BOOKLET_DRAW_FOLD_LINE: u32 = 1;
+pub const BOOKLET_RTL_BINDING: u32 = 2;
+
+fn is_painted_draw_op(kind: dl.DrawOpKind) -> bool {
+    return match kind {
+        dl.DrawOpKind.FillPath => true,
+        dl.DrawOpKind.StrokePath => true,
+        dl.DrawOpKind.DrawImage => true,
+        dl.DrawOpKind.DrawTextRun => true,
+        dl.DrawOpKind.DrawShading => true,
+        dl.DrawOpKind.PushClip => false,
+        dl.DrawOpKind.PopClip => false,
+        dl.DrawOpKind.PushGroup => false,
+        dl.DrawOpKind.PopGroup => false,
+        dl.DrawOpKind.PushSMask => false,
+        dl.DrawOpKind.EndSMaskContent => false,
+        dl.DrawOpKind.PopSMask => false,
+    };
+}
+
+fn union_rect_opt(a: Option<ops.Rect>, b: Option<ops.Rect>) -> Option<ops.Rect> {
+    return match a {
+        Option.None => b,
+        Option.Some(ra) => match b {
+            Option.None => Option.Some(ra),
+            Option.Some(rb) => Option.Some(
+                ops.Rect.{
+                    llx: ra.llx.min(rb.llx),
+                    lly: ra.lly.min(rb.lly),
+                    urx: ra.urx.max(rb.urx),
+                    ury: ra.ury.max(rb.ury),
+                },
+            ),
+        },
+    };
+}
+
+fn page_user_unit(copied: &ops.CopiedPdf, page_id: idx.Id<types.ObjSlot>) -> f64 {
+    match copied.store.dict_get(page_id, "UserUnit") {
+        Option.Some(uu_raw) => {
+            match copied_as_f64(&copied.store, copied.objs.as_slice(), uu_raw) {
+                Option.Some(v) => {
+                    if v.is_finite() && v > 0.0 && v != 1.0 {
+                        return v;
+                    }
+                }
+                Option.None => {}
+            }
+        }
+        Option.None => {}
+    }
+    return 1.0;
+}
+
+fn compute_page_painted_bbox(
+    src_doc: &mut doc.PdfDocument,
+    page_idx: usize,
+    user_unit: f64,
+) -> Result<Option<ops.Rect>, error.PdfError> {
+    let list = eval.build_page_display_list(src_doc, page_idx)?;
+    let mut out: Option<ops.Rect> = Option.None;
+    for it_ref in &list.items {
+        let it = *it_ref;
+        if !is_painted_draw_op(it.kind) || !it.bbox.is_valid() {
+            continue;
+        }
+        let bx0 = it.bbox.min_x as f64;
+        let by0 = it.bbox.min_y as f64;
+        let bx1 = it.bbox.max_x as f64;
+        let by1 = it.bbox.max_y as f64;
+        if !bx0.is_finite() || !by0.is_finite() || !bx1.is_finite() || !by1.is_finite() {
+            continue;
+        }
+        let item_r = ops.Rect.{
+            llx: bx0 / user_unit,
+            lly: by0 / user_unit,
+            urx: bx1 / user_unit,
+            ury: by1 / user_unit,
+        };
+        out = union_rect_opt(out, Option.Some(item_r));
+    }
+    return Result.Ok(out);
+}
+
+pub fn auto_crop_pages_maybe_pw(
+    pdf_bytes: &[u8],
+    password: Option<&[u8]>,
+    page_idx: i32,
+    margin_pt: f64,
+    flags: u32,
+) -> Result<vec.Vec<u8>, error.PdfError> {
+    let mut src_doc = doc.open_maybe_with_password(vec.Vec.from_slice(pdf_bytes), password)?;
+    let mut copied = ops.copy_all_pages_full_maybe_pw(pdf_bytes, password)?;
+    let page_count = copied.page_ids.len();
+
+    let mut start_idx: usize = 0;
+    let mut end_idx: usize = page_count;
+    if page_idx >= 0 {
+        let pi = page_idx as% usize;
+        if pi >= page_count {
+            return Result.Err(error.PdfError.ObjectNotFound);
+        }
+        start_idx = pi;
+        end_idx = pi + 1;
+    }
+
+    let margin = if margin_pt.is_finite() && margin_pt >= 0.0 then margin_pt else 0.0;
+    let uniform = (flags & AUTO_CROP_UNIFORM_BOX) != 0 && page_idx < 0;
+    let update_media = (flags & AUTO_CROP_UPDATE_MEDIA_BOX) != 0;
+
+    let mut page_boxes = vec.Vec::<Option<ops.Rect>>.with_capacity(end_idx - start_idx);
+    let mut uniform_box: Option<ops.Rect> = Option.None;
+
+    for pi in start_idx..end_idx {
+        let page_id = copied.page_ids[pi];
+        let uu = page_user_unit(&copied, page_id);
+        let bbox_opt = compute_page_painted_bbox(&mut src_doc, pi, uu)?;
+        if uniform {
+            uniform_box = union_rect_opt(uniform_box, bbox_opt);
+        }
+        page_boxes.push(bbox_opt);
+    }
+
+    for k in 0..page_boxes.len() {
+        let pi = start_idx + k;
+        let page_id = copied.page_ids[pi];
+        let target_opt = if uniform then uniform_box else page_boxes[k];
+        match target_opt {
+            Option.Some(raw_b) => {
+                let mbox = page_media_box(&copied, page_id);
+                let llx = mbox.llx.max(raw_b.llx - margin);
+                let lly = mbox.lly.max(raw_b.lly - margin);
+                let urx = mbox.urx.min(raw_b.urx + margin);
+                let ury = mbox.ury.min(raw_b.ury + margin);
+                if urx > llx && ury > lly {
+                    let crop_rect = ops.Rect.{ llx: llx, lly: lly, urx: urx, ury: ury };
+                    let cbox_id = ops.make_rect_array(&mut copied.store, crop_rect);
+                    let mbox_id = if update_media
+                        then ops.make_rect_array(&mut copied.store, crop_rect)
+                        else idx.Id::<types.ObjSlot>.none();
+                    match copied.store.get_mut(page_id) {
+                        types.CosObj.Dict(es) => {
+                            types.entries_set(es, "CropBox", cbox_id);
+                            if update_media {
+                                types.entries_set(es, "MediaBox", mbox_id);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            Option.None => {}
+        }
+    }
+
+    return Result.Ok(writer.write_pdf(&copied.store, copied.objs.as_slice(), copied.cat_ref, copied.info_ref));
+}
+
+pub fn auto_crop_pages(
+    pdf_bytes: &[u8],
+    page_idx: i32,
+    margin_pt: f64,
+    flags: u32,
+) -> Result<vec.Vec<u8>, error.PdfError> {
+    return auto_crop_pages_maybe_pw(pdf_bytes, Option.None, page_idx, margin_pt, flags);
+}
+
+fn emit_booklet_cell(
+    store: &mut types.CosStore,
+    cs: &mut vec.Vec<u8>,
+    xo_dict: &mut vec.Vec<types.DictEntry>,
+    xo_name: &str,
+    fx_ref: types.ObjRef,
+    src_box: ops.Rect,
+    cell_x0: f64,
+    cell_y0: f64,
+    cell_x1: f64,
+    cell_y1: f64,
+) {
+    let cell_w = 1.0f64.max(cell_x1 - cell_x0);
+    let cell_h = 1.0f64.max(cell_y1 - cell_y0);
+    let src_w = src_box.urx - src_box.llx;
+    let src_h = src_box.ury - src_box.lly;
+    let safe_w = if src_w > 1.0e-6 then src_w else 1.0;
+    let safe_h = if src_h > 1.0e-6 then src_h else 1.0;
+    let s = (cell_w / safe_w).min(cell_h / safe_h);
+    let fitted_w = src_w * s;
+    let fitted_h = src_h * s;
+    let fitted_x = cell_x0 + (cell_w - fitted_w) * 0.5;
+    let fitted_y = cell_y0 + (cell_h - fitted_h) * 0.5;
+    let tx = fitted_x - src_box.llx * s;
+    let ty = fitted_y - src_box.lly * s;
+
+    types.entries_set(xo_dict, xo_name, store.add_ref(fx_ref));
+    cs.extend_from_slice(mem.str_bytes("q "));
+    push_cs_real(store, cs, s);
+    cs.extend_from_slice(mem.str_bytes(" 0 0 "));
+    push_cs_real(store, cs, s);
+    cs.push(chars.SPACE);
+    push_cs_real(store, cs, tx);
+    cs.push(chars.SPACE);
+    push_cs_real(store, cs, ty);
+    cs.extend_from_slice(mem.str_bytes(" cm /"));
+    cs.extend_from_slice(mem.str_bytes(xo_name));
+    cs.extend_from_slice(mem.str_bytes(" Do Q\n"));
+}
+
+pub fn impose_booklet_maybe_pw(
+    pdf_bytes: &[u8],
+    password: Option<&[u8]>,
+    sheet_w_pt: f64,
+    sheet_h_pt: f64,
+    gutter_pt: f64,
+    flags: u32,
+) -> Result<vec.Vec<u8>, error.PdfError> {
+    let sheet_w = if sheet_w_pt.is_finite() && sheet_w_pt > 0.0 then sheet_w_pt else 792.0;
+    let sheet_h = if sheet_h_pt.is_finite() && sheet_h_pt > 0.0 then sheet_h_pt else 612.0;
+    let gutter = if gutter_pt.is_finite() && gutter_pt >= 0.0 then gutter_pt else 0.0;
+
+    let mut copied = copy_for_imposition(pdf_bytes, password)?;
+    let p = copied.page_ids.len();
+    if p == 0 {
+        return Result.Err(error.PdfError.InvalidSyntax);
+    }
+    let n = ((p + 3) / 4) * 4;
+    let num_sheets = n / 2;
+
+    let src_forms = imposition_page_forms(&mut copied, false)?;
+
+    let cat_id = ops.find_dst_obj_id(copied.objs.as_slice(), copied.cat_ref.num)
+        .ok_or(error.PdfError.ObjectNotFound)?;
+    let pages_ref = copied.store.dict_get_ref(cat_id, "Pages")
+        .ok_or(error.PdfError.ObjectNotFound)?;
+    let pages_id = ops.find_dst_obj_id(copied.objs.as_slice(), pages_ref.num)
+        .ok_or(error.PdfError.ObjectNotFound)?;
+
+    let half_w = sheet_w * 0.5;
+    let rtl = (flags & BOOKLET_RTL_BINDING) != 0;
+    let draw_fold = (flags & BOOKLET_DRAW_FOLD_LINE) != 0;
+    let sheet_box = ops.Rect.{ llx: 0.0, lly: 0.0, urx: sheet_w, ury: sheet_h };
+    let mut new_kids = vec.Vec::<idx.Id<types.ObjSlot>>.with_capacity(num_sheets);
+
+    for s in 0..num_sheets {
+        let even = (s % 2) == 0;
+        let use_high_left = if rtl then !even else even;
+        let left_idx = if use_high_left then (n - 1 - s) else s;
+        let right_idx = if use_high_left then s else (n - 1 - s);
+
+        let mut cs = vec.Vec::<u8>.new();
+        let mut xo_dict = vec.Vec::<types.DictEntry>.new();
+
+        if left_idx < p {
+            let (fx_ref, src_box) = src_forms[left_idx];
+            emit_booklet_cell(
+                &mut copied.store,
+                &mut cs,
+                &mut xo_dict,
+                "ClefBkL",
+                fx_ref,
+                src_box,
+                gutter,
+                gutter,
+                half_w - gutter * 0.5,
+                sheet_h - gutter,
+            );
+        }
+        if right_idx < p {
+            let (fx_ref, src_box) = src_forms[right_idx];
+            emit_booklet_cell(
+                &mut copied.store,
+                &mut cs,
+                &mut xo_dict,
+                "ClefBkR",
+                fx_ref,
+                src_box,
+                half_w + gutter * 0.5,
+                gutter,
+                sheet_w - gutter,
+                sheet_h - gutter,
+            );
+        }
+
+        if draw_fold {
+            cs.extend_from_slice(mem.str_bytes("q 0.5 w 0.7 0.7 0.7 RG [4 4] 0 d "));
+            push_cs_real(&mut copied.store, &mut cs, half_w);
+            cs.extend_from_slice(mem.str_bytes(" 0 m "));
+            push_cs_real(&mut copied.store, &mut cs, half_w);
+            cs.push(chars.SPACE);
+            push_cs_real(&mut copied.store, &mut cs, sheet_h);
+            cs.extend_from_slice(mem.str_bytes(" l S Q\n"));
+        }
+
+        let cs_ref = create_compressed_stream_obj(
+            &mut copied.store,
+            &mut copied.objs,
+            &mut copied.next_obj_num,
+            cs.as_slice(),
+        );
+        let mut res_dict = vec.Vec::<types.DictEntry>.new();
+        types.entries_set(&mut res_dict, "XObject", copied.store.add_dict(xo_dict));
+
+        let mut sheet_dict = vec.Vec::<types.DictEntry>.new();
+        types.entries_set(&mut sheet_dict, "Type", copied.store.add_name("Page"));
+        types.entries_set(&mut sheet_dict, "Parent", copied.store.add_ref(pages_ref));
+        types.entries_set(&mut sheet_dict, "MediaBox", ops.make_rect_array(&mut copied.store, sheet_box));
+        types.entries_set(&mut sheet_dict, "CropBox", ops.make_rect_array(&mut copied.store, sheet_box));
+        types.entries_set(&mut sheet_dict, "Resources", copied.store.add_dict(res_dict));
+        types.entries_set(&mut sheet_dict, "Contents", copied.store.add_ref(cs_ref));
+
+        let sheet_ref = writer.alloc_indirect(
+            &mut copied.objs,
+            &mut copied.next_obj_num,
+            copied.store.add_dict(sheet_dict),
+        );
+        new_kids.push(copied.store.add_ref(sheet_ref));
+    }
+
+    let kids_arr_id = copied.store.add_array(new_kids);
+    let count_id = copied.store.add_int(num_sheets as% i64);
+    match copied.store.get_mut(pages_id) {
+        types.CosObj.Dict(es) => {
+            types.entries_set(es, "Kids", kids_arr_id);
+            types.entries_set(es, "Count", count_id);
+        }
+        _ => { return Result.Err(error.PdfError.InvalidSyntax); }
+    }
+
+    drop_old_page_links(&mut copied);
+    prune_unreachable(&mut copied);
+    return Result.Ok(writer.write_pdf(&copied.store, copied.objs.as_slice(), copied.cat_ref, copied.info_ref));
+}
+
+pub fn impose_booklet(
+    pdf_bytes: &[u8],
+    sheet_w_pt: f64,
+    sheet_h_pt: f64,
+    gutter_pt: f64,
+    flags: u32,
+) -> Result<vec.Vec<u8>, error.PdfError> {
+    return impose_booklet_maybe_pw(pdf_bytes, Option.None, sheet_w_pt, sheet_h_pt, gutter_pt, flags);
+}
+
+test fn transform_auto_crop_pages_modes_and_encrypted() {
+    let mut db = builder.DocumentBuilder.new();
+    db.set_title("AutoCropTest");
+    // Page 0: small red rect at (100, 200, 140, 250) + non-painted clip-only op
+    let p0 = db.add_page(
+        400.0,
+        500.0,
+        mem.str_bytes("q 0 0 400 500 re W n Q\n1 0 0 rg 100 200 40 50 re f\n"),
+    );
+    // Page 1: blue rect at (50, 50, 200, 300)
+    let _ = db.add_page(400.0, 500.0, mem.str_bytes("0 0 1 rg 50 50 150 250 re f\n"));
+    // Page 2: completely empty page
+    let _ = db.add_page(400.0, 500.0, mem.str_bytes("q 10 10 20 20 re W n Q\n"));
+    db.add_outline("P0", p0);
+    db.add_annotation(annot.link_uri(p0, ops.Rect.{ llx: 100.0, lly: 200.0, urx: 140.0, ury: 250.0 }, "https://example.com"));
+    db.add_form_field(form.text_field("ac_f", 1, ops.Rect.{ llx: 60.0, lly: 60.0, urx: 150.0, ury: 80.0 }, "Val"));
+    let base_raw = db.build();
+    let pl_ranges: [labels.PageLabelRange; 1] = [
+        labels.PageLabelRange.{
+            start_page: 0,
+            style: labels.PageLabelStyle.Decimal,
+            prefix: string.String.from_str("AC-"),
+            start_num: 1,
+        },
+    ];
+    let base = labels.set_page_labels(base_raw.as_slice(), &pl_ranges).unwrap();
+
+    // 1. Single page (page 0) with 10pt margin, CropBox only
+    let ac0 = auto_crop_pages(base.as_slice(), 0, 10.0, 0).unwrap();
+    let dl0 = eval.build_display_list_from_bytes(ac0.as_slice(), 0).unwrap();
+    let dl1 = eval.build_display_list_from_bytes(ac0.as_slice(), 1).unwrap();
+    debug.assert(((dl0.crop_box.min_x as f64) - 90.0).abs() < 0.5 && ((dl0.crop_box.max_x as f64) - 150.0).abs() < 0.5, "page 0 crop x");
+    debug.assert(((dl0.crop_box.min_y as f64) - 190.0).abs() < 0.5 && ((dl0.crop_box.max_y as f64) - 260.0).abs() < 0.5, "page 0 crop y");
+    debug.assert(((dl0.media_box.max_x as f64) - 400.0).abs() < 0.5, "page 0 MediaBox preserved");
+    debug.assert(((dl1.crop_box.max_x as f64) - 400.0).abs() < 0.5, "page 1 untouched");
+
+    // Preserves /Info, /Outlines, /Annots, /AcroForm, /PageLabels
+    debug.assert(ops.read_metadata(ac0.as_slice()).unwrap().title.as_str().eq("AutoCropTest"), "auto_crop preserves /Info");
+    debug.assert(ops.read_outlines(ac0.as_slice()).unwrap().len() == 1, "auto_crop preserves /Outlines");
+    debug.assert(annot.read_annotations(ac0.as_slice()).unwrap().len() == 1, "auto_crop preserves /Annots");
+    debug.assert(form.read_form_fields(ac0.as_slice()).unwrap().len() == 1, "auto_crop preserves /AcroForm");
+    debug.assert(labels.read_page_labels(ac0.as_slice()).unwrap().len() == 1, "auto_crop preserves /PageLabels");
+
+    // 2. Per-page all pages (page_idx = -1, margin = 5): empty page 2 remains 400x500
+    let ac_all = auto_crop_pages(base.as_slice(), -1, 5.0, 0).unwrap();
+    let dl_p2 = eval.build_display_list_from_bytes(ac_all.as_slice(), 2).unwrap();
+    debug.assert(((dl_p2.crop_box.max_x as f64) - 400.0).abs() < 0.5 && ((dl_p2.crop_box.max_y as f64) - 500.0).abs() < 0.5, "empty page untouched");
+
+    // 3. Uniform all-page + update MediaBox on encrypted PDF
+    let pw = mem.str_bytes("ac-pw");
+    let enc = encrypt.encrypt_pdf(base.as_slice(), pw, pw, -4, true).unwrap();
+    let ac_uni = auto_crop_pages_maybe_pw(
+        enc.as_slice(),
+        Option.Some(pw),
+        -1,
+        10.0,
+        AUTO_CROP_UPDATE_MEDIA_BOX | AUTO_CROP_UNIFORM_BOX,
+    ).unwrap();
+    // Union of p0 [100..140, 200..250] and p1 [50..200, 50..300] is [50..200, 50..300], +10pt -> [40..210, 40..310]
+    for pi in 0..3usize {
+        let dlu = eval.build_display_list_from_bytes(ac_uni.as_slice(), pi).unwrap();
+        debug.assert(((dlu.media_box.min_x as f64) - 40.0).abs() < 0.5 && ((dlu.media_box.max_x as f64) - 210.0).abs() < 0.5, "uniform MediaBox x");
+        debug.assert(((dlu.crop_box.min_y as f64) - 40.0).abs() < 0.5 && ((dlu.crop_box.max_y as f64) - 310.0).abs() < 0.5, "uniform CropBox y");
+    }
+
+    // 4. OOB page_idx rejected
+    debug.assert(auto_crop_pages(base.as_slice(), 9, 0.0, 0).is_err(), "OOB page_idx rejected");
+}
+
+test fn transform_impose_booklet_ltr_rtl_and_fold_line() {
+    let mut db = builder.DocumentBuilder.new();
+    db.set_title("BookletTest");
+    for i in 1..6usize {
+        let cs = f"BT /F1 18 Tf 72 500 Td (Page {i}) Tj ET\n";
+        let _ = db.add_page(396.0, 612.0, cs.as_bytes());
+    }
+    let pdf5 = db.build();
+
+    // 5 pages padded to 8 -> 4 landscape sheets (792x612), LTR + fold line
+    let bk_ltr = impose_booklet(pdf5.as_slice(), 792.0, 612.0, 12.0, BOOKLET_DRAW_FOLD_LINE).unwrap();
+    let mut d_ltr = doc.open(vec.Vec.from_slice(bk_ltr.as_slice())).unwrap();
+    debug.assert(d_ltr.page_count().unwrap() == 4, "5-page booklet -> 4 sheets");
+    debug.assert(ops.read_metadata(bk_ltr.as_slice()).unwrap().title.as_str().eq("BookletTest"), "booklet preserves /Info");
+
+    // Sheet 0 (s=0, even): left=7 (blank), right=0 ("Page 1")
+    let dl_s0 = eval.build_display_list_from_bytes(bk_ltr.as_slice(), 0).unwrap();
+    debug.assert(((dl_s0.media_box.max_x as f64) - 792.0).abs() < 0.5 && ((dl_s0.media_box.max_y as f64) - 612.0).abs() < 0.5, "booklet sheet 792x612");
+    debug.assert(dl_s0.text_runs.len() == 1, "sheet 0 has only Page 1");
+    debug.assert(dl_s0.text_runs[0].bbox.min_x > 396.0, "LTR sheet 0 Page 1 on right half");
+    // Verify fold line stroke at x = 396.0 exists
+    let mut has_fold_stroke = false;
+    for item in &dl_s0.items {
+        match item.kind {
+            dl.DrawOpKind.StrokePath => {
+                if ((item.bbox.min_x as f64) - 396.0).abs() < 2.0 {
+                    has_fold_stroke = true;
+                }
+            }
+            _ => {}
+        }
+    }
+    debug.assert(has_fold_stroke, "fold line stroked at x=396");
+
+    // Sheet 1 (s=1, odd): left=1 ("Page 2"), right=6 (blank)
+    let dl_s1 = eval.build_display_list_from_bytes(bk_ltr.as_slice(), 1).unwrap();
+    debug.assert(dl_s1.text_runs.len() == 1 && dl_s1.text_runs[0].bbox.max_x < 396.0, "LTR sheet 1 Page 2 on left half");
+
+    // Sheet 3 (s=3, odd): left=3 ("Page 4"), right=4 ("Page 5")
+    let dl_s3 = eval.build_display_list_from_bytes(bk_ltr.as_slice(), 3).unwrap();
+    debug.assert(dl_s3.text_runs.len() == 2, "LTR sheet 3 has Page 4 and Page 5");
+    debug.assert(dl_s3.text_runs[0].bbox.max_x < 396.0 && dl_s3.text_runs[1].bbox.min_x > 396.0, "LTR sheet 3 Page 4 left, Page 5 right");
+
+    // RTL binding without fold line: sheet 0 has left=0 ("Page 1"), right=7 (blank)
+    let bk_rtl = impose_booklet(pdf5.as_slice(), 0.0, 0.0, 0.0, BOOKLET_RTL_BINDING).unwrap();
+    let dl_rtl0 = eval.build_display_list_from_bytes(bk_rtl.as_slice(), 0).unwrap();
+    debug.assert(dl_rtl0.text_runs.len() == 1 && dl_rtl0.text_runs[0].bbox.max_x < 396.0, "RTL sheet 0 Page 1 on left half");
+    let dl_rtl3 = eval.build_display_list_from_bytes(bk_rtl.as_slice(), 3).unwrap();
+    debug.assert(dl_rtl3.text_runs.len() == 2, "RTL sheet 3 has Page 5 and Page 4");
+    debug.assert(dl_rtl3.text_runs[0].bbox.max_x < 396.0 && dl_rtl3.text_runs[1].bbox.min_x > 396.0, "RTL sheet 3 Page 5 left, Page 4 right");
+}
+
+/// Booklet / N-Up / poster input: 4 portrait pages, page 2 turned 90° (`/Rotate`), an Ink
+/// annotation on page 1, a filled text field on page 3, a bookmark to page 3, and on page 4 a
+/// FreeText comment without the `Print` flag (shown on screen, not printed).
+fn imposition_fixture() -> vec.Vec<u8> {
+    let mut db = builder.DocumentBuilder.new();
+    let p0 = db.add_page(396.0, 612.0, mem.str_bytes("BT /F1 18 Tf 72 500 Td (Page 1) Tj ET\n"));
+    let _ = db.add_page(396.0, 612.0, mem.str_bytes("BT /F1 18 Tf 72 500 Td (Turned) Tj ET\n"));
+    let p2 = db.add_page(396.0, 612.0, mem.str_bytes("BT /F1 18 Tf 72 500 Td (Page 3) Tj ET\n"));
+    let _ = db.add_page(396.0, 612.0, mem.str_bytes("BT /F1 18 Tf 72 500 Td (Page 4) Tj ET\n"));
+    let mut stroke = vec.Vec::<(f64, f64)>.new();
+    stroke.push((40.0, 100.0));
+    stroke.push((200.0, 100.0));
+    let mut strokes = vec.Vec::<vec.Vec<(f64, f64)>>.new();
+    strokes.push(stroke);
+    db.add_annotation(annot.ink(p0, strokes, (0.0, 0.0, 1.0), 4.0));
+    db.add_form_field(form.text_field("user", p2, ops.Rect.{ llx: 40.0, lly: 200.0, urx: 300.0, ury: 230.0 }, "Alice"));
+    db.add_outline("Chapter", p2);
+    db.add_annotation(annot.free_text(3, ops.Rect.{ llx: 40.0, lly: 300.0, urx: 300.0, ury: 340.0 }, "Screen only note"));
+    let pdf = db.build();
+    let turned = ops.rotate_pages(pdf.as_slice(), &[1usize], 90).unwrap();
+    return clear_free_text_print_flag(turned.as_slice());
+}
+
+/// `pdf` with every FreeText annotation's `/F` set to 0: no `Print` flag.
+fn clear_free_text_print_flag(pdf: &[u8]) -> vec.Vec<u8> {
+    let mut copied = ops.copy_all_pages_catalog_maybe_pw(pdf, Option.None, ops.KEEP_CATALOG_ALL).unwrap();
+    let mut targets = vec.Vec::<idx.Id<types.ObjSlot>>.new();
+    for page_id in &copied.page_ids {
+        let Option.Some(annots_raw) = copied.store.dict_get(*page_id, "Annots") else {
+            continue;
+        };
+        let Option.Some(annots_id) = ops.resolve_dst_obj_id(&copied.store, copied.objs.as_slice(), annots_raw) else {
+            continue;
+        };
+        let mut items = vec.Vec::<idx.Id<types.ObjSlot>>.new();
+        match copied.store.get(annots_id) {
+            types.CosObj.Array(arr) => { items.extend_from_slice(arr.as_slice()); }
+            _ => {}
+        }
+        for item in &items {
+            let Option.Some(a_id) = ops.resolve_dst_obj_id(&copied.store, copied.objs.as_slice(), *item) else {
+                continue;
+            };
+            if copied.store.dict_get_name(a_id, "Subtype").unwrap_or("").eq("FreeText") {
+                targets.push(a_id);
+            }
+        }
+    }
+    for a_id in &targets {
+        let zero = copied.store.add_int(0);
+        match copied.store.get_mut(*a_id) {
+            types.CosObj.Dict(es) => { types.entries_set(es, "F", zero); }
+            _ => {}
+        }
+    }
+    return writer.write_pdf(&copied.store, copied.objs.as_slice(), copied.cat_ref, copied.info_ref);
+}
+
+/// Text runs of every page of `pdf`: (page, text, ctm.a, ctm.b), and whether each page has a stroke.
+fn imposition_runs(pdf: &[u8]) -> (vec.Vec<(usize, string.String, f64, f64)>, vec.Vec<bool>) {
+    let n = doc.open(vec.Vec.from_slice(pdf)).unwrap().page_count().unwrap();
+    let mut runs = vec.Vec::<(usize, string.String, f64, f64)>.new();
+    let mut strokes = vec.Vec::<bool>.new();
+    for i in 0..n {
+        let list = eval.build_display_list_from_bytes(pdf, i).unwrap();
+        for r in &list.text_runs {
+            runs.push((i, string.String.from_str(r.text.as_str()), r.ctm.a as f64, r.ctm.b as f64));
+        }
+        let mut has_stroke = false;
+        for item in &list.items {
+            match item.kind {
+                dl.DrawOpKind.StrokePath => { has_stroke = true; }
+                _ => {}
+            }
+        }
+        strokes.push(has_stroke);
+    }
+    return (runs, strokes);
+}
+
+fn imposition_bytes_have(hay: &[u8], needle: &str) -> bool {
+    let pat = mem.str_bytes(needle);
+    if pat.len() == 0 || hay.len() < pat.len() {
+        return false;
+    }
+    for i in 0..(hay.len() - pat.len() + 1) {
+        if hay[i..(i + pat.len())].eq(pat) {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn imposition_find_run(runs: &[(usize, string.String, f64, f64)], needle: &str) -> Option<(usize, f64, f64)> {
+    for r in runs {
+        if r.1.as_str().contains(needle) {
+            return Option.Some((r.0, r.2, r.3));
+        }
+    }
+    return Option.None;
+}
+
+test fn transform_imposition_keeps_page_rotation_and_flattens_annotations() {
+    let src = imposition_fixture();
+    // The fixture's comment is shown on screen, and Flatten (for the screen) keeps it.
+    let (src_runs, _) = imposition_runs(src.as_slice());
+    debug.assert(imposition_find_run(src_runs.as_slice(), "Screen only").is_some(), "fixture shows the unprinted comment");
+    let flat_screen = flatten_annotations(src.as_slice(), Option.None).unwrap();
+    let (flat_runs, _) = imposition_runs(flat_screen.as_slice());
+    debug.assert(imposition_find_run(flat_runs.as_slice(), "Screen only").is_some(), "Flatten keeps a comment shown on screen");
+    let booklet = impose_booklet(src.as_slice(), 792.0, 612.0, 12.0, 0).unwrap();
+    let nup = impose_nup(src.as_slice(), 2, 1, 792.0, 612.0, 12.0, false).unwrap();
+    let poster = poster_tile_pages(src.as_slice(), 1, 1, 0.0, false).unwrap();
+    let outs = [booklet.as_slice(), nup.as_slice(), poster.as_slice()];
+    let names = ["booklet", "n-up", "poster"];
+    for k in 0..3usize {
+        let out = outs[k];
+        let what = names[k];
+        let (runs, strokes) = imposition_runs(out);
+        // The turned page reads top to bottom, as it is shown: its text runs down the sheet.
+        let Option.Some((_, ta, tb)) = imposition_find_run(runs.as_slice(), "Turned") else {
+            debug.assert(false, f"{what}: turned page text drawn");
+            return;
+        };
+        debug.assert(ta.abs() < 0.01 && tb < -0.1, f"{what}: /Rotate 90 page drawn turned (ctm a={ta} b={tb})");
+        // The other pages stay upright.
+        let Option.Some((_, pa, pb)) = imposition_find_run(runs.as_slice(), "Page 3") else {
+            debug.assert(false, f"{what}: page 3 drawn");
+            return;
+        };
+        debug.assert(pa > 0.1 && pb.abs() < 0.01, f"{what}: upright page stays upright");
+        // The filled field's value and the Ink stroke are drawn into the sheets.
+        debug.assert(imposition_find_run(runs.as_slice(), "Alice").is_some(), f"{what}: filled form value drawn");
+        let Option.Some((p1_sheet, _, _)) = imposition_find_run(runs.as_slice(), "Page 1") else {
+            debug.assert(false, f"{what}: page 1 drawn");
+            return;
+        };
+        debug.assert(strokes[p1_sheet], f"{what}: Ink annotation drawn on the sheet with page 1");
+        // A comment not marked to print is left off the sheets, as a printer leaves it off.
+        debug.assert(imposition_find_run(runs.as_slice(), "Page 4").is_some(), f"{what}: page 4 drawn");
+        debug.assert(imposition_find_run(runs.as_slice(), "Screen only").is_none(), f"{what}: comment without Print flag not drawn");
+        // Nothing is left pointing at the old pages.
+        debug.assert(annot.read_annotations(out).unwrap().is_empty(), f"{what}: no annotations left");
+        debug.assert(form.read_form_fields(out).unwrap().is_empty(), f"{what}: no form fields left");
+        debug.assert(ops.read_outlines(out).unwrap().is_empty(), f"{what}: no bookmarks to removed pages");
+        // ...and the old pages, their annotations and bookmarks are not written into the file.
+        debug.assert(!imposition_bytes_have(out, "/Annots") && !imposition_bytes_have(out, "/Outlines"), f"{what}: old pages pruned");
+    }
+    // Booklet order is unchanged: sheet 0 holds pages 4 | 1, sheet 1 holds turned page 2 | page 3.
+    let (bruns, _) = imposition_runs(booklet.as_slice());
+    debug.assert(imposition_find_run(bruns.as_slice(), "Page 4").unwrap().0 == 0 && imposition_find_run(bruns.as_slice(), "Page 1").unwrap().0 == 0, "booklet sheet 0: pages 4 and 1");
+    debug.assert(imposition_find_run(bruns.as_slice(), "Turned").unwrap().0 == 1 && imposition_find_run(bruns.as_slice(), "Page 3").unwrap().0 == 1, "booklet sheet 1: pages 2 and 3");
+    // A password-protected document is flattened and turned the same way.
+    let pw = mem.str_bytes("bk-pw");
+    let enc = encrypt.encrypt_pdf(src.as_slice(), pw, pw, -4, true).unwrap();
+    let bk_enc = impose_booklet_maybe_pw(enc.as_slice(), Option.Some(pw), 792.0, 612.0, 12.0, 0).unwrap();
+    let (eruns, _) = imposition_runs(bk_enc.as_slice());
+    debug.assert(imposition_find_run(eruns.as_slice(), "Alice").is_some(), "encrypted booklet: filled form value drawn");
+    debug.assert(imposition_find_run(eruns.as_slice(), "Turned").unwrap().2 < -0.1, "encrypted booklet: turned page drawn turned");
+    // A poster tile of the turned page has the turned page's shape.
+    let tile1 = eval.build_display_list_from_bytes(poster.as_slice(), 1).unwrap();
+    debug.assert(((tile1.media_box.max_x as f64) - 612.0).abs() < 0.5 && ((tile1.media_box.max_y as f64) - 396.0).abs() < 0.5, "poster tile of a /Rotate 90 page is landscape");
+}
+
+test fn transform_imposition_rotation_matrices() {
+    let b = ops.Rect.{ llx: 10.0, lly: 20.0, urx: 110.0, ury: 220.0 };
+    for rot in [90i64, 180, 270] {
+        let (m, shown) = page_rotation_matrix(b, rot);
+        // The page box lands exactly on the shown box.
+        let r = transform_rect_bounds(m, b);
+        debug.assert(r.llx.abs() < 1.0e-9 && r.lly.abs() < 1.0e-9 && (r.urx - shown.urx).abs() < 1.0e-9 && (r.ury - shown.ury).abs() < 1.0e-9, f"rot {rot}: box maps onto 0,0..w,h");
+    }
+    // Clockwise: under /Rotate 90 the page's top-left corner is shown top-right.
+    let (m90, s90) = page_rotation_matrix(b, 90);
+    let x = m90[0] * b.llx + m90[2] * b.ury + m90[4];
+    let y = m90[1] * b.llx + m90[3] * b.ury + m90[5];
+    debug.assert((x - s90.urx).abs() < 1.0e-9 && (y - s90.ury).abs() < 1.0e-9, "rot 90 is clockwise");
+    let (m270, _) = page_rotation_matrix(b, 270);
+    let x2 = m270[0] * b.llx + m270[2] * b.ury + m270[4];
+    let y2 = m270[1] * b.llx + m270[3] * b.ury + m270[5];
+    debug.assert(x2.abs() < 1.0e-9 && y2.abs() < 1.0e-9, "rot 270: top-left shown bottom-left");
+}

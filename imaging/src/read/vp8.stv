@@ -1,0 +1,980 @@
+// Lossy WebP: one key frame of VP8 (RFC 6386). Rounding and the handling of odd files are those of libwebp, which Skia uses.
+
+import image;
+import read.vp8_tables as tables;
+import std.endian;
+import std.vec;
+
+pub struct Head {
+    pub width: usize,
+    pub height: usize,
+    // Length of the first partition.
+    first: usize,
+}
+
+pub const HEADER: usize = 10;
+
+// `size`: length of the chunk, of which not all may be there.
+pub fn read_head(data: &[u8], size: usize) -> Option<Head> {
+    if data.len() < HEADER || !image.has(data, 3, &[0x9Du8, 0x01, 0x2A]) {
+        return Option.None;
+    }
+    let v = image.le24(data, 0);
+    let h = Head.{ width: image.le16(data, 6) & 0x3FFF, height: image.le16(data, 8) & 0x3FFF, first: v >> 5 };
+    // A key frame, a known profile, and meant to be shown.
+    if (v & 1) != 0 || ((v >> 1) & 7) > 3 || (v & 16) == 0 || h.first >= size || h.width == 0 || h.height == 0 {
+        return Option.None;
+    }
+    return Option.Some(h);
+}
+
+// ---- Arithmetic decoder ----
+
+struct Bits {
+    at: usize,
+    end: usize,
+    value: u64,
+    // The range minus 1, and how many bits of `value` are left beside the 8 that are compared.
+    range: u32,
+    left: i32,
+    // Read behind the end.
+    cut: bool,
+}
+
+impl Copy for Bits {}
+
+impl Bits {
+    fn new(at: usize, end: usize) -> Bits {
+        return Bits.{ at: at, end: end, value: 0, range: 254, left: -8, cut: false };
+    }
+
+    // A first byte of 255 makes `value` too large for good. It then loses its upper bits here as in libwebp, so that such
+    // damaged data gives the same pixels.
+    fn load(&mut self, data: &[u8]) {
+        if self.end - self.at >= 8 {
+            self.value = (self.value << 56) | (endian.load_u64_be(data, self.at) >> 8);
+            self.at += 7;
+            self.left += 56;
+        } else if self.at < self.end {
+            self.value = (self.value << 8) | (data[self.at] as u64);
+            self.at += 1;
+            self.left += 8;
+        } else {
+            self.cut = true;
+            self.value = self.value << 8;
+            self.left += 8;
+        }
+    }
+
+    fn bit(&mut self, data: &[u8], probability: u8) -> bool {
+        if self.left < 0 {
+            self.load(data);
+        }
+        let split = (self.range * (probability as u32)) >> 8;
+        let at = self.left as% u64;
+        let set = ((self.value >>% at) as% u32) > split;
+        let mut range = split + 1;
+        if set {
+            self.value -= ((split + 1) as u64) <<% at;
+            range = self.range - split;
+        }
+        let shift = range.clz() - 24;
+        self.range = (range <<% shift) - 1;
+        self.left -= shift as% i32;
+        return set;
+    }
+
+    // A sign with even chances. The same as `bit` unless `value` is too large.
+    fn sign(&mut self, data: &[u8]) -> bool {
+        if self.left < 0 {
+            self.load(data);
+        }
+        let split = self.range >> 1;
+        let at = self.left as% u64;
+        let set = ((split -% ((self.value >>% at) as% u32)) as% i32) < 0;
+        self.left -= 1;
+        if set {
+            self.value -= ((split + 1) as u64) <<% at;
+            self.range -= 1;
+        }
+        self.range = self.range | 1;
+        return set;
+    }
+
+    fn take(&mut self, data: &[u8], n: usize) -> i32 {
+        let mut v: i32 = 0;
+        for _i in 0..n {
+            v = v * 2 + (if self.bit(data, 128) then 1 else 0);
+        }
+        return v;
+    }
+
+    fn flag(&mut self, data: &[u8]) -> bool {
+        return self.bit(data, 128);
+    }
+
+    fn signed(&mut self, data: &[u8], n: usize) -> i32 {
+        let v = self.take(data, n);
+        return if self.flag(data) then -v else v;
+    }
+
+    // 0 unless a flag says that a number follows.
+    fn optional(&mut self, data: &[u8], n: usize) -> i32 {
+        return if self.flag(data) then self.signed(data, n) else 0;
+    }
+}
+
+// ---- Frame header ----
+
+// DC and AC factors.
+type Steps = [i32; 2];
+
+struct Segment {
+    y: Steps,
+    y2: Steps,
+    uv: Steps,
+    // Strength of the filter, for blocks predicted whole and in parts.
+    filter: [Filter; 2],
+}
+
+impl Copy for Segment {}
+
+struct Filter {
+    // 0: no filter.
+    limit: i32,
+    inner_limit: i32,
+    threshold: i32,
+}
+
+impl Copy for Filter {}
+
+struct Frame {
+    segments: [Segment; 4],
+    has_map: bool,
+    map: [u8; 3],
+    simple: bool,
+    filtered: bool,
+    probabilities: [[[[u8; 11]; 3]; 8]; 4],
+    // Probability that a macroblock has coefficients, when can_skip.
+    can_skip: bool,
+    skip: u8,
+    parts: [Bits; 8],
+    count: usize,
+}
+
+fn step(table: &[u16; 128], index: i32, top: i32) -> i32 {
+    return table[index.max(0).min(top) as% usize] as i32;
+}
+
+fn read_frame(b: &mut Bits, data: &[u8], parts: usize) -> Option<Frame> {
+    let no = Filter.{ limit: 0, inner_limit: 0, threshold: 0 };
+    let mut f = Frame.{
+        segments: [Segment.{ y: [0; 2], y2: [0; 2], uv: [0; 2], filter: [no; 2] }; 4],
+        has_map: false,
+        map: [255; 3],
+        simple: false,
+        filtered: false,
+        probabilities: tables.DEFAULTS,
+        can_skip: false,
+        skip: 0,
+        parts: [Bits.new(0, 0); 8],
+        count: 1,
+    };
+    // Color space and clamping make no difference.
+    let _ = b.take(data, 2);
+    let mut quant: [i32; 4] = [0; 4];
+    let mut level: [i32; 4] = [0; 4];
+    let segmented = b.flag(data);
+    let mut absolute = true;
+    if segmented {
+        f.has_map = b.flag(data);
+        if b.flag(data) {
+            absolute = b.flag(data);
+            for i in 0..4usize {
+                quant[i] = b.optional(data, 7);
+            }
+            for i in 0..4usize {
+                level[i] = b.optional(data, 6);
+            }
+        }
+        if f.has_map {
+            for i in 0..3usize {
+                if b.flag(data) {
+                    f.map[i] = b.take(data, 8) as% u8;
+                }
+            }
+        }
+    }
+    f.simple = b.flag(data);
+    let base = b.take(data, 6);
+    let sharpness = b.take(data, 3);
+    f.filtered = base != 0;
+    // Changes of the level for intra frames, and for blocks predicted in parts.
+    let mut intra: i32 = 0;
+    let mut split: i32 = 0;
+    if b.flag(data) {
+        if b.flag(data) {
+            for i in 0..8usize {
+                let v = b.optional(data, 6);
+                if i == 0 {
+                    intra = v;
+                } else if i == 4 {
+                    split = v;
+                }
+            }
+        }
+    }
+    f.count = 1 << (b.take(data, 2) as% usize);
+    if !find_parts(&mut f, data, parts) {
+        return Option.None;
+    }
+
+    let q = b.take(data, 7);
+    let mut change: [i32; 5] = [0; 5];
+    for i in 0..5usize {
+        change[i] = b.optional(data, 4);
+    }
+    for i in 0..4usize {
+        let s = &mut f.segments[i];
+        let v = if !segmented then q else if absolute then quant[i] else q + quant[i];
+        s.y = [step(&tables.DC_STEPS, v + change[0], 127), step(&tables.AC_STEPS, v, 127)];
+        s.y2 = [step(&tables.DC_STEPS, v + change[1], 127) * 2, (step(&tables.AC_STEPS, v + change[2], 127) * 155 / 100).max(8)];
+        s.uv = [step(&tables.DC_STEPS, v + change[3], 117), step(&tables.AC_STEPS, v + change[4], 127)];
+        let l = (if !segmented then base else if absolute then level[i] else base + level[i]) + intra;
+        s.filter = [filter(l, sharpness), filter(l + split, sharpness)];
+    }
+    // Whether the probabilities are kept for the next frame.
+    let _ = b.take(data, 1);
+    for i in 0..4usize {
+        for j in 0..8usize {
+            for k in 0..3usize {
+                for n in 0..11usize {
+                    if b.bit(data, tables.UPDATES[i][j][k][n]) {
+                        f.probabilities[i][j][k][n] = b.take(data, 8) as% u8;
+                    }
+                }
+            }
+        }
+    }
+    f.can_skip = b.flag(data);
+    if f.can_skip {
+        f.skip = b.take(data, 8) as% u8;
+    }
+    return if b.cut then Option.None else Option.Some(f);
+}
+
+fn filter(level: i32, sharpness: i32) -> Filter {
+    let l = level.max(0).min(63);
+    if l == 0 {
+        return Filter.{ limit: 0, inner_limit: 0, threshold: 0 };
+    }
+    let mut inner = l;
+    if sharpness > 0 {
+        inner = (if sharpness > 4 then l >> 2 else l >> 1).min(9 - sharpness);
+    }
+    inner = inner.max(1);
+    return Filter.{ limit: l * 2 + inner, inner_limit: inner, threshold: if l >= 40 then 2 else if l >= 15 then 1 else 0 };
+}
+
+// The partitions with the coefficients; their sizes stand in front.
+fn find_parts(f: &mut Frame, data: &[u8], start: usize) -> bool {
+    let sizes = (f.count - 1) * 3;
+    if data.len() - start < sizes {
+        return false;
+    }
+    let mut at = start + sizes;
+    for i in 0..f.count {
+        let n = if i + 1 == f.count then data.len() - at else image.le24(data, start + i * 3).min(data.len() - at);
+        f.parts[i] = Bits.new(at, at + n);
+        at += n;
+    }
+    return true;
+}
+
+// ---- Coefficients ----
+
+const BANDS: [u8; 17] = [0, 1, 2, 3, 6, 4, 5, 6, 6, 6, 6, 6, 6, 6, 6, 7, 0];
+const ZIGZAG: [u8; 16] = [0, 1, 4, 8, 5, 2, 3, 6, 9, 12, 13, 10, 7, 11, 14, 15];
+
+// Extra bits of large values, 0 at the end.
+const LARGE: [[u8; 12]; 4] = [
+    [173, 148, 140, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+    [176, 155, 140, 135, 0, 0, 0, 0, 0, 0, 0, 0],
+    [180, 157, 141, 134, 130, 0, 0, 0, 0, 0, 0, 0],
+    [254, 254, 243, 230, 196, 177, 153, 140, 133, 130, 129, 0],
+];
+
+fn bit(b: &mut Bits, data: &[u8], probability: u8) -> i32 {
+    return if b.bit(data, probability) then 1 else 0;
+}
+
+fn read_large(b: &mut Bits, data: &[u8], p: &[u8; 11]) -> i32 {
+    if !b.bit(data, p[3]) {
+        return if !b.bit(data, p[4]) then 2 else 3 + bit(b, data, p[5]);
+    }
+    if !b.bit(data, p[6]) {
+        if !b.bit(data, p[7]) {
+            return 5 + bit(b, data, 159);
+        }
+        let high = bit(b, data, 165);
+        return 7 + high * 2 + bit(b, data, 145);
+    }
+    let high = b.bit(data, p[8]);
+    let low = b.bit(data, if high then p[10] else p[9]);
+    let kind: usize = (if high then 2 else 0) + (if low then 1 else 0);
+    let mut v: i32 = 0;
+    for p in &LARGE[kind] {
+        if *p == 0 {
+            break;
+        }
+        v = v * 2 + bit(b, data, *p);
+    }
+    return v + 3 + (8 <<% (kind as% i32));
+}
+
+// Reads a block from coefficient `first` on. Returns the place behind the last one.
+fn read_block(b: &mut Bits, data: &[u8], p: &[[[u8; 11]; 3]; 8], near: usize, steps: Steps, first: usize, out: &mut [i16]) -> usize {
+    let mut n = first;
+    let mut context = near;
+    while n < 16 {
+        let mut q = &p[BANDS[n] as usize][context];
+        if !b.bit(data, q[0]) {
+            return n;
+        }
+        while !b.bit(data, q[1]) {
+            n += 1;
+            if n == 16 {
+                return 16;
+            }
+            q = &p[BANDS[n] as usize][0];
+        }
+        let mut v: i32 = 1;
+        context = 1;
+        if b.bit(data, q[2]) {
+            v = read_large(b, data, q);
+            context = 2;
+        }
+        if b.sign(data) {
+            v = -v;
+        }
+        out[ZIGZAG[n] as usize] = (v * steps[if n == 0 then 0 else 1]) as% i16;
+        n += 1;
+    }
+    return 16;
+}
+
+// ---- Transforms ----
+
+// The DC values of the 16 luma blocks, themselves transformed (section 14.3).
+fn undo_walsh(c: &[i16; 16], out: &mut [i16; 400]) {
+    let mut t: [i32; 16] = [0; 16];
+    for i in 0..4usize {
+        let a = (c[i] as i32) + (c[12 + i] as i32);
+        let b = (c[4 + i] as i32) + (c[8 + i] as i32);
+        let d = (c[4 + i] as i32) - (c[8 + i] as i32);
+        let e = (c[i] as i32) - (c[12 + i] as i32);
+        t[i] = a + b;
+        t[4 + i] = e + d;
+        t[8 + i] = a - b;
+        t[12 + i] = e - d;
+    }
+    for i in 0..4usize {
+        let r = &t[i * 4..i * 4 + 4];
+        let a = r[0] + 3 + r[3];
+        let b = r[1] + r[2];
+        let d = r[1] - r[2];
+        let e = r[0] + 3 - r[3];
+        out[i * 64] = ((a + b) >> 3) as% i16;
+        out[i * 64 + 16] = ((e + d) >> 3) as% i16;
+        out[i * 64 + 32] = ((a - b) >> 3) as% i16;
+        out[i * 64 + 48] = ((e - d) >> 3) as% i16;
+    }
+}
+
+fn clamp(v: i32) -> u8 {
+    return v.max(0).min(255) as% u8;
+}
+
+// v * sqrt(2) * sin(pi / 8) and v * sqrt(2) * cos(pi / 8)
+fn times_sin(v: i16x8) -> i16x8 {
+    return v +% v.mul_hi(i16x8.splat(-30068));
+}
+
+fn times_cos(v: i16x8) -> i16x8 {
+    return v +% v.mul_hi(i16x8.splat(20091));
+}
+
+// One dimension of the transform for the first 4 lanes. The sums stop at the limits of 16 bits, as in libwebp on ARM; only
+// damaged files get there.
+fn transform(v: &mut [i16x8; 4]) {
+    let a = v[0] +| v[2];
+    let b = v[0] -| v[2];
+    let d = times_sin(v[1]) -| times_cos(v[3]);
+    let e = times_cos(v[1]) +| times_sin(v[3]);
+    v[0] = a +| e;
+    v[1] = b +| d;
+    v[2] = b -| d;
+    v[3] = a -| e;
+}
+
+fn weave(a: i16x8, b: i16x8) -> u32x4 {
+    return a.bitcast::<u16x8>().widen_lo() | (b.bitcast::<u16x8>().widen_lo() << 16);
+}
+
+// Exchanges rows and columns. Each result has two rows.
+fn transpose(v: &[i16x8; 4]) -> (i16x8, i16x8) {
+    let x = weave(v[0], v[1]);
+    let y = weave(v[2], v[3]);
+    let first = x.widen_lo() | (y.widen_lo() << 32);
+    let last = x.widen_hi() | (y.widen_hi() << 32);
+    return (first.bitcast::<i16x8>(), last.bitcast::<i16x8>());
+}
+
+fn upper(v: i16x8) -> i16x8 {
+    return v.permute::<[4, 5, 6, 7, 4, 5, 6, 7]>();
+}
+
+// Adds a block of 4 x 4 to the prediction (section 14.4).
+fn add_block(c: &[i16], out: &mut [u8], at: usize, stride: usize) {
+    let mut p = i16x8.load(c, 0);
+    let mut q = i16x8.load(c, 8);
+    for _pass in 0..2usize {
+        let mut v = [p, upper(p), q, upper(q)];
+        transform(&mut v);
+        let (first, last) = transpose(&v);
+        p = first;
+        q = last;
+    }
+    for half in 0..2usize {
+        let row = at + half * 2 * stride;
+        let old = (endian.load_u32_le(out, row) as u64) | ((endian.load_u32_le(out, row + stride) as u64) << 32);
+        let change = ((if half == 0 then p else q) >> 2) +% i16x8.splat(1);
+        let new = u64x2.splat(old).bitcast::<u8x16>().widen_lo().bitcast::<i16x8>() +% (change >> 1);
+        let limited = new.max(i16x8.splat(0)).min(i16x8.splat(255)).bitcast::<u16x8>();
+        let bytes = limited.narrow_wrap(limited).bitcast::<u64x2>().extract::<0>();
+        endian.store_u32_le(out, row, bytes as% u32);
+        endian.store_u32_le(out, row + stride, (bytes >> 32) as% u32);
+    }
+}
+
+// ---- Prediction ----
+
+const DC: u8 = 0;
+const TRUE_MOTION: u8 = 1;
+const VERTICAL: u8 = 2;
+const HORIZONTAL: u8 = 3;
+
+// Where each pixel of a block comes from in the modes from VERTICAL to the last (section 12.3). The edge runs from the
+// pixel at the lower left, which counts twice, up to the corner (5) and to the right (6 to 13, the last twice). A number i
+// below 16 is the average of i - 1, i and i + 1 with weights 1, 2, 1; 16 + i the average of i and i + 1.
+static SOURCES: [[u8; 16]; 8] = [
+    [6, 7, 8, 9, 6, 7, 8, 9, 6, 7, 8, 9, 6, 7, 8, 9],
+    [4, 4, 4, 4, 3, 3, 3, 3, 2, 2, 2, 2, 1, 1, 1, 1],
+    [7, 8, 9, 10, 8, 9, 10, 11, 9, 10, 11, 12, 10, 11, 12, 13],
+    [5, 6, 7, 8, 4, 5, 6, 7, 3, 4, 5, 6, 2, 3, 4, 5],
+    [21, 22, 23, 24, 5, 6, 7, 8, 4, 21, 22, 23, 3, 5, 6, 7],
+    [22, 23, 24, 25, 7, 8, 9, 10, 23, 24, 25, 11, 8, 9, 10, 12],
+    [20, 5, 6, 7, 19, 4, 20, 5, 18, 3, 19, 4, 17, 2, 18, 3],
+    [19, 3, 18, 2, 18, 2, 17, 1, 17, 1, 16, 16, 16, 16, 16, 16],
+];
+
+// A plane with a border: one row above, one column to the left, and room for 4 pixels to the right.
+struct Plane {
+    data: vec.Vec<u8>,
+    stride: usize,
+}
+
+const LEFT: usize = 16;
+
+impl Plane {
+    fn new(width: usize, height: usize) -> Result<Plane, image.Fail> {
+        let stride = width + LEFT + 16;
+        let mut p = Plane.{ data: image.zeroed(stride * (height + 1))?, stride: stride };
+        p.data[0..stride].fill(127);
+        for y in 1..=height {
+            p.data[y * stride + LEFT - 1] = 129;
+        }
+        return Result.Ok(p);
+    }
+
+    fn at(&self, x: usize, y: usize) -> usize {
+        return (y + 1) * self.stride + LEFT + x;
+    }
+}
+
+// A square of `n` pixels at column x, row y, with the modes for 16 and 8 pixels.
+fn predict_square(p: &mut Plane, x: usize, y: usize, n: usize, mode: u8) {
+    let at = p.at(x, y);
+    let stride = p.stride;
+    let d = p.data.as_mut_slice();
+    if mode == TRUE_MOTION {
+        true_motion(d, at, stride, n);
+        return;
+    }
+    let mut dc: u32 = 128;
+    if mode == DC && (x != 0 || y != 0) {
+        let mut sum: u32 = 0;
+        for i in 0..n {
+            sum += (if y != 0 then d[at - stride + i] as u32 else 0) + (if x != 0 then d[at + i * stride - 1] as u32 else 0);
+        }
+        let count = (if x != 0 && y != 0 then n * 2 else n) as% u32;
+        dc = (sum + count / 2) / count;
+    }
+    for r in 0..n {
+        let row = at + r * stride;
+        if mode == VERTICAL {
+            for i in 0..n {
+                d[row + i] = d[at - stride + i];
+            }
+        } else {
+            let v = if mode == HORIZONTAL then d[row - 1] else dc as% u8;
+            d[row..row + n].fill(v);
+        }
+    }
+}
+
+fn true_motion(d: &mut [u8], at: usize, stride: usize, n: usize) {
+    let corner = d[at - stride - 1] as i32;
+    for r in 0..n {
+        let row = at + r * stride;
+        let left = (d[row - 1] as i32) - corner;
+        for i in 0..n {
+            d[row + i] = clamp(left + (d[at - stride + i] as i32));
+        }
+    }
+}
+
+fn above_pixels(d: &[u8], at: usize, stride: usize) -> [u8; 4] {
+    let a = at - stride;
+    return [d[a], d[a + 1], d[a + 2], d[a + 3]];
+}
+
+// `right`: the 4 pixels above and to the right.
+fn predict_block(d: &mut [u8], at: usize, stride: usize, mode: u8, right: &[u8; 4]) {
+    if mode == TRUE_MOTION {
+        true_motion(d, at, stride, 4);
+        return;
+    }
+    let mut e: [u32; 16] = [0; 16];
+    for i in 0..4usize {
+        e[4 - i] = d[at + i * stride - 1] as u32;
+        e[6 + i] = d[at - stride + i] as u32;
+        e[10 + i] = right[i] as u32;
+    }
+    if mode == DC {
+        let mut sum: u32 = 4;
+        for i in 0..4usize {
+            sum += e[1 + i] + e[6 + i];
+        }
+        for r in 0..4usize {
+            d[at + r * stride..at + r * stride + 4].fill((sum >> 3) as% u8);
+        }
+        return;
+    }
+    e[0] = e[1];
+    e[5] = d[at - stride - 1] as u32;
+    e[14] = e[13];
+    let sources = &SOURCES[mode as usize - 2];
+    for i in 0..16usize {
+        let s = sources[i] as usize;
+        let v = if s >= 16 then (e[s - 16] + e[s - 15] + 1) >> 1 else (e[s - 1] + e[s] * 2 + e[s + 1] + 2) >> 2;
+        d[at + (i / 4) * stride + i % 4] = v as% u8;
+    }
+}
+
+// ---- Loop filter (section 15) ----
+
+fn signed(v: i32) -> i32 {
+    return v.max(-128).min(127);
+}
+
+fn difference(d: &[u8], a: usize, b: usize) -> i32 {
+    return ((d[a] as i32) - (d[b] as i32)).abs();
+}
+
+// Filters `n` places along an edge. `step` leads across the edge, `next` along it.
+fn filter_edge(d: &mut [u8], start: usize, step: usize, next: usize, n: usize, f: Filter, limit: i32, whole: bool) {
+    for i in 0..n {
+        let at = start + i * next;
+        if difference(d, at - step, at) * 4 + difference(d, at - step * 2, at + step) > limit * 2 + 1 {
+            continue;
+        }
+        let l = f.inner_limit;
+        if difference(d, at - step * 4, at - step * 3) > l
+            || difference(d, at - step * 3, at - step * 2) > l
+            || difference(d, at - step * 2, at - step) > l
+            || difference(d, at + step, at) > l
+            || difference(d, at + step * 2, at + step) > l
+            || difference(d, at + step * 3, at + step * 2) > l {
+            continue;
+        }
+        let p1 = d[at - step * 2] as i32;
+        let p0 = d[at - step] as i32;
+        let q0 = d[at] as i32;
+        let q1 = d[at + step] as i32;
+        if (p1 - p0).abs() > f.threshold || (q1 - q0).abs() > f.threshold {
+            filter_simple(d, at, step);
+        } else if whole {
+            let a = signed((q0 - p0) * 3 + signed(p1 - q1));
+            let (w1, w2, w3) = ((a * 27 + 63) >> 7, (a * 18 + 63) >> 7, (a * 9 + 63) >> 7);
+            let p2 = d[at - step * 3] as i32;
+            let q2 = d[at + step * 2] as i32;
+            d[at - step * 3] = clamp(p2 + w3);
+            d[at - step * 2] = clamp(p1 + w2);
+            d[at - step] = clamp(p0 + w1);
+            d[at] = clamp(q0 - w1);
+            d[at + step] = clamp(q1 - w2);
+            d[at + step * 2] = clamp(q2 - w3);
+        } else {
+            let a = (q0 - p0) * 3;
+            let a1 = signed(a + 4) >> 3;
+            let a2 = signed(a + 3) >> 3;
+            let a3 = (a1 + 1) >> 1;
+            d[at - step * 2] = clamp(p1 + a3);
+            d[at - step] = clamp(p0 + a2);
+            d[at] = clamp(q0 - a1);
+            d[at + step] = clamp(q1 - a3);
+        }
+    }
+}
+
+fn filter_simple(d: &mut [u8], at: usize, step: usize) {
+    let p0 = d[at - step] as i32;
+    let q0 = d[at] as i32;
+    let a = (q0 - p0) * 3 + signed((d[at - step * 2] as i32) - (d[at + step] as i32));
+    d[at - step] = clamp(p0 + (signed(a + 3) >> 3));
+    d[at] = clamp(q0 - (signed(a + 4) >> 3));
+}
+
+fn filter_simple_edge(d: &mut [u8], start: usize, step: usize, next: usize, limit: i32) {
+    for i in 0..16usize {
+        let at = start + i * next;
+        if difference(d, at - step, at) * 4 + difference(d, at - step * 2, at + step) <= limit * 2 + 1 {
+            filter_simple(d, at, step);
+        }
+    }
+}
+
+// Left edge, inner columns, top edge, inner rows of one macroblock.
+fn filter_square(p: &mut Plane, x: usize, y: usize, n: usize, simple: bool, inner: bool, f: Filter) {
+    let at = p.at(x, y);
+    let stride = p.stride;
+    let d = p.data.as_mut_slice();
+    for (step, next, whole) in [(1usize, stride, x != 0), (stride, 1usize, y != 0)] {
+        if whole && simple {
+            filter_simple_edge(d, at, step, next, f.limit + 4);
+        } else if whole {
+            filter_edge(d, at, step, next, n, f, f.limit + 4, true);
+        }
+        if !inner {
+            continue;
+        }
+        for i in 1..n / 4 {
+            if simple {
+                filter_simple_edge(d, at + i * 4 * step, step, next, f.limit);
+            } else {
+                filter_edge(d, at + i * 4 * step, step, next, n, f, f.limit, false);
+            }
+        }
+    }
+}
+
+// ---- Frame ----
+
+// What a macroblock leaves for the ones to the right and below.
+struct Edge {
+    // Modes of the 4 blocks at the edge.
+    modes: [u8; 4],
+    // Whether the blocks at the edge had coefficients: 4 of Y, 2 of U, 2 of V, and the block of DC values.
+    filled: [bool; 9],
+}
+
+impl Copy for Edge {}
+
+fn read_block_mode(b: &mut Bits, data: &[u8], p: &[u8; 9]) -> u8 {
+    if !b.bit(data, p[0]) {
+        return DC;
+    }
+    if !b.bit(data, p[1]) {
+        return TRUE_MOTION;
+    }
+    if !b.bit(data, p[2]) {
+        return VERTICAL;
+    }
+    if !b.bit(data, p[3]) {
+        if !b.bit(data, p[4]) {
+            return HORIZONTAL;
+        }
+        return if b.bit(data, p[5]) then 6 else 5;
+    }
+    if !b.bit(data, p[6]) {
+        return 4;
+    }
+    if !b.bit(data, p[7]) {
+        return 7;
+    }
+    return if b.bit(data, p[8]) then 9 else 8;
+}
+
+struct Planes {
+    y: Plane,
+    u: Plane,
+    v: Plane,
+}
+
+// Decodes to `out`, R, G, B, 255. Returns the number of rows that are done, less than `height` when data is missing.
+pub fn decode(data: &[u8], out: &mut [u8]) -> Result<usize, image.Fail> {
+    let head = read_head(data, image.MAX_PIXELS).ok_or(image.Fail.Format)?;
+    let h = &head;
+    if data.len() - HEADER < h.first {
+        return Result.Err(image.Fail.Format);
+    }
+    let parts = HEADER + h.first;
+    let mut b = Bits.new(HEADER, parts);
+    let mut f = read_frame(&mut b, data, parts).ok_or(image.Fail.Format)?;
+    let columns = h.width.div_ceil(16);
+    let rows = h.height.div_ceil(16);
+    let mut p = Planes.{
+        y: Plane.new(columns * 16, rows * 16)?,
+        u: Plane.new(columns * 8, rows * 8)?,
+        v: Plane.new(columns * 8, rows * 8)?,
+    };
+    // Filter of each macroblock: segment * 4 + predicted in parts * 2 + has inner edges.
+    let mut filters = image.zeroed(columns * rows)?;
+    let empty = Edge.{ modes: [DC; 4], filled: [false; 9] };
+    let mut above = vec.Vec::<Edge>.new();
+    for _x in 0..columns {
+        above.push(empty);
+    }
+    let mut done: usize = 0;
+    while done < rows {
+        let mut left = empty;
+        for x in 0..columns {
+            filters[done * columns + x] = decode_square(&mut b, data, &mut f, &mut p, x, done, x + 1 == columns, &mut above[x], &mut left);
+            if b.cut || f.parts[done & (f.count - 1)].cut {
+                break;
+            }
+        }
+        if b.cut || f.parts[done & (f.count - 1)].cut {
+            break;
+        }
+        done += 1;
+    }
+    if f.filtered {
+        for y in 0..done {
+            for x in 0..columns {
+                let k = filters[y * columns + x];
+                let inner = (k & 1) != 0;
+                let s = f.segments[(k >> 2) as usize].filter[((k >> 1) & 1) as usize];
+                if s.limit == 0 {
+                    continue;
+                }
+                filter_square(&mut p.y, x * 16, y * 16, 16, f.simple, inner, s);
+                if !f.simple {
+                    filter_square(&mut p.u, x * 8, y * 8, 8, false, inner, s);
+                    filter_square(&mut p.v, x * 8, y * 8, 8, false, inner, s);
+                }
+            }
+        }
+    }
+    // The filter of the missing macroblocks would change the last rows, and their colors belong to the row above, too.
+    let mut good = h.height;
+    if done < rows {
+        good = done * 16 -| (if !f.filtered then 1 else if f.simple then 3 else 9);
+    }
+    paint(&p, h, good, out)?;
+    return Result.Ok(good);
+}
+
+// Reads and reconstructs one macroblock. Returns the byte for the filter.
+fn decode_square(b: &mut Bits, data: &[u8], f: &mut Frame, p: &mut Planes, x: usize, y: usize, is_last: bool, above: &mut Edge, left: &mut Edge) -> u8 {
+    let mut segment: usize = 0;
+    if f.has_map {
+        let high = b.bit(data, f.map[0]);
+        let low = b.bit(data, if high then f.map[2] else f.map[1]);
+        segment = (if high then 2 else 0) + (if low then 1 else 0);
+    }
+    let skipped = f.can_skip && b.bit(data, f.skip);
+    let whole = b.bit(data, 145);
+    let mut modes: [u8; 16] = [DC; 16];
+    if whole {
+        // A tree of its own order.
+        let mode = if b.bit(data, 156) then (if b.bit(data, 128) then TRUE_MOTION else HORIZONTAL)
+            else (if b.bit(data, 163) then VERTICAL else DC);
+        modes = [mode; 16];
+        above.modes = [mode; 4];
+        left.modes = [mode; 4];
+    } else {
+        for i in 0..16usize {
+            let mode = read_block_mode(b, data, &tables.BLOCK_MODES[above.modes[i % 4] as usize][left.modes[i / 4] as usize]);
+            modes[i] = mode;
+            above.modes[i % 4] = mode;
+            left.modes[i / 4] = mode;
+        }
+    }
+    let color_mode = if !b.bit(data, 142) then DC
+        else if !b.bit(data, 114) then VERTICAL
+        else if b.bit(data, 183) then TRUE_MOTION
+        else HORIZONTAL;
+
+    // 16 blocks of Y, 4 of U, 4 of V.
+    let mut c: [i16; 400] = [0; 400];
+    let mut filled: [bool; 24] = [false; 24];
+    let mut any = false;
+    if skipped {
+        let (a, l) = (above.filled[8], left.filled[8]);
+        above.filled = [false; 9];
+        left.filled = [false; 9];
+        if !whole {
+            above.filled[8] = a;
+            left.filled[8] = l;
+        }
+    } else {
+        any = read_coefficients(f, data, y, segment, whole, above, left, &mut c, &mut filled);
+    }
+
+    let at = p.y.at(x * 16, y * 16);
+    let stride = p.y.stride;
+    if whole {
+        predict_square(&mut p.y, x * 16, y * 16, 16, modes[0]);
+        for i in 0..16usize {
+            if filled[i] {
+                add_block(&c[i * 16..i * 16 + 16], p.y.data.as_mut_slice(), at + (i / 4) * 4 * stride + i % 4 * 4, stride);
+            }
+        }
+    } else {
+        let d = p.y.data.as_mut_slice();
+        // The blocks at the right all use the pixels above the next macroblock.
+        let mut corner: [u8; 4] = [d[at - stride + 15]; 4];
+        if !is_last || y == 0 {
+            corner = above_pixels(d, at + 16, stride);
+        }
+        for i in 0..16usize {
+            let place = at + (i / 4) * 4 * stride + i % 4 * 4;
+            let mut right = corner;
+            if i % 4 != 3 {
+                right = above_pixels(d, place + 4, stride);
+            }
+            predict_block(d, place, stride, modes[i], &right);
+            if filled[i] {
+                add_block(&c[i * 16..i * 16 + 16], d, place, stride);
+            }
+        }
+    }
+    for k in 0..2usize {
+        let q = if k == 0 then &mut p.u else &mut p.v;
+        predict_square(q, x * 8, y * 8, 8, color_mode);
+        let at = q.at(x * 8, y * 8);
+        let stride = q.stride;
+        for i in 0..4usize {
+            let n = 16 + k * 4 + i;
+            if filled[n] {
+                add_block(&c[n * 16..n * 16 + 16], q.data.as_mut_slice(), at + (i / 2) * 4 * stride + i % 2 * 4, stride);
+            }
+        }
+    }
+    return ((segment << 2) as% u8) | (if whole then 0 else 2) | (if any || !whole then 1 else 0);
+}
+
+// Returns whether there is any coefficient that is not 0.
+fn read_coefficients(f: &mut Frame, data: &[u8], y: usize, segment: usize, whole: bool, above: &mut Edge, left: &mut Edge, c: &mut [i16; 400], filled: &mut [bool; 24]) -> bool {
+    let s = f.segments[segment];
+    let b = &mut f.parts[y & (f.count - 1)];
+    let mut first: usize = 0;
+    if whole {
+        let mut dc: [i16; 16] = [0; 16];
+        let near = count(above.filled[8], left.filled[8]);
+        let n = read_block(b, data, &f.probabilities[1], near, s.y2, 0, &mut dc);
+        above.filled[8] = n > 0;
+        left.filled[8] = n > 0;
+        if n > 1 {
+            undo_walsh(&dc, c);
+        } else {
+            for i in 0..16usize {
+                c[i * 16] = (((dc[0] as i32) + 3) >> 3) as% i16;
+            }
+        }
+        first = 1;
+    }
+    let mut any = false;
+    for i in 0..24usize {
+        // Places of the block in the edges.
+        let up = if i < 16 then i % 4 else 4 + (i - 16) / 4 * 2 + i % 2;
+        let side = if i < 16 then i / 4 else 4 + (i - 16) / 4 * 2 + i % 4 / 2;
+        let kind: usize = if i >= 16 then 2 else if whole then 0 else 3;
+        let start = if i < 16 then first else 0;
+        let near = count(above.filled[up], left.filled[side]);
+        let block = &mut c[i * 16..i * 16 + 16];
+        let n = read_block(b, data, &f.probabilities[kind], near, if i < 16 then s.y else s.uv, start, block);
+        above.filled[up] = n > start;
+        left.filled[side] = n > start;
+        filled[i] = n > 1 || block[0] != 0;
+        any = any || filled[i];
+    }
+    return any;
+}
+
+fn count(a: bool, b: bool) -> usize {
+    return (if a then 1 else 0) + (if b then 1 else 0);
+}
+
+// ---- Colors ----
+
+// Twice the width: each sample counts 9, its neighbors 3, 3 and 1 of 16, with the rounding of libwebp.
+fn double_row(near: &[u8], far: &[u8], width: usize, out: &mut [u8]) {
+    let mut a = near[0] as u32;
+    let mut c = far[0] as u32;
+    out[0] = ((a * 3 + c + 2) >> 2) as% u8;
+    for x in 1..(width + 1) / 2 {
+        let b = near[x] as u32;
+        let d = far[x] as u32;
+        let sum = a + b + c + d + 8;
+        out[x * 2 - 1] = ((((sum + (b + c) * 2) >> 3) + a) >> 1) as% u8;
+        out[x * 2] = ((((sum + (a + d) * 2) >> 3) + b) >> 1) as% u8;
+        a = b;
+        c = d;
+    }
+    if width % 2 == 0 {
+        out[width - 1] = ((a * 3 + c + 2) >> 2) as% u8;
+    }
+}
+
+fn paint(p: &Planes, h: &Head, rows: usize, out: &mut [u8]) -> Result<(), image.Fail> {
+    let w = h.width;
+    let mut u = image.zeroed(w + 4)?;
+    let mut v = image.zeroed(w + 4)?;
+    let half = (w + 1) / 2;
+    for y in 0..rows {
+        let near = y / 2;
+        let mut far = near;
+        if y % 2 == 0 && y != 0 {
+            far = near - 1;
+        } else if y % 2 == 1 && y + 1 != h.height {
+            far = near + 1;
+        }
+        let (a, b) = (p.u.at(0, near), p.u.at(0, far));
+        double_row(&p.u.data[a..a + half], &p.u.data[b..b + half], w, u.as_mut_slice());
+        double_row(&p.v.data[a..a + half], &p.v.data[b..b + half], w, v.as_mut_slice());
+        let l = p.y.at(0, y);
+        paint_row(&p.y.data[l..l + w], u.as_slice(), v.as_slice(), &mut out[y * w * 4..(y + 1) * w * 4]);
+    }
+    return Result.Ok(());
+}
+
+fn color(v: i32) -> u8 {
+    return clamp(v >> 6);
+}
+
+// BT.601 with the range 16 to 235.
+fn paint_row(y: &[u8], u: &[u8], v: &[u8], out: &mut [u8]) {
+    for x in 0..y.len() {
+        let l = ((y[x] as i32) * 19077) >> 8;
+        let cb = u[x] as i32;
+        let cr = v[x] as i32;
+        let q = &mut out[x * 4..x * 4 + 4];
+        q[0] = color(l + ((cr * 26149) >> 8) - 14234);
+        q[1] = color(l - ((cb * 6419) >> 8) - ((cr * 13320) >> 8) + 8708);
+        q[2] = color(l + ((cb * 33050) >> 8) - 17685);
+        q[3] = 255;
+    }
+}

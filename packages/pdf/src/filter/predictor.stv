@@ -1,0 +1,400 @@
+import filter.ascii;
+import png;
+import std.debug;
+import std.vec;
+
+pub struct PredictorParams {
+    pub predictor: u32,
+    pub colors: u32,
+    pub bits_per_component: u32,
+    pub columns: u32,
+}
+
+impl Copy for PredictorParams {}
+
+pub const DEFAULT_PARAMS: PredictorParams = PredictorParams.{
+    predictor: 1,
+    colors: 1,
+    bits_per_component: 8,
+    columns: 1,
+};
+
+fn valid_bpc(bpc: u32) -> bool {
+    return bpc == 1 || bpc == 2 || bpc == 4 || bpc == 8 || bpc == 16;
+}
+
+fn validate_params(params: PredictorParams) -> Result<(), ascii.FilterError> {
+    if params.colors == 0 || params.columns == 0 || !valid_bpc(params.bits_per_component) {
+        return Result.Err(ascii.FilterError.InvalidParams);
+    }
+    let bpp_bits = (params.colors as u64) * (params.bits_per_component as u64);
+    let row_bits = bpp_bits * (params.columns as u64);
+    if row_bits > 0xFFFF_FFFF {
+        return Result.Err(ascii.FilterError.InvalidParams);
+    }
+    return Result.Ok(());
+}
+
+fn unpredict_tiff(data: vec.Vec<u8>, params: PredictorParams) -> Result<vec.Vec<u8>, ascii.FilterError> {
+    validate_params(params)?;
+
+    let total_samples_u64 = (params.columns as u64) * (params.colors as u64);
+    let row_bits_u64 = total_samples_u64 * (params.bits_per_component as u64);
+    let row_bytes_u64 = (row_bits_u64 + 7) / 8;
+    let Option.Some(row_bytes) = row_bytes_u64 as? usize else {
+        return Result.Err(ascii.FilterError.InvalidParams);
+    };
+    let Option.Some(total_samples) = total_samples_u64 as? usize else {
+        return Result.Err(ascii.FilterError.InvalidParams);
+    };
+    let colors = params.colors as usize;
+    let bpc = params.bits_per_component as usize;
+
+    if data.len() % row_bytes != 0 {
+        return Result.Err(ascii.FilterError.UnexpectedEof);
+    }
+
+    let mut out = data;
+    let num_rows = out.len() / row_bytes;
+    let out_slice = out.as_mut_slice();
+
+    if bpc == 8 {
+        for r in 0..num_rows {
+            let base = r * row_bytes;
+            png.unfilter_sub_in_place(out_slice, base, base, row_bytes, colors);
+        }
+        return Result.Ok(out);
+    }
+
+    if bpc == 16 {
+        for r in 0..num_rows {
+            let base = r * row_bytes;
+            for s in colors..total_samples {
+                let cur_idx = base + s * 2;
+                let prev_idx = base + (s - colors) * 2;
+                let cur = ((out_slice[cur_idx] as u16) << 8) | (out_slice[cur_idx + 1] as u16);
+                let prev = ((out_slice[prev_idx] as u16) << 8) | (out_slice[prev_idx + 1] as u16);
+                let sum = cur +% prev;
+                out_slice[cur_idx] = ((sum >> 8) & 0xFF) as% u8;
+                out_slice[cur_idx + 1] = (sum & 0xFF) as% u8;
+            }
+        }
+        return Result.Ok(out);
+    }
+
+    // Sub-byte TIFF Predictor 2 (1, 2, or 4 bits per component, MSB-first packed).
+    let spb = 8 / bpc;
+    let mask = ((1 << params.bits_per_component) - 1) as% u8;
+    for r in 0..num_rows {
+        let base = r * row_bytes;
+        for s in colors..total_samples {
+            let cur_byte_idx = base + s / spb;
+            let cur_shift = ((spb - 1 - (s % spb)) * bpc) as% u8;
+            let prev_s = s - colors;
+            let prev_byte_idx = base + prev_s / spb;
+            let prev_shift = ((spb - 1 - (prev_s % spb)) * bpc) as% u8;
+
+            let cur_val = (out_slice[cur_byte_idx] >>% cur_shift) & mask;
+            let prev_val = (out_slice[prev_byte_idx] >>% prev_shift) & mask;
+            let sum_val = (cur_val +% prev_val) & mask;
+
+            let clear_mask = ~(mask << cur_shift);
+            out_slice[cur_byte_idx] = (out_slice[cur_byte_idx] & clear_mask) | (sum_val << cur_shift);
+        }
+    }
+
+    return Result.Ok(out);
+}
+
+fn unpredict_png(data: vec.Vec<u8>, params: PredictorParams) -> Result<vec.Vec<u8>, ascii.FilterError> {
+    validate_params(params)?;
+
+    let bpp_bits = (params.colors as u64) * (params.bits_per_component as u64);
+    let Option.Some(bpp_bytes) = ((bpp_bits + 7) / 8) as? usize else {
+        return Result.Err(ascii.FilterError.InvalidParams);
+    };
+    let Option.Some(row_bytes) = ((bpp_bits * (params.columns as u64) + 7) / 8) as? usize else {
+        return Result.Err(ascii.FilterError.InvalidParams);
+    };
+    if row_bytes >= 0x7FFF_FFFF {
+        return Result.Err(ascii.FilterError.InvalidParams);
+    }
+    let encoded_row_bytes = row_bytes + 1;
+
+    if data.len() % encoded_row_bytes != 0 {
+        return Result.Err(ascii.FilterError.UnexpectedEof);
+    }
+
+    let mut out = data;
+    let num_rows = out.len() / encoded_row_bytes;
+    if png.unfilter_in_place(out.as_mut_slice(), num_rows, row_bytes, bpp_bytes).is_err() {
+        return Result.Err(ascii.FilterError.InvalidData);
+    }
+    out.truncate(num_rows * row_bytes);
+    return Result.Ok(out);
+}
+
+/// Undoes the predictor in the buffer of `data`: a decoded image is large, and a copy would double that.
+pub fn unpredict(data: vec.Vec<u8>, params: PredictorParams) -> Result<vec.Vec<u8>, ascii.FilterError> {
+    if params.predictor == 1 {
+        return Result.Ok(data);
+    }
+    if params.predictor == 2 {
+        return unpredict_tiff(data, params);
+    }
+    if params.predictor >= 10 && params.predictor <= 15 {
+        return unpredict_png(data, params);
+    }
+    return Result.Err(ascii.FilterError.UnsupportedPredictor);
+}
+
+pub fn predict_png_up(data: &[u8], columns: u32) -> vec.Vec<u8> {
+    if columns == 0 || data.len() == 0 {
+        return vec.Vec::<u8>.new();
+    }
+    let cols = columns as usize;
+    let num_rows = (data.len() + cols - 1) / cols;
+    let mut out = vec.Vec::<u8>.with_capacity(data.len() + num_rows);
+    let mut i: usize = 0;
+
+    while i < data.len() {
+        let rem = data.len() - i;
+        let row_len = if rem >= cols then cols else rem;
+        out.push(2);
+        let row_in = &data[i..(i + row_len)];
+        if i == 0 {
+            out.extend_from_slice(row_in);
+        } else {
+            let prev_row = &data[(i - cols)..(i - cols + row_len)];
+            let out_start = out.len();
+            // Placeholder bytes (overwritten below); extend_from_slice is a bulk copy while
+            // `resize` zero-fills byte by byte.
+            out.extend_from_slice(row_in);
+            let out_slice = out.as_mut_slice();
+            let mut j: usize = 0;
+            while j + 16 <= row_len {
+                let cur = u8x16.load(row_in, j);
+                let prev = u8x16.load(prev_row, j);
+                (cur -% prev).store(out_slice, out_start + j);
+                j = j + 16;
+            }
+            while j < row_len {
+                out_slice[out_start + j] = row_in[j] -% prev_row[j];
+                j = j + 1;
+            }
+        }
+        i = i + row_len;
+    }
+
+    return out;
+}
+
+fn unpredict_slice(data: &[u8], params: PredictorParams) -> Result<vec.Vec<u8>, ascii.FilterError> {
+    return unpredict(vec.Vec::<u8>.from_slice(data), params);
+}
+
+test fn predictor_none_and_errors() {
+    let raw: [u8; 4] = [10, 20, 30, 40];
+    let out = unpredict_slice(&raw, DEFAULT_PARAMS).unwrap();
+    debug.assert(out.as_slice().eq(&raw), "predictor 1 copies input");
+
+    let bad_pred = PredictorParams.{ predictor: 9, colors: 1, bits_per_component: 8, columns: 4 };
+    match unpredict_slice(&raw, bad_pred) {
+        Result.Err(ascii.FilterError.UnsupportedPredictor) => {}
+        _ => { debug.assert(false, "expected UnsupportedPredictor"); }
+    }
+
+    let bad_params = PredictorParams.{ predictor: 12, colors: 0, bits_per_component: 8, columns: 4 };
+    match unpredict_slice(&raw, bad_params) {
+        Result.Err(ascii.FilterError.InvalidParams) => {}
+        _ => { debug.assert(false, "expected InvalidParams for colors=0"); }
+    }
+
+    let bad_bpc = PredictorParams.{ predictor: 2, colors: 1, bits_per_component: 3, columns: 4 };
+    match unpredict_slice(&raw, bad_bpc) {
+        Result.Err(ascii.FilterError.InvalidParams) => {}
+        _ => { debug.assert(false, "expected InvalidParams for bpc=3"); }
+    }
+}
+
+test fn predictor_tiff_8bit_16bit_4bit() {
+    // 8-bit RGB (colors=3, columns=3), 2 rows with wrapping subtraction
+    // Raw row 0: [10, 20, 30,  15, 10, 250,  5, 255, 10]
+    // Encoded row 0: [10, 20, 30,  5, 246, 220,  246, 245, 16]
+    // Raw row 1: [100, 150, 200,  100, 150, 200,  99, 149, 199]
+    // Encoded row 1: [100, 150, 200,  0, 0, 0,  255, 255, 255]
+    let tiff8_enc: [u8; 18] = [
+        10, 20, 30, 5, 246, 220, 246, 245, 16,
+        100, 150, 200, 0, 0, 0, 255, 255, 255,
+    ];
+    let tiff8_exp: [u8; 18] = [
+        10, 20, 30, 15, 10, 250, 5, 255, 10,
+        100, 150, 200, 100, 150, 200, 99, 149, 199,
+    ];
+    let p8 = PredictorParams.{ predictor: 2, colors: 3, bits_per_component: 8, columns: 3 };
+    let tiff8_dec = unpredict_slice(&tiff8_enc, p8).unwrap();
+    debug.assert(tiff8_dec.as_slice().eq(&tiff8_exp), "TIFF predictor 2 8-bit RGB");
+
+    // Rows long enough for the vector loop, 1 to 5 components: every sample is one more than its left neighbour.
+    for colors in 1..6usize {
+        let columns: usize = 41;
+        let enc = vec.Vec::<u8>.filled(2 * columns * colors, 1);
+        let p = PredictorParams.{ predictor: 2, colors: colors as% u32, bits_per_component: 8, columns: columns as% u32 };
+        let dec = unpredict_slice(enc.as_slice(), p).unwrap();
+        debug.assert(dec.len() == enc.len(), "TIFF predictor 2 8-bit length");
+        for i in 0..dec.len() {
+            debug.assert(dec[i] as usize == (i % (columns * colors)) / colors + 1, "TIFF predictor 2 8-bit long row");
+        }
+    }
+
+    // 16-bit gray (colors=1, columns=3): raw [0xFFFE, 0x0001, 0x0000]
+    // Diffs: 0xFFFE, (0x0001 - 0xFFFE = 0x0003), (0x0000 - 0x0001 = 0xFFFF)
+    let tiff16_enc: [u8; 6] = [0xFF, 0xFE, 0x00, 0x03, 0xFF, 0xFF];
+    let tiff16_exp: [u8; 6] = [0xFF, 0xFE, 0x00, 0x01, 0x00, 0x00];
+    let p16 = PredictorParams.{ predictor: 2, colors: 1, bits_per_component: 16, columns: 3 };
+    let tiff16_dec = unpredict_slice(&tiff16_enc, p16).unwrap();
+    debug.assert(tiff16_dec.as_slice().eq(&tiff16_exp), "TIFF predictor 2 16-bit wrapping");
+
+    // 4-bit gray (colors=1, columns=4): raw nibbles [3, 7, 2, 15] -> packed [0x37, 0x2F]
+    // Diffs mod 16: [3, 4, 11(0xB), 13(0xD)] -> packed [0x34, 0xBD]
+    let tiff4_enc: [u8; 2] = [0x34, 0xBD];
+    let tiff4_exp: [u8; 2] = [0x37, 0x2F];
+    let p4 = PredictorParams.{ predictor: 2, colors: 1, bits_per_component: 4, columns: 4 };
+    let tiff4_dec = unpredict_slice(&tiff4_enc, p4).unwrap();
+    debug.assert(tiff4_dec.as_slice().eq(&tiff4_exp), "TIFF predictor 2 4-bit");
+}
+
+test fn predictor_png_all_filters_0_to_4() {
+    // 3x3 RGB image (colors=3, bpc=8, columns=3 -> bpp_bytes=3, row_bytes=9)
+    // Exercise PNG tags 0 (None), 1 (Sub), 2 (Up), 3 (Average), 4 (Paeth) across 5 rows!
+    // Row 0 (tag 1 Sub):   raw [10,20,30,  15,25,35,  5,255,10]
+    // Row 1 (tag 0 None):  raw [50,60,70,  80,90,100, 110,120,130]
+    // Row 2 (tag 2 Up):    raw [55,65,75,  70,80,90,  10,20,30]
+    // Row 3 (tag 3 Avg):   raw [100,110,120, 130,140,150, 160,170,180]
+    // Row 4 (tag 4 Paeth): raw [105,112,118, 125,142,155, 162,168,175]
+    let enc: [u8; 50] = [
+        // Row 0: tag=1 (Sub, bpp=3)
+        1, 10, 20, 30, 5, 5, 5, 246, 230, 231,
+        // Row 1: tag=0 (None)
+        0, 50, 60, 70, 80, 90, 100, 110, 120, 130,
+        // Row 2: tag=2 (Up vs Row 1)
+        2, 5, 5, 5, 246, 246, 246, 156, 156, 156,
+        // Row 3: tag=3 (Avg: floor((a + b)/2))
+        // x=0..2: a=0, b=[55,65,75] -> pred=[27,32,37] -> filt=[73,78,83]
+        // x=3..5: a=[100,110,120], b=[70,80,90] -> pred=[85,95,105] -> filt=[45,45,45]
+        // x=6..8: a=[130,140,150], b=[10,20,30] -> pred=[70,80,90] -> filt=[90,90,90]
+        3, 73, 78, 83, 45, 45, 45, 90, 90, 90,
+        // Row 4: tag=4 (Paeth)
+        // x=0..2: a=0, b=[100,110,120], c=0 -> paeth=b -> filt=[5,2,254]
+        // x=3..5: a=[105,112,118], b=[130,140,150], c=[100,110,120] -> p=a+b-c=[135,142,148], closest is b=[130,140,150] -> filt=[251,2,5]
+        // x=6..8: a=[125,142,155], b=[160,170,180], c=[130,140,150] -> p=a+b-c=[155,172,185], closest is b=[160,170,180] -> filt=[2,254,251]
+        4, 5, 2, 254, 251, 2, 5, 2, 254, 251,
+    ];
+    let exp: [u8; 45] = [
+        10, 20, 30, 15, 25, 35, 5, 255, 10,
+        50, 60, 70, 80, 90, 100, 110, 120, 130,
+        55, 65, 75, 70, 80, 90, 10, 20, 30,
+        100, 110, 120, 130, 140, 150, 160, 170, 180,
+        105, 112, 118, 125, 142, 155, 162, 168, 175,
+    ];
+
+    // PDF 1.7 §7.4.4.4: any Predictor 10..=15 uses the per-row tag!
+    let p15 = PredictorParams.{ predictor: 15, colors: 3, bits_per_component: 8, columns: 3 };
+    let dec = unpredict_slice(&enc, p15).unwrap();
+    debug.assert(dec.as_slice().eq(&exp), "PNG filters 0..4 decode");
+
+    // Invalid tag (> 4) and truncated row
+    let bad_tag: [u8; 10] = [5, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    debug.assert(unpredict_slice(&bad_tag, p15).is_err(), "PNG rejects invalid filter tag");
+    debug.assert(unpredict_slice(&enc[0..15usize], p15).is_err(), "PNG rejects truncated row");
+}
+
+test fn predictor_12_columns_5_xref_table() {
+    // PDF 1.7 §7.5.8.2 xref stream with /W [1 2 2] -> /Predictor 12 /Columns 5
+    let xref_raw: [u8; 30] = [
+        0, 0, 0, 255, 255,
+        1, 0, 15, 0, 0,
+        1, 0, 110, 0, 0,
+        1, 1, 44, 0, 0,
+        2, 0, 10, 0, 0,
+        2, 0, 10, 0, 1,
+    ];
+    let encoded = predict_png_up(&xref_raw, 5);
+    let expected_encoded: [u8; 36] = [
+        2, 0, 0, 0, 255, 255,
+        2, 1, 0, 15, 1, 1,
+        2, 0, 0, 95, 0, 0,
+        2, 0, 1, 190, 0, 0,
+        2, 1, 255, 222, 0, 0,
+        2, 0, 0, 0, 0, 1,
+    ];
+    debug.assert(encoded.as_slice().eq(&expected_encoded), "predict_png_up xref 5-col encoding");
+
+    let p12 = PredictorParams.{ predictor: 12, colors: 1, bits_per_component: 8, columns: 5 };
+    let decoded = unpredict_slice(encoded.as_slice(), p12).unwrap();
+    debug.assert(decoded.as_slice().eq(&xref_raw), "unpredict Predictor 12 Columns 5 xref roundtrip");
+}
+
+fn scalar_predict_png_up(data: &[u8], cols: usize) -> vec.Vec<u8> {
+    let mut out = vec.Vec::<u8>.new();
+    let mut i: usize = 0;
+    while i < data.len() {
+        let rem = data.len() - i;
+        let row_len = if rem >= cols then cols else rem;
+        out.push(2);
+        for j in 0..row_len {
+            let prev = if i == 0 then 0 else data[i - cols + j];
+            out.push(data[i + j] -% prev);
+        }
+        i = i + row_len;
+    }
+    return out;
+}
+
+fn scalar_unpredict_png_up(data: &[u8], cols: usize) -> vec.Vec<u8> {
+    let enc_row = cols + 1;
+    let num_rows = data.len() / enc_row;
+    let mut out = vec.Vec::<u8>.with_capacity(num_rows * cols);
+    for r in 0..num_rows {
+        let in_base = r * enc_row;
+        let out_base = r * cols;
+        for x in 0..cols {
+            let prev = if r > 0 then out[out_base - cols + x] else 0;
+            out.push(data[in_base + 1 + x] +% prev);
+        }
+    }
+    return out;
+}
+
+test fn predictor_png_up_simd_differential() {
+    let widths: [usize; 9] = [1, 5, 15, 16, 17, 32, 63, 64, 100];
+    for wi in 0..9usize {
+        let cols = widths[wi];
+        let rows: usize = 6;
+        let mut raw = vec.Vec::<u8>.with_capacity(rows * cols);
+        for r in 0..rows {
+            for c in 0..cols {
+                raw.push(((r * 73 + c * 37 + wi * 11 + 19) & 0xFF) as% u8);
+            }
+        }
+
+        let simd_enc = predict_png_up(raw.as_slice(), cols as% u32);
+        let ref_enc = scalar_predict_png_up(raw.as_slice(), cols);
+        debug.assert(simd_enc.as_slice().eq(ref_enc.as_slice()), "predict_png_up SIMD matches scalar");
+
+        let p12 = PredictorParams.{ predictor: 12, colors: 1, bits_per_component: 8, columns: cols as% u32 };
+        let simd_dec = unpredict_slice(simd_enc.as_slice(), p12).unwrap();
+        let ref_dec = scalar_unpredict_png_up(ref_enc.as_slice(), cols);
+        debug.assert(simd_dec.as_slice().eq(ref_dec.as_slice()), "unpredict PNG Up SIMD matches scalar");
+        debug.assert(simd_dec.as_slice().eq(raw.as_slice()), "unpredict PNG Up roundtrips raw");
+
+        // Also check partial final row in predict_png_up when cols > 1
+        if cols > 1 {
+            let partial_len = raw.len() - (cols / 2);
+            let partial_raw = &raw.as_slice()[0..partial_len];
+            let simd_partial = predict_png_up(partial_raw, cols as% u32);
+            let ref_partial = scalar_predict_png_up(partial_raw, cols);
+            debug.assert(simd_partial.as_slice().eq(ref_partial.as_slice()), "predict_png_up partial row SIMD matches scalar");
+        }
+    }
+}

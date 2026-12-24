@@ -1,0 +1,1291 @@
+import cmap;
+import sfnt;
+import std.debug;
+import std.map;
+import std.mem;
+import std.slice;
+import std.string;
+import std.vec;
+
+const SFNT_TRUETYPE_VERSION: u32 = 0x00010000;
+const SFNT_HEADER_SIZE: usize = 12;
+const SFNT_RECORD_SIZE: usize = 16;
+
+const HEAD_TABLE_MIN_LEN: usize = 54;
+const HEAD_CHECKSUM_ADJ_OFF: usize = 8;
+const HEAD_LOC_FORMAT_OFF: usize = 50;
+const HEAD_CHECKSUM_MAGIC: u32 = 0xB1B0AFBA;
+
+const LOCA_FORMAT_SHORT: i16 = 0;
+const LOCA_FORMAT_LONG: i16 = 1;
+
+const MAXP_NUM_GLYPHS_OFF: usize = 4;
+const HHEA_NUM_H_METRICS_OFF: usize = 34;
+
+const POST_HEADER_LEN: usize = 32;
+const POST_FORMAT_3_0: u32 = 0x00030000;
+
+const GLYPH_HEADER_SIZE: usize = 10;
+const COMP_FLAG_ARG_1_AND_2_ARE_WORDS: u16 = 0x0001;
+const COMP_FLAG_WE_HAVE_A_SCALE: u16 = 0x0008;
+const COMP_FLAG_MORE_COMPONENTS: u16 = 0x0020;
+const COMP_FLAG_WE_HAVE_AN_X_AND_Y_SCALE: u16 = 0x0040;
+const COMP_FLAG_WE_HAVE_A_TWO_BY_TWO: u16 = 0x0080;
+
+const CMAP_VERSION: u16 = 0;
+const CMAP_PLATFORM_WINDOWS: u16 = 3;
+const CMAP_ENCODING_WIN_BMP: u16 = 1;
+const CMAP_ENCODING_WIN_UCS4: u16 = 10;
+const CMAP_FORMAT_4: u16 = 4;
+const CMAP_FORMAT_12: u16 = 12;
+const CMAP_SENTINEL_CODE: u16 = 0xFFFF;
+const BMP_MAX_CODEPOINT: u32 = 0xFFFF;
+
+const FNV1A_OFFSET_BASIS: u64 = 0xCBF29CE484222325;
+const FNV1A_PRIME: u64 = 0x00000100000001B3;
+const TAG_PREFIX_LEN: usize = 6;
+
+pub struct SubsetFont {
+    pub bytes: vec.Vec<u8>,
+    pub gid_map: map.HashMap<u16, u16>,
+    pub new_to_old: vec.Vec<u16>,
+    pub tag_prefix: string.String,
+}
+
+struct TableChunk {
+    tag: u32,
+    bytes: vec.Vec<u8>,
+}
+
+struct CodepointGid {
+    cp: u32,
+    gid: u16,
+}
+
+impl Copy for CodepointGid {}
+
+fn write_u16_at(buf: &mut vec.Vec<u8>, off: usize, v: u16) {
+    buf[off] = (v >> 8) as% u8;
+    buf[off + 1] = (v & 0xFF) as% u8;
+}
+
+fn write_u32_at(buf: &mut vec.Vec<u8>, off: usize, v: u32) {
+    buf[off] = (v >> 24) as% u8;
+    buf[off + 1] = ((v >> 16) & 0xFF) as% u8;
+    buf[off + 2] = ((v >> 8) & 0xFF) as% u8;
+    buf[off + 3] = (v & 0xFF) as% u8;
+}
+
+fn parse_loca(
+    loca_bytes: &[u8],
+    num_glyphs: usize,
+    index_to_loc_format: i16,
+    glyf_len: usize,
+) -> Result<vec.Vec<usize>, sfnt.FontError> {
+    let count = num_glyphs + 1;
+    let mut offsets = vec.Vec::<usize>.filled(count, 0);
+
+    // Lengths are checked up front, so decode big-endian entries directly and
+    // validate monotonicity in the same pass.
+    let mut monotonic = true;
+    if index_to_loc_format == LOCA_FORMAT_SHORT {
+        let required = count * 2;
+        if loca_bytes.len() < required {
+            return Result.Err(sfnt.FontError.UnexpectedEof);
+        }
+        let src = &loca_bytes[0..required];
+        let out = offsets.as_mut_slice();
+        let mut prev: usize = 0;
+        for i in 0..count {
+            let off = i * 2;
+            let v = ((((src[off] as u32) << 8) | (src[off + 1] as u32)) as usize) * 2;
+            out[i] = v;
+            if v < prev {
+                monotonic = false;
+            }
+            prev = v;
+        }
+    } else if index_to_loc_format == LOCA_FORMAT_LONG {
+        let required = count * 4;
+        if loca_bytes.len() < required {
+            return Result.Err(sfnt.FontError.UnexpectedEof);
+        }
+        let src = &loca_bytes[0..required];
+        let out = offsets.as_mut_slice();
+        let mut prev: usize = 0;
+        for i in 0..count {
+            let off = i * 4;
+            let v = (((src[off] as u32) << 24)
+                | ((src[off + 1] as u32) << 16)
+                | ((src[off + 2] as u32) << 8)
+                | (src[off + 3] as u32)) as usize;
+            out[i] = v;
+            if v < prev {
+                monotonic = false;
+            }
+            prev = v;
+        }
+    } else {
+        return Result.Err(sfnt.FontError.InvalidTable);
+    }
+
+    if !monotonic {
+        return Result.Err(sfnt.FontError.InvalidTable);
+    }
+    if offsets[num_glyphs] > glyf_len {
+        return Result.Err(sfnt.FontError.UnexpectedEof);
+    }
+
+    return Result.Ok(offsets);
+}
+
+fn advance_component_pos(pos: usize, flags: u16) -> usize {
+    let mut next = pos + 4;
+    if (flags & COMP_FLAG_ARG_1_AND_2_ARE_WORDS) != 0 {
+        next = next + 4;
+    } else {
+        next = next + 2;
+    }
+    if (flags & COMP_FLAG_WE_HAVE_A_SCALE) != 0 {
+        next = next + 2;
+    } else if (flags & COMP_FLAG_WE_HAVE_AN_X_AND_Y_SCALE) != 0 {
+        next = next + 4;
+    } else if (flags & COMP_FLAG_WE_HAVE_A_TWO_BY_TWO) != 0 {
+        next = next + 8;
+    }
+    return next;
+}
+
+fn collect_composite_closure(
+    glyf_bytes: &[u8],
+    offsets: &[usize],
+    num_glyphs: usize,
+    kept: &mut vec.Vec<bool>,
+    worklist: &mut vec.Vec<u16>,
+) -> Result<(), sfnt.FontError> {
+    let mut head: usize = 0;
+    while head < worklist.len() {
+        let gid = worklist[head] as usize;
+        head = head + 1;
+        let start = offsets[gid];
+        let end = offsets[gid + 1];
+        if end - start < GLYPH_HEADER_SIZE {
+            continue;
+        }
+        let num_contours = sfnt.read_i16(glyf_bytes, start)?;
+        if num_contours >= 0 {
+            continue;
+        }
+        let mut pos = start + GLYPH_HEADER_SIZE;
+        while pos + 4 <= end {
+            let flags = sfnt.read_u16(glyf_bytes, pos)?;
+            let comp_gid = sfnt.read_u16(glyf_bytes, pos + 2)?;
+            let comp_idx = comp_gid as usize;
+            if comp_idx < num_glyphs && !kept[comp_idx] {
+                kept[comp_idx] = true;
+                worklist.push(comp_gid);
+            }
+            pos = advance_component_pos(pos, flags);
+            if (flags & COMP_FLAG_MORE_COMPONENTS) == 0 {
+                break;
+            }
+        }
+    }
+    return Result.Ok(());
+}
+
+struct GlyfLocaResult {
+    glyf: vec.Vec<u8>,
+    loca: vec.Vec<u8>,
+}
+
+fn rebuild_glyf_and_loca(
+    glyf_bytes: &[u8],
+    offsets: &[usize],
+    new_to_old: &[u16],
+    gid_map: &map.HashMap<u16, u16>,
+) -> Result<GlyfLocaResult, sfnt.FontError> {
+    let new_ng = new_to_old.len();
+    let mut new_glyf = vec.Vec::<u8>.new();
+    let mut new_loca = vec.Vec::<u8>.with_capacity((new_ng + 1) * 4);
+
+    for i in 0..new_ng {
+        let old_gid = new_to_old[i] as usize;
+        let start = offsets[old_gid];
+        let end = offsets[old_gid + 1];
+        let glen = end - start;
+        sfnt.push_u32(&mut new_loca, new_glyf.len() as% u32);
+
+        if glen == 0 {
+            continue;
+        }
+
+        let out_start = new_glyf.len();
+        new_glyf.extend_from_slice(&glyf_bytes[start..end]);
+
+        if glen >= GLYPH_HEADER_SIZE {
+            let num_contours = sfnt.read_i16(glyf_bytes, start)?;
+            if num_contours < 0 {
+                let out_end = out_start + glen;
+                let mut pos = out_start + GLYPH_HEADER_SIZE;
+                while pos + 4 <= out_end {
+                    let flags = sfnt.read_u16(new_glyf.as_slice(), pos)?;
+                    let old_comp = sfnt.read_u16(new_glyf.as_slice(), pos + 2)?;
+                    let new_comp = match gid_map.get(&old_comp) {
+                        Option.Some(v) => *v,
+                        Option.None => 0,
+                    };
+                    write_u16_at(&mut new_glyf, pos + 2, new_comp);
+                    pos = advance_component_pos(pos, flags);
+                    if (flags & COMP_FLAG_MORE_COMPONENTS) == 0 {
+                        break;
+                    }
+                }
+            }
+        }
+
+        let rem = new_glyf.len() & 3;
+        if rem != 0 {
+            sfnt.push_zeros(&mut new_glyf, 4 - rem);
+        }
+    }
+
+    sfnt.push_u32(&mut new_loca, new_glyf.len() as% u32);
+    return Result.Ok(GlyfLocaResult.{
+        glyf: new_glyf,
+        loca: new_loca,
+    });
+}
+
+fn rebuild_head(head_bytes: &[u8]) -> vec.Vec<u8> {
+    let mut out = vec.Vec.from_slice(&head_bytes[0..HEAD_TABLE_MIN_LEN]);
+    write_u32_at(&mut out, HEAD_CHECKSUM_ADJ_OFF, 0);
+    write_u16_at(&mut out, HEAD_LOC_FORMAT_OFF, LOCA_FORMAT_LONG as% u16);
+    return out;
+}
+
+fn rebuild_maxp(maxp_bytes: &[u8], new_num_glyphs: u16) -> vec.Vec<u8> {
+    let mut out = vec.Vec.from_slice(maxp_bytes);
+    write_u16_at(&mut out, MAXP_NUM_GLYPHS_OFF, new_num_glyphs);
+    return out;
+}
+
+fn rebuild_hhea(hhea_bytes: &[u8], new_num_glyphs: u16) -> vec.Vec<u8> {
+    let mut out = vec.Vec.from_slice(hhea_bytes);
+    write_u16_at(&mut out, HHEA_NUM_H_METRICS_OFF, new_num_glyphs);
+    return out;
+}
+
+fn rebuild_hmtx(hmtx: &sfnt.HmtxTable, new_to_old: &[u16]) -> vec.Vec<u8> {
+    let mut out = vec.Vec::<u8>.with_capacity(new_to_old.len() * 4);
+    for old_gid_ref in new_to_old {
+        let old_gid = *old_gid_ref as usize;
+        sfnt.push_u16(&mut out, hmtx.advances[old_gid]);
+        sfnt.push_i16(&mut out, hmtx.lsbs[old_gid]);
+    }
+    return out;
+}
+
+fn rebuild_post(data: &[u8], dir: &sfnt.SfntDirectory) -> Result<vec.Vec<u8>, sfnt.FontError> {
+    let mut out = vec.Vec::<u8>.with_capacity(POST_HEADER_LEN);
+    sfnt.push_u32(&mut out, POST_FORMAT_3_0);
+    match sfnt.find_table(dir, "post") {
+        Option.Some(span) => {
+            let post_bytes = sfnt.table_bytes(data, span)?;
+            let _ = sfnt.parse_post(post_bytes)?;
+            out.extend_from_slice(&post_bytes[4..POST_HEADER_LEN]);
+        }
+        Option.None => {
+            sfnt.push_zeros(&mut out, POST_HEADER_LEN - 4);
+        }
+    }
+    return Result.Ok(out);
+}
+
+fn build_cmap_format4(mappings: &[CodepointGid]) -> Option<vec.Vec<u8>> {
+    let mut segs = vec.Vec::<cmap.CmapSeg4>.new();
+    let mut i: usize = 0;
+    while i < mappings.len() {
+        let cp32 = mappings[i].cp;
+        if cp32 >= BMP_MAX_CODEPOINT {
+            break;
+        }
+        let start_cp = cp32 as% u16;
+        let start_gid = mappings[i].gid;
+        let mut end_cp = start_cp;
+        let mut last_gid = start_gid;
+        i = i + 1;
+        while i < mappings.len() {
+            let next_cp32 = mappings[i].cp;
+            if next_cp32 >= BMP_MAX_CODEPOINT {
+                break;
+            }
+            let next_cp = next_cp32 as% u16;
+            let next_gid = mappings[i].gid;
+            if next_cp == end_cp +% 1 && next_gid == last_gid +% 1 {
+                end_cp = next_cp;
+                last_gid = next_gid;
+                i = i + 1;
+            } else {
+                break;
+            }
+        }
+        let delta_u16 = start_gid -% start_cp;
+        segs.push(cmap.CmapSeg4.{
+            start_code: start_cp,
+            end_code: end_cp,
+            id_delta: delta_u16 as% i16,
+            id_range_offset: 0,
+        });
+    }
+
+    // Required 0xFFFF sentinel segment.
+    segs.push(cmap.CmapSeg4.{
+        start_code: CMAP_SENTINEL_CODE,
+        end_code: CMAP_SENTINEL_CODE,
+        id_delta: 1,
+        id_range_offset: 0,
+    });
+
+    let seg_count = segs.len();
+    let sub_len_usize = 16 + seg_count * 8;
+    if sub_len_usize > 65535 {
+        return Option.None;
+    }
+    let seg_count_x2 = (seg_count * 2) as% u16;
+    let mut max_pow2: usize = 1;
+    let mut entry_selector: u16 = 0;
+    while max_pow2 * 2 <= seg_count {
+        max_pow2 = max_pow2 * 2;
+        entry_selector = entry_selector + 1;
+    }
+    let search_range = (max_pow2 * 2) as% u16;
+    let range_shift = seg_count_x2 -% search_range;
+    let sub_len = sub_len_usize as% u16;
+
+    let mut out = vec.Vec::<u8>.with_capacity(sub_len_usize);
+    sfnt.push_u16(&mut out, CMAP_FORMAT_4);
+    sfnt.push_u16(&mut out, sub_len);
+    sfnt.push_u16(&mut out, 0); // language
+    sfnt.push_u16(&mut out, seg_count_x2);
+    sfnt.push_u16(&mut out, search_range);
+    sfnt.push_u16(&mut out, entry_selector);
+    sfnt.push_u16(&mut out, range_shift);
+
+    for seg in &segs {
+        sfnt.push_u16(&mut out, seg.end_code);
+    }
+    sfnt.push_u16(&mut out, 0); // reservedPad
+    for seg in &segs {
+        sfnt.push_u16(&mut out, seg.start_code);
+    }
+    for seg in &segs {
+        sfnt.push_i16(&mut out, seg.id_delta);
+    }
+    for seg in &segs {
+        sfnt.push_u16(&mut out, seg.id_range_offset);
+    }
+    return Option.Some(out);
+}
+
+fn build_cmap_format12(mappings: &[CodepointGid]) -> vec.Vec<u8> {
+    let mut groups = vec.Vec::<cmap.CmapGroup12>.new();
+    let mut i: usize = 0;
+    while i < mappings.len() {
+        let start_char = mappings[i].cp;
+        let start_glyph = mappings[i].gid as u32;
+        let mut end_char = start_char;
+        let mut last_glyph = start_glyph;
+        i = i + 1;
+        while i < mappings.len() {
+            let next_char = mappings[i].cp;
+            let next_glyph = mappings[i].gid as u32;
+            if next_char == end_char + 1 && next_glyph == last_glyph + 1 {
+                end_char = next_char;
+                last_glyph = next_glyph;
+                i = i + 1;
+            } else {
+                break;
+            }
+        }
+        groups.push(cmap.CmapGroup12.{
+            start_char: start_char,
+            end_char: end_char,
+            start_glyph: start_glyph,
+        });
+    }
+
+    let sub_len = (16 + groups.len() * 12) as% u32;
+    let mut out = vec.Vec::<u8>.with_capacity(sub_len as usize);
+    sfnt.push_u16(&mut out, CMAP_FORMAT_12);
+    sfnt.push_u16(&mut out, 0); // reserved
+    sfnt.push_u32(&mut out, sub_len);
+    sfnt.push_u32(&mut out, 0); // language
+    sfnt.push_u32(&mut out, groups.len() as% u32);
+    for g in &groups {
+        sfnt.push_u32(&mut out, g.start_char);
+        sfnt.push_u32(&mut out, g.end_char);
+        sfnt.push_u32(&mut out, g.start_glyph);
+    }
+    return out;
+}
+
+fn rebuild_cmap(mappings: &[CodepointGid]) -> vec.Vec<u8> {
+    let mut has_non_bmp = false;
+    for m in mappings {
+        if m.cp >= BMP_MAX_CODEPOINT {
+            has_non_bmp = true;
+            break;
+        }
+    }
+
+    match build_cmap_format4(mappings) {
+        Option.Some(fmt4) => {
+            if !has_non_bmp {
+                let mut out = vec.Vec::<u8>.with_capacity(12 + fmt4.len());
+                sfnt.push_u16(&mut out, CMAP_VERSION);
+                sfnt.push_u16(&mut out, 1);
+                sfnt.push_u16(&mut out, CMAP_PLATFORM_WINDOWS);
+                sfnt.push_u16(&mut out, CMAP_ENCODING_WIN_BMP);
+                sfnt.push_u32(&mut out, 12);
+                out.extend_from_slice(fmt4.as_slice());
+                return out;
+            }
+
+            let fmt12 = build_cmap_format12(mappings);
+            let fmt4_off: u32 = 20;
+            let fmt12_off = fmt4_off +% (fmt4.len() as% u32);
+            let mut out = vec.Vec::<u8>.with_capacity(20 + fmt4.len() + fmt12.len());
+            sfnt.push_u16(&mut out, CMAP_VERSION);
+            sfnt.push_u16(&mut out, 2);
+            sfnt.push_u16(&mut out, CMAP_PLATFORM_WINDOWS);
+            sfnt.push_u16(&mut out, CMAP_ENCODING_WIN_BMP);
+            sfnt.push_u32(&mut out, fmt4_off);
+            sfnt.push_u16(&mut out, CMAP_PLATFORM_WINDOWS);
+            sfnt.push_u16(&mut out, CMAP_ENCODING_WIN_UCS4);
+            sfnt.push_u32(&mut out, fmt12_off);
+            out.extend_from_slice(fmt4.as_slice());
+            out.extend_from_slice(fmt12.as_slice());
+            return out;
+        }
+        Option.None => {
+            // Format 4 exceeded 65535 bytes; emit Format 12 only (32-bit length covers BMP + non-BMP).
+            let fmt12 = build_cmap_format12(mappings);
+            let mut out = vec.Vec::<u8>.with_capacity(12 + fmt12.len());
+            sfnt.push_u16(&mut out, CMAP_VERSION);
+            sfnt.push_u16(&mut out, 1);
+            sfnt.push_u16(&mut out, CMAP_PLATFORM_WINDOWS);
+            sfnt.push_u16(&mut out, CMAP_ENCODING_WIN_UCS4);
+            sfnt.push_u32(&mut out, 12);
+            out.extend_from_slice(fmt12.as_slice());
+            return out;
+        }
+    }
+}
+
+fn calc_table_checksum(bytes: &[u8]) -> u32 {
+    let n = bytes.len();
+    let mut i: usize = 0;
+    let mut acc = u32x4.splat(0);
+    while i + 16 <= n {
+        acc = acc +% u8x16.load(bytes, i).bitcast::<u32x4>().bswap();
+        i = i + 16;
+    }
+    let mut sum: u32 = acc.reduce_add_wrap();
+    while i + 4 <= n {
+        let w = ((bytes[i] as u32) << 24)
+            | ((bytes[i + 1] as u32) << 16)
+            | ((bytes[i + 2] as u32) << 8)
+            | (bytes[i + 3] as u32);
+        sum = sum +% w;
+        i = i + 4;
+    }
+    if i < n {
+        let mut tail_word: u32 = 0;
+        let mut shift: u32 = 24;
+        while i < n {
+            tail_word = tail_word | ((bytes[i] as u32) <<% shift);
+            shift = shift -% 8;
+            i = i + 1;
+        }
+        sum = sum +% tail_word;
+    }
+    return sum;
+}
+
+fn assemble_sfnt(version: u32, tables: &mut vec.Vec<TableChunk>) -> vec.Vec<u8> {
+    slice.sort_by(tables.as_mut_slice(), fn(a: &TableChunk, b: &TableChunk) -> bool {
+        return a.tag < b.tag;
+    });
+
+    let n = tables.len();
+    let mut max_pow2: usize = 1;
+    let mut entry_selector: u16 = 0;
+    while max_pow2 * 2 <= n {
+        max_pow2 = max_pow2 * 2;
+        entry_selector = entry_selector + 1;
+    }
+    let search_range = (max_pow2 * 16) as% u16;
+    let range_shift = ((n * 16) as% u16) -% search_range;
+
+    let mut out = vec.Vec::<u8>.new();
+    sfnt.push_u32(&mut out, version);
+    sfnt.push_u16(&mut out, n as% u16);
+    sfnt.push_u16(&mut out, search_range);
+    sfnt.push_u16(&mut out, entry_selector);
+    sfnt.push_u16(&mut out, range_shift);
+
+    let head_tag = sfnt.make_tag("head");
+    let mut head_offset: usize = 0;
+    let mut cur_off: usize = SFNT_HEADER_SIZE + n * SFNT_RECORD_SIZE;
+    for tbl in tables.as_slice() {
+        let tbl_slice = tbl.bytes.as_slice();
+        let len = tbl_slice.len();
+        let csum = calc_table_checksum(tbl_slice);
+        if tbl.tag == head_tag {
+            head_offset = cur_off;
+        }
+        sfnt.push_u32(&mut out, tbl.tag);
+        sfnt.push_u32(&mut out, csum);
+        sfnt.push_u32(&mut out, cur_off as% u32);
+        sfnt.push_u32(&mut out, len as% u32);
+        let padded = (len + 3) & (~3);
+        cur_off = cur_off + padded;
+    }
+
+    for tbl in tables.as_slice() {
+        let tbl_slice = tbl.bytes.as_slice();
+        out.extend_from_slice(tbl_slice);
+        let rem = tbl_slice.len() & 3;
+        if rem != 0 {
+            sfnt.push_zeros(&mut out, 4 - rem);
+        }
+    }
+
+    let total_checksum = calc_table_checksum(out.as_slice());
+    let adjustment = HEAD_CHECKSUM_MAGIC -% total_checksum;
+    if head_offset != 0 {
+        write_u32_at(&mut out, head_offset + HEAD_CHECKSUM_ADJ_OFF, adjustment);
+    }
+
+    return out;
+}
+
+fn compute_tag_prefix(new_to_old: &[u16], byte_len: usize) -> string.String {
+    let mut h: u64 = FNV1A_OFFSET_BASIS;
+    for gid_ref in new_to_old {
+        let gid = *gid_ref;
+        h = h ^ ((gid >> 8) as u64);
+        h = h *% FNV1A_PRIME;
+        h = h ^ ((gid & 0xFF) as u64);
+        h = h *% FNV1A_PRIME;
+    }
+    let len_u64 = byte_len as u64;
+    for b_idx in 0usize..8 {
+        let shift = (b_idx * 8) as u64;
+        h = h ^ ((len_u64 >>% shift) & 0xFF);
+        h = h *% FNV1A_PRIME;
+    }
+
+    let mut out = vec.Vec::<u8>.with_capacity(TAG_PREFIX_LEN);
+    let mut state = h;
+    for _ in 0..TAG_PREFIX_LEN {
+        let letter = (65 + (state % 26)) as% u8;
+        out.push(letter);
+        state = state / 26;
+        state = state ^ (state >> 13);
+        state = state *% FNV1A_PRIME;
+    }
+    return match string.String.from_utf8(out) {
+        Result.Ok(s) => s,
+        Result.Err(_) => string.String.from_str("AAAAAA"),
+    };
+}
+
+fn copy_optional_table(
+    data: &[u8],
+    dir: &sfnt.SfntDirectory,
+    name: &str,
+    tables: &mut vec.Vec<TableChunk>,
+) -> Result<(), sfnt.FontError> {
+    let Option.Some(span) = sfnt.find_table(dir, name) else {
+        return Result.Ok(());
+    };
+    let bytes = sfnt.table_bytes(data, span)?;
+    tables.push(TableChunk.{
+        tag: sfnt.make_tag(name),
+        bytes: vec.Vec.from_slice(bytes),
+    });
+    return Result.Ok(());
+}
+
+/// Font `face` of a collection ("ttcf") as a font file of its own, which every function that takes
+/// font bytes accepts. A single font has one face, 0.
+pub fn extract_face(data: &[u8], face: u32) -> Result<vec.Vec<u8>, sfnt.FontError> {
+    let dir = sfnt.parse_directory_face(data, face)?;
+    // Tables of one font do not overlap; more bytes than the file holds means a hostile directory.
+    let mut total: usize = 0;
+    for span in &dir.tables {
+        total = total + (span.length as usize);
+        if total > data.len() {
+            return Result.Err(sfnt.FontError.InvalidSfnt);
+        }
+    }
+    let mut tables = vec.Vec::<TableChunk>.with_capacity(dir.tables.len());
+    let head_tag = sfnt.make_tag("head");
+    for span in &dir.tables {
+        let mut bytes = vec.Vec.from_slice(sfnt.table_bytes(data, *span)?);
+        if span.tag == head_tag {
+            if bytes.len() < HEAD_TABLE_MIN_LEN {
+                return Result.Err(sfnt.FontError.InvalidTable);
+            }
+            // The checksum adjustment is computed over the file with this field zero.
+            write_u32_at(&mut bytes, HEAD_CHECKSUM_ADJ_OFF, 0);
+        }
+        tables.push(TableChunk.{ tag: span.tag, bytes: bytes });
+    }
+    return Result.Ok(assemble_sfnt(dir.sfnt_version, &mut tables));
+}
+
+pub fn subset_truetype(data: &[u8], used_codepoints: &[u32]) -> Result<SubsetFont, sfnt.FontError> {
+    let dir = sfnt.parse_directory(data)?;
+    if dir.is_cff {
+        return Result.Err(sfnt.FontError.UnsupportedSfnt);
+    }
+
+    let head_bytes = sfnt.require_table(data, &dir, "head")?;
+    let head = sfnt.parse_head(head_bytes)?;
+
+    let hhea_bytes = sfnt.require_table(data, &dir, "hhea")?;
+    let hhea = sfnt.parse_hhea(hhea_bytes)?;
+
+    let maxp_bytes = sfnt.require_table(data, &dir, "maxp")?;
+    let maxp = sfnt.parse_maxp(maxp_bytes)?;
+
+    let hmtx_bytes = sfnt.require_table(data, &dir, "hmtx")?;
+    let hmtx = sfnt.parse_hmtx(hmtx_bytes, hhea.num_h_metrics, maxp.num_glyphs)?;
+
+    let loca_bytes = sfnt.require_table(data, &dir, "loca")?;
+    let glyf_bytes = sfnt.require_table(data, &dir, "glyf")?;
+
+    let cmap_bytes = sfnt.require_table(data, &dir, "cmap")?;
+    let cm = cmap.parse_cmap(cmap_bytes)?;
+
+    let num_glyphs = maxp.num_glyphs as usize;
+    let offsets = parse_loca(loca_bytes, num_glyphs, head.index_to_loc_format, glyf_bytes.len())?;
+
+    let mut kept = vec.Vec.filled(num_glyphs, false);
+    kept[0] = true;
+
+    let mut worklist = vec.Vec::<u16>.new();
+    worklist.push(0);
+
+    let mut seen_cp = map.HashMap::<u32, bool>.new();
+    let mut cp_old_gids = vec.Vec::<CodepointGid>.new();
+
+    for cp_ref in used_codepoints {
+        let cp = *cp_ref;
+        if seen_cp.contains_key(&cp) {
+            continue;
+        }
+        let _ = seen_cp.insert(cp, true);
+        let old_gid = cmap.glyph_id(&cm, cp);
+        if (old_gid as usize) >= num_glyphs {
+            return Result.Err(sfnt.FontError.InvalidTable);
+        }
+        if old_gid != 0 {
+            cp_old_gids.push(CodepointGid.{ cp: cp, gid: old_gid });
+            let idx = old_gid as usize;
+            if !kept[idx] {
+                kept[idx] = true;
+                worklist.push(old_gid);
+            }
+        }
+    }
+
+    slice.sort_by(cp_old_gids.as_mut_slice(), fn(a: &CodepointGid, b: &CodepointGid) -> bool {
+        return a.cp < b.cp;
+    });
+
+    collect_composite_closure(glyf_bytes, offsets.as_slice(), num_glyphs, &mut kept, &mut worklist)?;
+
+    let mut gid_map = map.HashMap::<u16, u16>.new();
+    let mut new_to_old = vec.Vec::<u16>.new();
+    for i in 0..num_glyphs {
+        if kept[i] {
+            let old_gid = i as% u16;
+            let new_gid = new_to_old.len() as% u16;
+            let _ = gid_map.insert(old_gid, new_gid);
+            new_to_old.push(old_gid);
+        }
+    }
+    let new_num_glyphs = new_to_old.len() as% u16;
+
+    let mut cp_new_gids = vec.Vec::<CodepointGid>.with_capacity(cp_old_gids.len());
+    for entry in &cp_old_gids {
+        let new_gid = match gid_map.get(&entry.gid) {
+            Option.Some(v) => *v,
+            Option.None => 0,
+        };
+        cp_new_gids.push(CodepointGid.{ cp: entry.cp, gid: new_gid });
+    }
+
+    let glyf_loca = rebuild_glyf_and_loca(glyf_bytes, offsets.as_slice(), new_to_old.as_slice(), &gid_map)?;
+    let GlyfLocaResult.{ glyf: new_glyf, loca: new_loca } = glyf_loca;
+
+    let new_head = rebuild_head(head_bytes);
+    let new_maxp = rebuild_maxp(maxp_bytes, new_num_glyphs);
+    let new_hhea = rebuild_hhea(hhea_bytes, new_num_glyphs);
+    let new_hmtx = rebuild_hmtx(&hmtx, new_to_old.as_slice());
+    let new_cmap = rebuild_cmap(cp_new_gids.as_slice());
+    let new_post = rebuild_post(data, &dir)?;
+
+    let mut out_tables = vec.Vec::<TableChunk>.new();
+    out_tables.push(TableChunk.{ tag: sfnt.make_tag("cmap"), bytes: new_cmap });
+    out_tables.push(TableChunk.{ tag: sfnt.make_tag("glyf"), bytes: new_glyf });
+    out_tables.push(TableChunk.{ tag: sfnt.make_tag("head"), bytes: new_head });
+    out_tables.push(TableChunk.{ tag: sfnt.make_tag("hhea"), bytes: new_hhea });
+    out_tables.push(TableChunk.{ tag: sfnt.make_tag("hmtx"), bytes: new_hmtx });
+    out_tables.push(TableChunk.{ tag: sfnt.make_tag("loca"), bytes: new_loca });
+    out_tables.push(TableChunk.{ tag: sfnt.make_tag("maxp"), bytes: new_maxp });
+    out_tables.push(TableChunk.{ tag: sfnt.make_tag("post"), bytes: new_post });
+
+    copy_optional_table(data, &dir, "OS/2", &mut out_tables)?;
+    copy_optional_table(data, &dir, "name", &mut out_tables)?;
+    copy_optional_table(data, &dir, "cvt ", &mut out_tables)?;
+    copy_optional_table(data, &dir, "fpgm", &mut out_tables)?;
+    copy_optional_table(data, &dir, "prep", &mut out_tables)?;
+
+    let sfnt_bytes = assemble_sfnt(SFNT_TRUETYPE_VERSION, &mut out_tables);
+    let tag_prefix = compute_tag_prefix(new_to_old.as_slice(), sfnt_bytes.len());
+
+    return Result.Ok(SubsetFont.{
+        bytes: sfnt_bytes,
+        gid_map: gid_map,
+        new_to_old: new_to_old,
+        tag_prefix: tag_prefix,
+    });
+}
+
+// ---- Unit Tests ----
+
+fn test_build_sfnt(version: u32, tables: &[TableChunk]) -> vec.Vec<u8> {
+    let mut out = vec.Vec::<u8>.new();
+    sfnt.push_u32(&mut out, version);
+    sfnt.push_u16(&mut out, tables.len() as% u16);
+    sfnt.push_u16(&mut out, 0);
+    sfnt.push_u16(&mut out, 0);
+    sfnt.push_u16(&mut out, 0);
+
+    let mut cur_off: usize = SFNT_HEADER_SIZE + tables.len() * SFNT_RECORD_SIZE;
+    for tbl in tables {
+        let len = tbl.bytes.len();
+        sfnt.push_u32(&mut out, tbl.tag);
+        sfnt.push_u32(&mut out, 0);
+        sfnt.push_u32(&mut out, cur_off as% u32);
+        sfnt.push_u32(&mut out, len as% u32);
+        cur_off = cur_off + ((len + 3) & (~3));
+    }
+
+    for tbl in tables {
+        out.extend_from_slice(tbl.bytes.as_slice());
+        let rem = tbl.bytes.len() & 3;
+        if rem != 0 {
+            sfnt.push_zeros(&mut out, 4 - rem);
+        }
+    }
+    return out;
+}
+
+fn test_make_head(loc_fmt: i16) -> vec.Vec<u8> {
+    let mut b = vec.Vec::<u8>.new();
+    sfnt.push_u16(&mut b, 1);
+    sfnt.push_u16(&mut b, 0);
+    sfnt.push_u32(&mut b, 0x00010000);
+    sfnt.push_u32(&mut b, 0);
+    sfnt.push_u32(&mut b, 0x5F0F3CF5);
+    sfnt.push_u16(&mut b, 0);
+    sfnt.push_u16(&mut b, 1000);
+    sfnt.push_zeros(&mut b, 16);
+    sfnt.push_i16(&mut b, -100);
+    sfnt.push_i16(&mut b, -200);
+    sfnt.push_i16(&mut b, 1100);
+    sfnt.push_i16(&mut b, 900);
+    sfnt.push_u16(&mut b, 0);
+    sfnt.push_u16(&mut b, 8);
+    sfnt.push_i16(&mut b, 2);
+    sfnt.push_i16(&mut b, loc_fmt);
+    sfnt.push_i16(&mut b, 0);
+    return b;
+}
+
+fn test_make_hhea(num_h_metrics: u16) -> vec.Vec<u8> {
+    let mut b = vec.Vec::<u8>.new();
+    sfnt.push_u16(&mut b, 1);
+    sfnt.push_u16(&mut b, 0);
+    sfnt.push_i16(&mut b, 800);
+    sfnt.push_i16(&mut b, -200);
+    sfnt.push_i16(&mut b, 0);
+    sfnt.push_zeros(&mut b, 22);
+    sfnt.push_i16(&mut b, 0);
+    sfnt.push_u16(&mut b, num_h_metrics);
+    return b;
+}
+
+fn test_make_maxp(num_glyphs: u16) -> vec.Vec<u8> {
+    let mut b = vec.Vec::<u8>.new();
+    sfnt.push_u32(&mut b, 0x00010000);
+    sfnt.push_u16(&mut b, num_glyphs);
+    sfnt.push_zeros(&mut b, 26);
+    return b;
+}
+
+fn test_make_post() -> vec.Vec<u8> {
+    let mut b = vec.Vec::<u8>.new();
+    sfnt.push_u32(&mut b, 0x00020000); // Format 2.0 in source -> subset converts to 3.0
+    sfnt.push_i32(&mut b, -65536);
+    sfnt.push_i16(&mut b, -100);
+    sfnt.push_i16(&mut b, 50);
+    sfnt.push_u32(&mut b, 0);
+    sfnt.push_zeros(&mut b, 16);
+    sfnt.push_u16(&mut b, 7); // extra format 2.0 payload that should be stripped
+    return b;
+}
+
+fn test_make_name_ps(ps_name: &str) -> vec.Vec<u8> {
+    let raw = mem.str_bytes(ps_name);
+    let mut b = vec.Vec::<u8>.new();
+    sfnt.push_u16(&mut b, 0);
+    sfnt.push_u16(&mut b, 1);
+    sfnt.push_u16(&mut b, 18);
+    sfnt.push_u16(&mut b, 3);
+    sfnt.push_u16(&mut b, 1);
+    sfnt.push_u16(&mut b, 0x0409);
+    sfnt.push_u16(&mut b, 6);
+    sfnt.push_u16(&mut b, (raw.len() * 2) as% u16);
+    sfnt.push_u16(&mut b, 0);
+    for ch in raw {
+        b.push(0);
+        b.push(*ch);
+    }
+    return b;
+}
+
+fn test_make_simple_glyph(contours: i16, pad_bytes: usize) -> vec.Vec<u8> {
+    let mut g = vec.Vec::<u8>.new();
+    sfnt.push_i16(&mut g, contours);
+    sfnt.push_i16(&mut g, 0);
+    sfnt.push_i16(&mut g, 0);
+    sfnt.push_i16(&mut g, 500);
+    sfnt.push_i16(&mut g, 700);
+    sfnt.push_zeros(&mut g, pad_bytes);
+    return g;
+}
+
+fn test_make_composite_glyph(comp_gid: u16) -> vec.Vec<u8> {
+    let mut g = vec.Vec::<u8>.new();
+    sfnt.push_i16(&mut g, -1); // composite
+    sfnt.push_i16(&mut g, 0);
+    sfnt.push_i16(&mut g, 0);
+    sfnt.push_i16(&mut g, 600);
+    sfnt.push_i16(&mut g, 800);
+    // Single component with byte args and no scale
+    sfnt.push_u16(&mut g, 0x0002); // ARGS_ARE_XY_VALUES
+    sfnt.push_u16(&mut g, comp_gid);
+    g.push(10);
+    g.push(20);
+    return g;
+}
+
+test fn subset_truetype_composite_remapping_and_checksum() {
+    // 7 glyphs:
+    // GID 0: .notdef (simple)
+    // GID 1: 'A' (0x41, simple)
+    // GID 2: component base (simple, unmapped directly)
+    // GID 3: unused simple glyph (large payload)
+    // GID 4: 'B' (0x42, composite referencing component GID 2)
+    // GID 5: unused simple glyph (large payload)
+    // GID 6: U+1F600 (emoji, simple)
+    let mut glyf = vec.Vec::<u8>.new();
+    let mut loca = vec.Vec::<u8>.new();
+
+    let mut glyphs = vec.Vec::<vec.Vec<u8>>.new();
+    glyphs.push(test_make_simple_glyph(1, 4));  // 0
+    glyphs.push(test_make_simple_glyph(1, 6));  // 1
+    glyphs.push(test_make_simple_glyph(2, 6));  // 2
+    glyphs.push(test_make_simple_glyph(3, 60)); // 3 (unused)
+    glyphs.push(test_make_composite_glyph(2));  // 4 -> references 2
+    glyphs.push(test_make_simple_glyph(2, 80)); // 5 (unused)
+    glyphs.push(test_make_simple_glyph(1, 10)); // 6
+
+    // Build short loca (indexToLocFormat = 0)
+    for g in &glyphs {
+        sfnt.push_u16(&mut loca, (glyf.len() / 2) as% u16);
+        glyf.extend_from_slice(g.as_slice());
+        let rem = glyf.len() & 3;
+        if rem != 0 {
+            sfnt.push_zeros(&mut glyf, 4 - rem);
+        }
+    }
+    sfnt.push_u16(&mut loca, (glyf.len() / 2) as% u16);
+
+    // hmtx: 7 entries with distinct advances/lsbs
+    let mut hmtx = vec.Vec::<u8>.new();
+    let advs: [u16; 7] = [500, 600, 300, 700, 650, 800, 900];
+    let lsbs: [i16; 7] = [0, 10, 20, 30, 40, 50, 60];
+    for i in 0usize..7 {
+        sfnt.push_u16(&mut hmtx, advs[i]);
+        sfnt.push_i16(&mut hmtx, lsbs[i]);
+    }
+
+    // cmap with Format 4 ('A'->1, 'B'->4) + Format 12 ('A'->1, 'B'->4, U+1F600->6)
+    let mut cmap_tbl = vec.Vec::<u8>.new();
+    let mut init_map = vec.Vec::<CodepointGid>.new();
+    init_map.push(CodepointGid.{ cp: 0x0041, gid: 1 });
+    init_map.push(CodepointGid.{ cp: 0x0042, gid: 4 });
+    init_map.push(CodepointGid.{ cp: 0x1F600, gid: 6 });
+    cmap_tbl = rebuild_cmap(init_map.as_slice());
+
+    let mut tables = vec.Vec::<TableChunk>.new();
+    tables.push(TableChunk.{ tag: sfnt.make_tag("cmap"), bytes: cmap_tbl });
+    tables.push(TableChunk.{ tag: sfnt.make_tag("glyf"), bytes: glyf });
+    tables.push(TableChunk.{ tag: sfnt.make_tag("head"), bytes: test_make_head(LOCA_FORMAT_SHORT) });
+    tables.push(TableChunk.{ tag: sfnt.make_tag("hhea"), bytes: test_make_hhea(7) });
+    tables.push(TableChunk.{ tag: sfnt.make_tag("hmtx"), bytes: hmtx });
+    tables.push(TableChunk.{ tag: sfnt.make_tag("loca"), bytes: loca });
+    tables.push(TableChunk.{ tag: sfnt.make_tag("maxp"), bytes: test_make_maxp(7) });
+    tables.push(TableChunk.{ tag: sfnt.make_tag("name"), bytes: test_make_name_ps("ClefSubset-Regular") });
+    tables.push(TableChunk.{ tag: sfnt.make_tag("post"), bytes: test_make_post() });
+
+    let orig_sfnt = test_build_sfnt(SFNT_TRUETYPE_VERSION, tables.as_slice());
+
+    // Case 1: Subset only codepoint for GID 4 ('B' = 0x42).
+    // Should keep {0, 2, 4} -> remap to {0, 1, 2}, rewriting component GID 2 -> 1.
+    let used_b: [u32; 2] = [0x42, 0x42]; // duplicate codepoint tests deduplication
+    let sub1 = subset_truetype(orig_sfnt.as_slice(), &used_b).unwrap();
+
+    debug.assert(sub1.bytes.len() < orig_sfnt.len(), "subsetted SFNT should be smaller");
+    debug.assert(sub1.new_to_old.len() == 3, "kept 3 glyphs {0, 2, 4}");
+    debug.assert(sub1.new_to_old[0] == 0, "new 0 -> old 0");
+    debug.assert(sub1.new_to_old[1] == 2, "new 1 -> old 2");
+    debug.assert(sub1.new_to_old[2] == 4, "new 2 -> old 4");
+    debug.assert(*sub1.gid_map.get(&0).unwrap() == 0, "gid_map 0 -> 0");
+    debug.assert(*sub1.gid_map.get(&2).unwrap() == 1, "gid_map 2 -> 1");
+    debug.assert(*sub1.gid_map.get(&4).unwrap() == 2, "gid_map 4 -> 2");
+
+    // Verify tag_prefix: 6 uppercase ASCII letters A..Z, deterministic
+    debug.assert(sub1.tag_prefix.len() == 6, "6-char tag prefix");
+    let tp_bytes = sub1.tag_prefix.as_bytes();
+    debug.assert(tp_bytes.all(fn(b: u8) -> bool { return b >= 65 && b <= 90; }), "uppercase A..Z");
+    let sub1_repeat = subset_truetype(orig_sfnt.as_slice(), &used_b).unwrap();
+    debug.assert(sub1.tag_prefix.as_bytes().eq(sub1_repeat.tag_prefix.as_bytes()), "deterministic tag_prefix");
+
+    // Verify total SFNT checksum == 0xB1B0AFBA
+    debug.assert(calc_table_checksum(sub1.bytes.as_slice()) == HEAD_CHECKSUM_MAGIC, "SFNT checkSumAdjustment valid");
+
+    // Parse subsetted SFNT with sfnt + cmap modules
+    let sub_dir = sfnt.parse_directory(sub1.bytes.as_slice()).unwrap();
+    let sub_head = sfnt.parse_head(sfnt.require_table(sub1.bytes.as_slice(), &sub_dir, "head").unwrap()).unwrap();
+    let sub_hhea = sfnt.parse_hhea(sfnt.require_table(sub1.bytes.as_slice(), &sub_dir, "hhea").unwrap()).unwrap();
+    let sub_maxp = sfnt.parse_maxp(sfnt.require_table(sub1.bytes.as_slice(), &sub_dir, "maxp").unwrap()).unwrap();
+    let sub_hmtx = sfnt.parse_hmtx(
+        sfnt.require_table(sub1.bytes.as_slice(), &sub_dir, "hmtx").unwrap(),
+        sub_hhea.num_h_metrics,
+        sub_maxp.num_glyphs,
+    ).unwrap();
+    let sub_post = sfnt.parse_post(sfnt.require_table(sub1.bytes.as_slice(), &sub_dir, "post").unwrap()).unwrap();
+    let sub_ps = sfnt.parse_ps_name(sfnt.require_table(sub1.bytes.as_slice(), &sub_dir, "name").unwrap()).unwrap();
+    let sub_cmap = cmap.parse_cmap(sfnt.require_table(sub1.bytes.as_slice(), &sub_dir, "cmap").unwrap()).unwrap();
+
+    debug.assert(sub_head.index_to_loc_format == LOCA_FORMAT_LONG, "subset uses long loca");
+    debug.assert(sub_maxp.num_glyphs == 3, "num_glyphs == 3");
+    debug.assert(sub_hhea.num_h_metrics == 3, "num_h_metrics == 3");
+    debug.assert(sub_hmtx.advances[0] == 500 && sub_hmtx.lsbs[0] == 0, "new gid 0 hmtx");
+    debug.assert(sub_hmtx.advances[1] == 300 && sub_hmtx.lsbs[1] == 20, "new gid 1 (old 2) hmtx");
+    debug.assert(sub_hmtx.advances[2] == 650 && sub_hmtx.lsbs[2] == 40, "new gid 2 (old 4) hmtx");
+    debug.assert(sub_post.italic_angle == -65536, "post italic_angle preserved");
+    let sub_post_bytes = sfnt.require_table(sub1.bytes.as_slice(), &sub_dir, "post").unwrap();
+    debug.assert(sub_post_bytes.len() == POST_HEADER_LEN, "post converted to 32-byte Format 3.0");
+    debug.assert(sfnt.read_u32(sub_post_bytes, 0).unwrap() == POST_FORMAT_3_0, "post version 3.0");
+    debug.assert(sub_ps.as_str().eq("ClefSubset-Regular"), "ps_name preserved");
+    debug.assert(sub_cmap.has_format4 && !sub_cmap.has_format12, "BMP-only subset emits format 4 only");
+    debug.assert(cmap.glyph_id(&sub_cmap, 0x42) == 2, "B maps to new gid 2");
+    debug.assert(cmap.glyph_id(&sub_cmap, 0x41) == 0, "unused A unmapped");
+
+    // Verify SFNT directory records are sorted ascending and per-table checksums match
+    let mut prev_tag: u32 = 0;
+    let head_tag = sfnt.make_tag("head");
+    for i in 0..sub_dir.tables.len() {
+        let span = sub_dir.tables[i];
+        debug.assert(i == 0 || span.tag > prev_tag, "SFNT table directory sorted by tag");
+        prev_tag = span.tag;
+        let rec_csum = sfnt.read_u32(sub1.bytes.as_slice(), SFNT_HEADER_SIZE + i * SFNT_RECORD_SIZE + 4).unwrap();
+        let tbl_slice = sfnt.table_bytes(sub1.bytes.as_slice(), span).unwrap();
+        if span.tag == head_tag {
+            let mut zeroed_head = vec.Vec.from_slice(tbl_slice);
+            write_u32_at(&mut zeroed_head, HEAD_CHECKSUM_ADJ_OFF, 0);
+            debug.assert(rec_csum == calc_table_checksum(zeroed_head.as_slice()), "head table checksum");
+        } else {
+            debug.assert(rec_csum == calc_table_checksum(tbl_slice), "table checksum matches");
+        }
+    }
+
+    // Verify component GID in subsetted glyf was rewritten from 2 -> 1
+    let sub_loca = sfnt.require_table(sub1.bytes.as_slice(), &sub_dir, "loca").unwrap();
+    let sub_glyf = sfnt.require_table(sub1.bytes.as_slice(), &sub_dir, "glyf").unwrap();
+    let sub_offsets = parse_loca(sub_loca, 3, sub_head.index_to_loc_format, sub_glyf.len()).unwrap();
+    let comp_start = sub_offsets[2];
+    debug.assert(sfnt.read_i16(sub_glyf, comp_start).unwrap() == -1, "new gid 2 is composite");
+    let rewritten_comp_gid = sfnt.read_u16(sub_glyf, comp_start + GLYPH_HEADER_SIZE + 2).unwrap();
+    debug.assert(rewritten_comp_gid == 1, "component GID rewritten 2 -> 1");
+
+    // Case 2: Subset BMP ('A') + non-BMP (U+1F600) -> keeps {0, 1, 6} -> remaps to {0, 1, 2}, emits Format 4 + Format 12
+    let used_emoji: [u32; 2] = [0x1F600, 0x41];
+    let sub2 = subset_truetype(orig_sfnt.as_slice(), &used_emoji).unwrap();
+    debug.assert(calc_table_checksum(sub2.bytes.as_slice()) == HEAD_CHECKSUM_MAGIC, "sub2 checksum valid");
+    let sub2_dir = sfnt.parse_directory(sub2.bytes.as_slice()).unwrap();
+    let sub2_cmap = cmap.parse_cmap(sfnt.require_table(sub2.bytes.as_slice(), &sub2_dir, "cmap").unwrap()).unwrap();
+    debug.assert(sub2_cmap.has_format4 && sub2_cmap.has_format12, "non-BMP subset emits format 4 and format 12");
+    debug.assert(cmap.glyph_id(&sub2_cmap, 0x41) == 1, "A -> new gid 1");
+    debug.assert(cmap.glyph_id(&sub2_cmap, 0x1F600) == 2, "U+1F600 -> new gid 2");
+    debug.assert(cmap.glyph_id(&sub2_cmap, 0x42) == 0, "unused B -> 0");
+}
+
+test fn subset_composite_multi_component_flags_and_nested() {
+    // Test nested composite + all flag combinations (word args, scale, xy scale, 2x2 matrix) + empty glyph
+    // GID 0: .notdef
+    // GID 1: unused glyph (forces all kept component GIDs >= 2 to shift down by 1!)
+    // GID 2: leaf A
+    // GID 3: leaf B (empty 0-byte glyph like space)
+    // GID 4: leaf C
+    // GID 5: intermediate composite referencing GID 4 with 2x2 matrix + word args
+    // GID 6: top composite ('X' = 0x58) referencing GID 2 (byte args + scale), GID 3 (word args + xy scale), GID 5 (byte args)
+    let mut glyf = vec.Vec::<u8>.new();
+    let mut loca = vec.Vec::<u8>.new();
+
+    let g0 = test_make_simple_glyph(1, 4);
+    let g1 = test_make_simple_glyph(1, 20); // unused
+    let g2 = test_make_simple_glyph(1, 4);
+    let g3 = vec.Vec::<u8>.new(); // empty glyph
+    let g4 = test_make_simple_glyph(1, 4);
+
+    // GID 5 -> component 4 with ARG_1_AND_2_ARE_WORDS (0x0001) + WE_HAVE_A_TWO_BY_TWO (0x0080)
+    let mut g5 = vec.Vec::<u8>.new();
+    sfnt.push_i16(&mut g5, -1);
+    sfnt.push_zeros(&mut g5, 8);
+    sfnt.push_u16(&mut g5, COMP_FLAG_ARG_1_AND_2_ARE_WORDS | COMP_FLAG_WE_HAVE_A_TWO_BY_TWO);
+    sfnt.push_u16(&mut g5, 4);
+    sfnt.push_i16(&mut g5, 100);
+    sfnt.push_i16(&mut g5, -50);
+    sfnt.push_zeros(&mut g5, 8); // 4 F2Dot14 values
+
+    // GID 6 -> 3 components:
+    // comp 0: GID 2, MORE_COMPONENTS | WE_HAVE_A_SCALE (2 byte args + 2 byte scale)
+    // comp 1: GID 3, MORE_COMPONENTS | ARG_1_AND_2_ARE_WORDS | WE_HAVE_AN_X_AND_Y_SCALE (4 byte args + 4 byte scale)
+    // comp 2: GID 5, 0 (2 byte args)
+    let mut g6 = vec.Vec::<u8>.new();
+    sfnt.push_i16(&mut g6, -1);
+    sfnt.push_zeros(&mut g6, 8);
+    // comp 0 (offset 10)
+    sfnt.push_u16(&mut g6, COMP_FLAG_MORE_COMPONENTS | COMP_FLAG_WE_HAVE_A_SCALE);
+    sfnt.push_u16(&mut g6, 2);
+    sfnt.push_u16(&mut g6, 0x0102); // byte args
+    sfnt.push_u16(&mut g6, 0x4000); // scale 1.0
+    // comp 1 (offset 18)
+    sfnt.push_u16(&mut g6, COMP_FLAG_MORE_COMPONENTS | COMP_FLAG_ARG_1_AND_2_ARE_WORDS | COMP_FLAG_WE_HAVE_AN_X_AND_Y_SCALE);
+    sfnt.push_u16(&mut g6, 3);
+    sfnt.push_i16(&mut g6, 10);
+    sfnt.push_i16(&mut g6, 20);
+    sfnt.push_u16(&mut g6, 0x4000);
+    sfnt.push_u16(&mut g6, 0x4000);
+    // comp 2 (offset 30)
+    sfnt.push_u16(&mut g6, 0);
+    sfnt.push_u16(&mut g6, 5);
+    sfnt.push_u16(&mut g6, 0x0304);
+
+    let mut glyphs = vec.Vec::<vec.Vec<u8>>.new();
+    glyphs.push(g0);
+    glyphs.push(g1);
+    glyphs.push(g2);
+    glyphs.push(g3);
+    glyphs.push(g4);
+    glyphs.push(g5);
+    glyphs.push(g6);
+
+    for g in &glyphs {
+        sfnt.push_u32(&mut loca, glyf.len() as% u32);
+        glyf.extend_from_slice(g.as_slice());
+        let rem = glyf.len() & 3;
+        if rem != 0 {
+            sfnt.push_zeros(&mut glyf, 4 - rem);
+        }
+    }
+    sfnt.push_u32(&mut loca, glyf.len() as% u32);
+
+    let mut hmtx = vec.Vec::<u8>.new();
+    for i in 0usize..7 {
+        sfnt.push_u16(&mut hmtx, (500 + i * 50) as% u16);
+        sfnt.push_i16(&mut hmtx, 0);
+    }
+
+    let mut cmap_entries = vec.Vec::<CodepointGid>.new();
+    cmap_entries.push(CodepointGid.{ cp: 0x58, gid: 6 }); // 'X' -> 6
+    let cmap_tbl = rebuild_cmap(cmap_entries.as_slice());
+
+    let mut fpgm_tbl = vec.Vec::<u8>.new();
+    fpgm_tbl.push(0xB0);
+    fpgm_tbl.push(0x01);
+
+    let mut tables = vec.Vec::<TableChunk>.new();
+    tables.push(TableChunk.{ tag: sfnt.make_tag("cmap"), bytes: cmap_tbl });
+    tables.push(TableChunk.{ tag: sfnt.make_tag("fpgm"), bytes: fpgm_tbl });
+    tables.push(TableChunk.{ tag: sfnt.make_tag("glyf"), bytes: glyf });
+    tables.push(TableChunk.{ tag: sfnt.make_tag("head"), bytes: test_make_head(LOCA_FORMAT_LONG) });
+    tables.push(TableChunk.{ tag: sfnt.make_tag("hhea"), bytes: test_make_hhea(7) });
+    tables.push(TableChunk.{ tag: sfnt.make_tag("hmtx"), bytes: hmtx });
+    tables.push(TableChunk.{ tag: sfnt.make_tag("loca"), bytes: loca });
+    tables.push(TableChunk.{ tag: sfnt.make_tag("maxp"), bytes: test_make_maxp(7) });
+    tables.push(TableChunk.{ tag: sfnt.make_tag("post"), bytes: test_make_post() });
+
+    let sfnt_in = test_build_sfnt(SFNT_TRUETYPE_VERSION, tables.as_slice());
+    let used: [u32; 1] = [0x58];
+    let sub = subset_truetype(sfnt_in.as_slice(), &used).unwrap();
+
+    // Kept: {0, 2, 3, 4, 5, 6} -> remapped to {0, 1, 2, 3, 4, 5}
+    debug.assert(sub.new_to_old.len() == 6, "6 glyphs kept (GID 1 dropped)");
+    debug.assert(sub.new_to_old[1] == 2 && sub.new_to_old[5] == 6, "GIDs shifted down by 1");
+    debug.assert(calc_table_checksum(sub.bytes.as_slice()) == HEAD_CHECKSUM_MAGIC, "nested composite checksum valid");
+
+    // Verify all rewritten component GIDs in subsetted glyf and optional fpgm copied
+    let sub_dir = sfnt.parse_directory(sub.bytes.as_slice()).unwrap();
+    let sub_fpgm = sfnt.require_table(sub.bytes.as_slice(), &sub_dir, "fpgm").unwrap();
+    debug.assert(sub_fpgm.len() == 2 && sub_fpgm[0] == 0xB0 && sub_fpgm[1] == 0x01, "optional fpgm copied");
+
+    let sub_loca = sfnt.require_table(sub.bytes.as_slice(), &sub_dir, "loca").unwrap();
+    let sub_glyf = sfnt.require_table(sub.bytes.as_slice(), &sub_dir, "glyf").unwrap();
+    let sub_offs = parse_loca(sub_loca, 6, LOCA_FORMAT_LONG, sub_glyf.len()).unwrap();
+    debug.assert(sub_offs[2] == sub_offs[3], "empty glyph preserved with 0 length");
+
+    // New GID 4 (old 5) should reference new GID 3 (old 4)
+    debug.assert(sfnt.read_u16(sub_glyf, sub_offs[4] + 12).unwrap() == 3, "g5 comp 4 -> 3");
+    // New GID 5 (old 6) should reference new GIDs 1 (old 2), 2 (old 3), 4 (old 5)
+    debug.assert(sfnt.read_u16(sub_glyf, sub_offs[5] + 12).unwrap() == 1, "g6 comp0 2 -> 1");
+    debug.assert(sfnt.read_u16(sub_glyf, sub_offs[5] + 20).unwrap() == 2, "g6 comp1 3 -> 2");
+    debug.assert(sfnt.read_u16(sub_glyf, sub_offs[5] + 32).unwrap() == 4, "g6 comp2 5 -> 4");
+
+    // Also test empty used_codepoints keeps only .notdef (gid 0)
+    let empty_cps: [u32; 0] = [];
+    let sub_empty = subset_truetype(sfnt_in.as_slice(), &empty_cps).unwrap();
+    debug.assert(sub_empty.new_to_old.len() == 1 && sub_empty.new_to_old[0] == 0, "empty cps keeps only gid 0");
+    let empty_dir = sfnt.parse_directory(sub_empty.bytes.as_slice()).unwrap();
+    let empty_cmap = cmap.parse_cmap(sfnt.require_table(sub_empty.bytes.as_slice(), &empty_dir, "cmap").unwrap()).unwrap();
+    debug.assert(cmap.glyph_id(&empty_cmap, 0x58) == 0, "empty cmap maps X to 0");
+}
+
+test fn subset_error_paths() {
+    // Missing glyf/loca -> MissingTable
+    let mut hmtx = vec.Vec::<u8>.new();
+    sfnt.push_u16(&mut hmtx, 600);
+    sfnt.push_i16(&mut hmtx, 0);
+    let mut cmap_entries = vec.Vec::<CodepointGid>.new();
+    cmap_entries.push(CodepointGid.{ cp: 0x41, gid: 0 });
+
+    let mut no_glyf = vec.Vec::<TableChunk>.new();
+    no_glyf.push(TableChunk.{ tag: sfnt.make_tag("cmap"), bytes: rebuild_cmap(cmap_entries.as_slice()) });
+    no_glyf.push(TableChunk.{ tag: sfnt.make_tag("head"), bytes: test_make_head(LOCA_FORMAT_SHORT) });
+    no_glyf.push(TableChunk.{ tag: sfnt.make_tag("hhea"), bytes: test_make_hhea(1) });
+    no_glyf.push(TableChunk.{ tag: sfnt.make_tag("hmtx"), bytes: hmtx });
+    no_glyf.push(TableChunk.{ tag: sfnt.make_tag("maxp"), bytes: test_make_maxp(1) });
+    let sfnt_no_glyf = test_build_sfnt(SFNT_TRUETYPE_VERSION, no_glyf.as_slice());
+    let cps: [u32; 1] = [0x41];
+    debug.assert(
+        match subset_truetype(sfnt_no_glyf.as_slice(), &cps) {
+            Result.Err(sfnt.FontError.MissingTable) => true,
+            _ => false,
+        },
+        "missing loca/glyf returns MissingTable",
+    );
+
+    // Non-monotonic loca -> InvalidTable
+    let mut bad_loca = vec.Vec::<u8>.new();
+    sfnt.push_u32(&mut bad_loca, 12);
+    sfnt.push_u32(&mut bad_loca, 4);
+    debug.assert(
+        match parse_loca(bad_loca.as_slice(), 1, LOCA_FORMAT_LONG, 16) {
+            Result.Err(sfnt.FontError.InvalidTable) => true,
+            _ => false,
+        },
+        "decreasing loca offsets returns InvalidTable",
+    );
+
+    // Out-of-bounds loca offset -> UnexpectedEof
+    let mut oob_loca = vec.Vec::<u8>.new();
+    sfnt.push_u32(&mut oob_loca, 0);
+    sfnt.push_u32(&mut oob_loca, 32);
+    debug.assert(
+        match parse_loca(oob_loca.as_slice(), 1, LOCA_FORMAT_LONG, 16) {
+            Result.Err(sfnt.FontError.UnexpectedEof) => true,
+            _ => false,
+        },
+        "loca offset past glyf returns UnexpectedEof",
+    );
+
+    // Short-format loca: values are doubled; a decrease anywhere is InvalidTable.
+    let short_loca: [u8; 8] = [0x00, 0x00, 0x00, 0x05, 0x80, 0x00, 0x80, 0x00];
+    let offs = parse_loca(&short_loca, 3, LOCA_FORMAT_SHORT, 0x10000).unwrap();
+    debug.assert(offs.len() == 4 && offs[0] == 0 && offs[1] == 10 && offs[2] == 0x10000 && offs[3] == 0x10000, "short loca decode");
+    let bad_short: [u8; 6] = [0x00, 0x00, 0x00, 0x08, 0x00, 0x04];
+    debug.assert(
+        match parse_loca(&bad_short, 2, LOCA_FORMAT_SHORT, 64) {
+            Result.Err(sfnt.FontError.InvalidTable) => true,
+            _ => false,
+        },
+        "decreasing short loca offsets returns InvalidTable",
+    );
+    debug.assert(
+        match parse_loca(&bad_short, 3, LOCA_FORMAT_SHORT, 64) {
+            Result.Err(sfnt.FontError.UnexpectedEof) => true,
+            _ => false,
+        },
+        "truncated short loca returns UnexpectedEof",
+    );
+}
+
+test fn subset_cff_otto_returns_unsupported() {
+    let mut hmtx = vec.Vec::<u8>.new();
+    sfnt.push_u16(&mut hmtx, 600);
+    sfnt.push_i16(&mut hmtx, 0);
+
+    let mut cmap_entries = vec.Vec::<CodepointGid>.new();
+    cmap_entries.push(CodepointGid.{ cp: 0x41, gid: 0 });
+
+    let mut tables = vec.Vec::<TableChunk>.new();
+    tables.push(TableChunk.{ tag: sfnt.make_tag("cmap"), bytes: rebuild_cmap(cmap_entries.as_slice()) });
+    tables.push(TableChunk.{ tag: sfnt.make_tag("head"), bytes: test_make_head(LOCA_FORMAT_SHORT) });
+    tables.push(TableChunk.{ tag: sfnt.make_tag("hhea"), bytes: test_make_hhea(1) });
+    tables.push(TableChunk.{ tag: sfnt.make_tag("hmtx"), bytes: hmtx });
+    tables.push(TableChunk.{ tag: sfnt.make_tag("maxp"), bytes: test_make_maxp(1) });
+    tables.push(TableChunk.{ tag: sfnt.make_tag("post"), bytes: test_make_post() });
+
+    let otto = test_build_sfnt(sfnt.make_tag("OTTO"), tables.as_slice());
+    let cps: [u32; 1] = [0x41];
+    let res = subset_truetype(otto.as_slice(), &cps);
+    let is_unsupported = match res {
+        Result.Err(sfnt.FontError.UnsupportedSfnt) => true,
+        _ => false,
+    };
+    debug.assert(is_unsupported, "CFF OTTO returns UnsupportedSfnt");
+}
+
+test fn cmap_format4_overflow_falls_back_to_format12() {
+    // 8200 non-contiguous BMP codepoints -> 8201 segments -> Format 4 sub_len > 65535 -> Format 12 fallback.
+    let mut mappings = vec.Vec::<CodepointGid>.with_capacity(8200);
+    for i in 0..8200u32 {
+        mappings.push(CodepointGid.{ cp: 0x0100 + i * 2, gid: ((i + 1) as% u16) });
+    }
+    debug.assert(build_cmap_format4(mappings.as_slice()).is_none(), "format 4 overflows > 65535 bytes");
+    let cmap_bytes = rebuild_cmap(mappings.as_slice());
+    let parsed = cmap.parse_cmap(cmap_bytes.as_slice()).unwrap();
+    debug.assert(parsed.glyph_id(0x0100) == 1, "first glyph lookup via format 12");
+    debug.assert(parsed.glyph_id(0x0100 + 8199 * 2) == 8200, "last glyph lookup via format 12");
+}

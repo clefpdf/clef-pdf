@@ -1,0 +1,670 @@
+// PDF 1.7 §8.11 Optional Content Groups (OCG / Layers).
+
+import cos.doc;
+import cos.types;
+import cos.writer;
+import doc.ops;
+import error;
+import std.debug;
+import std.idx;
+import std.mem;
+import std.string;
+import std.vec;
+
+pub enum OcBaseState {
+    On,
+    Off,
+    Unchanged,
+}
+
+impl Copy for OcBaseState {}
+
+pub struct OcGroup {
+    pub name: string.String,
+    pub intent: string.String,
+    pub visible: bool,
+    pub locked: bool,
+}
+
+pub struct OcConfig {
+    pub name: string.String,
+    pub base_state: OcBaseState,
+    pub groups: vec.Vec<OcGroup>,
+}
+
+pub fn oc_group(name: &str, visible: bool) -> OcGroup {
+    return OcGroup.{
+        name: string.String.from_str(name),
+        intent: string.String.from_str("View"),
+        visible: visible,
+        locked: false,
+    };
+}
+
+pub fn oc_group_full(name: &str, intent: &str, visible: bool, locked: bool) -> OcGroup {
+    return OcGroup.{
+        name: string.String.from_str(name),
+        intent: string.String.from_str(intent),
+        visible: visible,
+        locked: locked,
+    };
+}
+
+pub fn clone_oc_group(g: &OcGroup) -> OcGroup {
+    return OcGroup.{
+        name: string.String.from_str(g.name.as_str()),
+        intent: string.String.from_str(g.intent.as_str()),
+        visible: g.visible,
+        locked: g.locked,
+    };
+}
+
+fn read_ref_array_nums(
+    d: &mut doc.PdfDocument,
+    dict_id: idx.Id<types.ObjSlot>,
+    key: &str,
+) -> Result<vec.Vec<u32>, error.PdfError> {
+    let mut nums = vec.Vec::<u32>.new();
+    let mut arr_raw = idx.Id::<types.ObjSlot>.none();
+    match d.store.dict_get(dict_id, key) {
+        Option.Some(id) => { arr_raw = id; }
+        Option.None => { return Result.Ok(nums); }
+    }
+    let arr_id = d.resolve_obj_id(arr_raw)?;
+    match d.store.get(arr_id) {
+        types.CosObj.Array(items) => {
+            for item in items {
+                match d.store.get(*item) {
+                    types.CosObj.Ref(r) => {
+                        nums.push(r.num);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        _ => {}
+    }
+    return Result.Ok(nums);
+}
+
+fn read_text_entry(d: &mut doc.PdfDocument, dict_id: idx.Id<types.ObjSlot>, key: &str) -> Result<string.String, error.PdfError> {
+    let mut raw_id = idx.Id::<types.ObjSlot>.none();
+    match d.store.dict_get(dict_id, key) {
+        Option.Some(id) => { raw_id = id; }
+        Option.None => { return Result.Ok(string.String.new()); }
+    }
+    let val_id = d.resolve_obj_id(raw_id)?;
+    return match d.store.get(val_id) {
+        types.CosObj.Str(bytes) => Result.Ok(ops.decode_pdf_text_string(bytes.as_slice())),
+        _ => Result.Ok(string.String.new()),
+    };
+}
+
+pub fn read_ocgs_from_doc(
+    d: &mut doc.PdfDocument,
+) -> Result<OcConfig, error.PdfError> {
+    let mut cfg = OcConfig.{
+        name: string.String.from_str("Default"),
+        base_state: OcBaseState.On,
+        groups: vec.Vec::<OcGroup>.new(),
+    };
+
+    let Option.Some(root_ref) = d.trailer_ref("Root") else {
+        return Result.Ok(cfg);
+    };
+    let cat_id = d.get_object(root_ref.num)?;
+    let Option.Some(oc_props_raw) = d.store.dict_get(cat_id, "OCProperties") else {
+        return Result.Ok(cfg);
+    };
+    let oc_props_id = d.resolve_obj_id(oc_props_raw)?;
+
+    let mut on_nums = vec.Vec::<u32>.new();
+    let mut off_nums = vec.Vec::<u32>.new();
+    let mut locked_nums = vec.Vec::<u32>.new();
+
+    match d.store.dict_get(oc_props_id, "D") {
+        Option.Some(d_raw) => {
+            let d_id = d.resolve_obj_id(d_raw)?;
+            let d_name = read_text_entry(d, d_id, "Name")?;
+            if !d_name.is_empty() {
+                cfg.name = d_name;
+            }
+            match d.store.dict_get(d_id, "BaseState") {
+                Option.Some(bs_raw) => {
+                    let bs_id = d.resolve_obj_id(bs_raw)?;
+                    match d.store.get(bs_id) {
+                        types.CosObj.Name(s) => {
+                            cfg.base_state = match s.as_str() {
+                                "OFF" => OcBaseState.Off,
+                                "Unchanged" => OcBaseState.Unchanged,
+                                _ => OcBaseState.On,
+                            };
+                        }
+                        _ => {}
+                    }
+                }
+                Option.None => {}
+            }
+            on_nums = read_ref_array_nums(d, d_id, "ON")?;
+            off_nums = read_ref_array_nums(d, d_id, "OFF")?;
+            locked_nums = read_ref_array_nums(d, d_id, "Locked")?;
+        }
+        Option.None => {}
+    }
+
+    let ocg_nums = read_ref_array_nums(d, oc_props_id, "OCGs")?;
+    let default_visible = match cfg.base_state {
+        OcBaseState.Off => false,
+        _ => true,
+    };
+
+    for onum_ref in &ocg_nums {
+        let onum = *onum_ref;
+        let ocg_id = d.get_object(onum)?;
+        let gname = read_text_entry(d, ocg_id, "Name")?;
+
+        let mut intent = string.String.from_str("View");
+        match d.store.dict_get(ocg_id, "Intent") {
+            Option.Some(in_raw) => {
+                let in_id = d.resolve_obj_id(in_raw)?;
+                let mut first_raw = idx.Id::<types.ObjSlot>.none();
+                let mut has_first = false;
+                match d.store.get(in_id) {
+                    types.CosObj.Name(s) => {
+                        intent = string.String.from_str(s.as_str());
+                    }
+                    types.CosObj.Array(arr) => {
+                        if !arr.is_empty() {
+                            first_raw = arr[0];
+                            has_first = true;
+                        }
+                    }
+                    _ => {}
+                }
+                if has_first {
+                    let first_id = d.resolve_obj_id(first_raw)?;
+                    match d.store.get(first_id) {
+                        types.CosObj.Name(s) => {
+                            intent = string.String.from_str(s.as_str());
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            Option.None => {}
+        }
+
+        let mut visible = default_visible;
+        if on_nums.as_slice().find(onum).is_some() {
+            visible = true;
+        }
+        if off_nums.as_slice().find(onum).is_some() {
+            visible = false;
+        }
+        let locked = locked_nums.as_slice().find(onum).is_some();
+
+        cfg.groups.push(OcGroup.{
+            name: gname,
+            intent: intent,
+            visible: visible,
+            locked: locked,
+        });
+    }
+
+    return Result.Ok(cfg);
+}
+
+pub fn read_ocgs_maybe_pw(
+    pdf_bytes: &[u8],
+    password_opt: Option<&[u8]>,
+) -> Result<OcConfig, error.PdfError> {
+    let mut d = doc.open_maybe_with_password(vec.Vec.from_slice(pdf_bytes), password_opt)?;
+    return read_ocgs_from_doc(&mut d);
+}
+
+pub fn read_ocgs(pdf_bytes: &[u8]) -> Result<OcConfig, error.PdfError> {
+    return read_ocgs_maybe_pw(pdf_bytes, Option.None);
+}
+
+fn attach_ocg_properties_to_page(
+    store: &mut types.CosStore,
+    objs: &[writer.IndirectObj],
+    page_id: idx.Id<types.ObjSlot>,
+    ocg_refs: &[types.ObjRef],
+) {
+    let mut res_id = idx.Id::<types.ObjSlot>.none();
+    let mut has_res = false;
+    match store.dict_get(page_id, "Resources") {
+        Option.Some(rid) => {
+            has_res = true;
+            match store.get(rid) {
+                types.CosObj.Ref(r) => {
+                    match ops.find_dst_obj_id(objs, r.num) {
+                        Option.Some(resolved) => { res_id = resolved; }
+                        Option.None => { has_res = false; }
+                    }
+                }
+                types.CosObj.Dict(_) => { res_id = rid; }
+                _ => { has_res = false; }
+            }
+        }
+        Option.None => {}
+    }
+
+    let mut prop_entries = vec.Vec::<types.DictEntry>.new();
+    let mut existing_prop_id = idx.Id::<types.ObjSlot>.none();
+    let mut merge_existing_prop = false;
+    if has_res {
+        match store.dict_get(res_id, "Properties") {
+            Option.Some(pid) => {
+                match store.get(pid) {
+                    types.CosObj.Ref(r) => {
+                        match ops.find_dst_obj_id(objs, r.num) {
+                            Option.Some(resolved) => {
+                                existing_prop_id = resolved;
+                                merge_existing_prop = true;
+                            }
+                            Option.None => {}
+                        }
+                    }
+                    types.CosObj.Dict(_) => {
+                        existing_prop_id = pid;
+                        merge_existing_prop = true;
+                    }
+                    _ => {}
+                }
+            }
+            Option.None => {}
+        }
+    }
+
+    let mut ref_ids = vec.Vec::<idx.Id<types.ObjSlot>>.with_capacity(ocg_refs.len());
+    for oref in ocg_refs {
+        ref_ids.push(store.add_ref(*oref));
+    }
+
+    if merge_existing_prop {
+        match store.get_mut(existing_prop_id) {
+            types.CosObj.Dict(entries) => {
+                for i in 0..ocg_refs.len() {
+                    let idx1 = i + 1;
+                    types.entries_set(entries, f"OC{idx1}", ref_ids[i]);
+                }
+                return;
+            }
+            _ => {}
+        }
+    }
+
+    for i in 0..ocg_refs.len() {
+        let idx1 = i + 1;
+        types.entries_set(&mut prop_entries, f"OC{idx1}", ref_ids[i]);
+    }
+    let prop_dict_id = store.add_dict(prop_entries);
+
+    if has_res {
+        match store.get_mut(res_id) {
+            types.CosObj.Dict(entries) => {
+                types.entries_set(entries, "Properties", prop_dict_id);
+                return;
+            }
+            _ => {}
+        }
+    }
+
+    let mut new_res = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut new_res, "Properties", prop_dict_id);
+    let new_res_id = store.add_dict(new_res);
+    match store.get_mut(page_id) {
+        types.CosObj.Dict(entries) => {
+            types.entries_set(entries, "Resources", new_res_id);
+        }
+        _ => {}
+    }
+}
+
+pub fn write_ocgs_to_store(
+    store: &mut types.CosStore,
+    objs: &mut vec.Vec<writer.IndirectObj>,
+    next_num: &mut u32,
+    cat_dict_id: idx.Id<types.ObjSlot>,
+    page_ids: &[idx.Id<types.ObjSlot>],
+    groups: &[OcGroup],
+) -> vec.Vec<types.ObjRef> {
+    let mut ocg_refs = vec.Vec::<types.ObjRef>.with_capacity(groups.len());
+    if groups.len() == 0 {
+        return ocg_refs;
+    }
+
+    let mut all_arr = vec.Vec::<idx.Id<types.ObjSlot>>.with_capacity(groups.len());
+    let mut order_arr = vec.Vec::<idx.Id<types.ObjSlot>>.with_capacity(groups.len());
+    let mut on_arr = vec.Vec::<idx.Id<types.ObjSlot>>.new();
+    let mut off_arr = vec.Vec::<idx.Id<types.ObjSlot>>.new();
+    let mut locked_arr = vec.Vec::<idx.Id<types.ObjSlot>>.new();
+
+    for g in groups {
+        let oref = types.ObjRef.{ num: *next_num, gen: 0 };
+        *next_num = *next_num + 1;
+
+        let mut od = vec.Vec::<types.DictEntry>.new();
+        types.entries_set(&mut od, "Type", store.add_name("OCG"));
+        let encoded_name = ops.encode_pdf_text_string(g.name.as_str());
+        types.entries_set(&mut od, "Name", store.add_str_vec(encoded_name));
+        let intent_str = if g.intent.is_empty() then "View" else g.intent.as_str();
+        types.entries_set(&mut od, "Intent", store.add_name(intent_str));
+        let od_id = store.add_dict(od);
+        objs.push(writer.IndirectObj.{ obj_ref: oref, id: od_id });
+
+        ocg_refs.push(oref);
+        all_arr.push(store.add_ref(oref));
+        order_arr.push(store.add_ref(oref));
+        if g.visible {
+            on_arr.push(store.add_ref(oref));
+        } else {
+            off_arr.push(store.add_ref(oref));
+        }
+        if g.locked {
+            locked_arr.push(store.add_ref(oref));
+        }
+    }
+
+    let mut d_dict = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut d_dict, "Name", store.add_str(mem.str_bytes("Default")));
+    types.entries_set(&mut d_dict, "BaseState", store.add_name("ON"));
+    types.entries_set(&mut d_dict, "ON", store.add_array(on_arr));
+    types.entries_set(&mut d_dict, "OFF", store.add_array(off_arr));
+    types.entries_set(&mut d_dict, "Order", store.add_array(order_arr));
+    if !locked_arr.is_empty() {
+        types.entries_set(&mut d_dict, "Locked", store.add_array(locked_arr));
+    }
+
+    let mut oc_props = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut oc_props, "OCGs", store.add_array(all_arr));
+    types.entries_set(&mut oc_props, "D", store.add_dict(d_dict));
+    let oc_props_id = store.add_dict(oc_props);
+
+    match store.get_mut(cat_dict_id) {
+        types.CosObj.Dict(entries) => {
+            types.entries_set(entries, "OCProperties", oc_props_id);
+        }
+        _ => {}
+    }
+
+    for pid in page_ids {
+        attach_ocg_properties_to_page(store, objs.as_slice(), *pid, ocg_refs.as_slice());
+    }
+
+    return ocg_refs;
+}
+
+pub fn try_set_ocg_visible_incremental(
+    d: &mut doc.PdfDocument,
+    target_name: &str,
+    visible: bool,
+) -> Result<Option<(vec.Vec<u8>, vec.Vec<(u32, u16, usize)>, u32)>, error.PdfError> {
+    let Option.Some(meta) = d.prepare_incremental() else {
+        return Result.Ok(Option.None);
+    };
+
+    let cat_id = d.get_object(meta.root_ref.num)?;
+    let Option.Some(oc_props_raw) = d.store.dict_get(cat_id, "OCProperties") else {
+        return Result.Ok(Option.None);
+    };
+    let mut oc_props_ref_opt: Option<types.ObjRef> = Option.None;
+    let mut oc_props_id = oc_props_raw;
+    match d.store.get(oc_props_raw) {
+        types.CosObj.Ref(r) => {
+            oc_props_ref_opt = Option.Some(*r);
+            oc_props_id = d.get_object(r.num)?;
+        }
+        types.CosObj.Dict(_) => {}
+        _ => { return Result.Ok(Option.None); }
+    }
+
+    let Option.Some(d_raw) = d.store.dict_get(oc_props_id, "D") else {
+        return Result.Ok(Option.None);
+    };
+    let mut d_ref_opt: Option<types.ObjRef> = Option.None;
+    let mut d_id = d_raw;
+    match d.store.get(d_raw) {
+        types.CosObj.Ref(r) => {
+            d_ref_opt = Option.Some(*r);
+            d_id = d.get_object(r.num)?;
+        }
+        types.CosObj.Dict(_) => {}
+        _ => { return Result.Ok(Option.None); }
+    }
+
+    let ocg_nums = read_ref_array_nums(d, oc_props_id, "OCGs")?;
+    if ocg_nums.is_empty() {
+        return Result.Ok(Option.None);
+    }
+
+    let mut default_visible = true;
+    match d.store.dict_get(d_id, "BaseState") {
+        Option.Some(bs_raw) => {
+            let bs_id = d.resolve_obj_id(bs_raw)?;
+            match d.store.get(bs_id) {
+                types.CosObj.Name(s) => {
+                    if s.as_str().eq("OFF") {
+                        default_visible = false;
+                    }
+                }
+                _ => {}
+            }
+        }
+        Option.None => {}
+    }
+
+    let on_nums = read_ref_array_nums(d, d_id, "ON")?;
+    let off_nums = read_ref_array_nums(d, d_id, "OFF")?;
+
+    let mut vis_list = vec.Vec::<bool>.with_capacity(ocg_nums.len());
+    for onum_ref in &ocg_nums {
+        let onum = *onum_ref;
+        let ocg_id = d.get_object(onum)?;
+        let gname = read_text_entry(d, ocg_id, "Name")?;
+        let mut cur_vis = default_visible;
+        if on_nums.as_slice().find(onum).is_some() {
+            cur_vis = true;
+        }
+        if off_nums.as_slice().find(onum).is_some() {
+            cur_vis = false;
+        }
+        if gname.as_str().eq(target_name) {
+            cur_vis = visible;
+        }
+        vis_list.push(cur_vis);
+    }
+
+    let mut tmp_store = types.CosStore.new();
+    let mut updated_objs = vec.Vec::<writer.IndirectObj>.new();
+
+    let mut new_on = vec.Vec::<idx.Id<types.ObjSlot>>.new();
+    let mut new_off = vec.Vec::<idx.Id<types.ObjSlot>>.new();
+    for i in 0..ocg_nums.len() {
+        let ref_id = tmp_store.add_ref(types.ObjRef.{ num: ocg_nums[i], gen: 0 });
+        if vis_list[i] {
+            new_on.push(ref_id);
+        } else {
+            new_off.push(ref_id);
+        }
+    }
+    let on_arr_id = tmp_store.add_array(new_on);
+    let off_arr_id = tmp_store.add_array(new_off);
+
+    match d_ref_opt {
+        Option.Some(d_ref) => {
+            let cloned_d = doc.clone_cos_obj_shallow(&d.store, d.src_bytes(), &mut tmp_store, d_id, 0);
+            match tmp_store.get_mut(cloned_d) {
+                types.CosObj.Dict(es) => {
+                    types.entries_set(es, "ON", on_arr_id);
+                    types.entries_set(es, "OFF", off_arr_id);
+                }
+                _ => { return Result.Ok(Option.None); }
+            }
+            updated_objs.push(writer.IndirectObj.{ obj_ref: d_ref, id: cloned_d });
+        }
+        Option.None => {
+            let target_ref = match oc_props_ref_opt {
+                Option.Some(r) => r,
+                Option.None => meta.root_ref,
+            };
+            let target_src_id = if oc_props_ref_opt.is_some() then oc_props_id else cat_id;
+            let cloned_top = doc.clone_cos_obj_shallow(&d.store, d.src_bytes(), &mut tmp_store, target_src_id, 0);
+            let inner_d_id: idx.Id<types.ObjSlot>;
+            if oc_props_ref_opt.is_some() {
+                let Option.Some(id) = tmp_store.dict_get(cloned_top, "D") else {
+                    return Result.Ok(Option.None);
+                };
+                inner_d_id = id;
+            } else {
+                let Option.Some(ocp) = tmp_store.dict_get(cloned_top, "OCProperties") else {
+                    return Result.Ok(Option.None);
+                };
+                let Option.Some(id) = tmp_store.dict_get(ocp, "D") else {
+                    return Result.Ok(Option.None);
+                };
+                inner_d_id = id;
+            }
+            match tmp_store.get_mut(inner_d_id) {
+                types.CosObj.Dict(es) => {
+                    types.entries_set(es, "ON", on_arr_id);
+                    types.entries_set(es, "OFF", off_arr_id);
+                }
+                _ => { return Result.Ok(Option.None); }
+            }
+            updated_objs.push(writer.IndirectObj.{ obj_ref: target_ref, id: cloned_top });
+        }
+    }
+
+    let res = d.finalize_incremental(meta, &mut tmp_store, updated_objs.as_slice(), meta.next_num)?;
+    return Result.Ok(Option.Some(res));
+}
+
+pub fn add_ocgs_maybe_pw(
+    pdf_bytes: &[u8],
+    password_opt: Option<&[u8]>,
+    groups: &[OcGroup],
+) -> Result<vec.Vec<u8>, error.PdfError> {
+    let mut copied = ops.copy_all_pages_catalog_maybe_pw(pdf_bytes, password_opt, ops.KEEP_CATALOG_VIEW | ops.KEEP_CATALOG_LABELS | ops.KEEP_CATALOG_NAMES | ops.KEEP_CATALOG_STRUCT)?;
+    let cat_id = ops.find_dst_obj_id(copied.objs.as_slice(), copied.cat_ref.num).ok_or(error.PdfError.ObjectNotFound)?;
+    let _ = write_ocgs_to_store(
+        &mut copied.store,
+        &mut copied.objs,
+        &mut copied.next_obj_num,
+        cat_id,
+        copied.page_ids.as_slice(),
+        groups,
+    );
+    return Result.Ok(writer.write_pdf(&copied.store, copied.objs.as_slice(), copied.cat_ref, Option.None));
+}
+
+pub fn add_ocgs(pdf_bytes: &[u8], groups: &[OcGroup]) -> Result<vec.Vec<u8>, error.PdfError> {
+    return add_ocgs_maybe_pw(pdf_bytes, Option.None, groups);
+}
+
+test fn ocg_roundtrip_and_page_resources() {
+    let base = doc.create_hello_pdf("Layers Demo");
+    let mut groups = vec.Vec::<OcGroup>.new();
+    groups.push(oc_group("Background", true));
+    groups.push(oc_group_full("Watermark", "Design", false, true));
+    groups.push(oc_group("R\u{00E9}seau", true));
+
+    let with_ocg = add_ocgs(base.as_slice(), groups.as_slice()).unwrap();
+    let cfg = read_ocgs(with_ocg.as_slice()).unwrap();
+    debug.assert(cfg.groups.len() == 3, "3 OCG layers roundtripped");
+    debug.assert(mem.str_bytes(cfg.groups[0].name.as_str()).eq(mem.str_bytes("Background")), "layer 0 name");
+    debug.assert(cfg.groups[0].visible && !cfg.groups[0].locked, "layer 0 visible unlocked");
+    debug.assert(mem.str_bytes(cfg.groups[1].name.as_str()).eq(mem.str_bytes("Watermark")), "layer 1 name");
+    debug.assert(mem.str_bytes(cfg.groups[1].intent.as_str()).eq(mem.str_bytes("Design")), "layer 1 intent");
+    debug.assert(!cfg.groups[1].visible && cfg.groups[1].locked, "layer 1 hidden locked");
+    debug.assert(mem.str_bytes(cfg.groups[2].name.as_str()).eq(mem.str_bytes("R\u{00E9}seau")), "layer 2 unicode name");
+
+    // Verify page /Resources /Properties /OC1..OC3 exist
+    let mut d = doc.open(with_ocg).unwrap();
+    let root_ref = d.trailer_ref("Root").unwrap();
+    let cat_id = d.get_object(root_ref.num).unwrap();
+    let pages_ref = d.store.dict_get_ref(cat_id, "Pages").unwrap();
+    let pages_id = d.get_object(pages_ref.num).unwrap();
+    let kids_id = d.store.dict_get(pages_id, "Kids").unwrap();
+    let mut p0_ref = types.ObjRef.{ num: 0, gen: 0 };
+    match d.store.get(kids_id) {
+        types.CosObj.Array(arr) => {
+            match d.store.get(arr[0]) {
+                types.CosObj.Ref(r) => { p0_ref = *r; }
+                _ => {}
+            }
+        }
+        _ => {}
+    }
+    let p0_id = d.get_object(p0_ref.num).unwrap();
+    let res_id = d.store.dict_get(p0_id, "Resources").unwrap();
+    let props_id = d.store.dict_get(res_id, "Properties").unwrap();
+    debug.assert(d.store.dict_get_ref(props_id, "OC1").is_some(), "OC1 in page resources");
+    debug.assert(d.store.dict_get_ref(props_id, "OC3").is_some(), "OC3 in page resources");
+}
+
+test fn ocg_basestate_off_and_absent_properties() {
+    let plain = doc.create_hello_pdf("No layers");
+    let empty_cfg = read_ocgs(plain.as_slice()).unwrap();
+    debug.assert(empty_cfg.groups.is_empty(), "no OCProperties yields empty groups");
+
+    // Hand-craft BaseState /OFF with explicit /ON override on layer 1
+    let mut store = types.CosStore.new();
+    let mut objs = vec.Vec::<writer.IndirectObj>.new();
+    let cat_ref = types.ObjRef.{ num: 1, gen: 0 };
+    let pages_ref = types.ObjRef.{ num: 2, gen: 0 };
+    let g1_ref = types.ObjRef.{ num: 3, gen: 0 };
+    let g2_ref = types.ObjRef.{ num: 4, gen: 0 };
+
+    let mut g1 = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut g1, "Type", store.add_name("OCG"));
+    types.entries_set(&mut g1, "Name", store.add_str(mem.str_bytes("LayerA")));
+    objs.push(writer.IndirectObj.{ obj_ref: g1_ref, id: store.add_dict(g1) });
+
+    let mut g2 = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut g2, "Type", store.add_name("OCG"));
+    types.entries_set(&mut g2, "Name", store.add_str(mem.str_bytes("LayerB")));
+    let mut intent_arr = vec.Vec::<idx.Id<types.ObjSlot>>.new();
+    intent_arr.push(store.add_name("Design"));
+    types.entries_set(&mut g2, "Intent", store.add_array(intent_arr));
+    objs.push(writer.IndirectObj.{ obj_ref: g2_ref, id: store.add_dict(g2) });
+
+    let mut ocgs_arr = vec.Vec::<idx.Id<types.ObjSlot>>.new();
+    ocgs_arr.push(store.add_ref(g1_ref));
+    ocgs_arr.push(store.add_ref(g2_ref));
+
+    let mut on_arr = vec.Vec::<idx.Id<types.ObjSlot>>.new();
+    on_arr.push(store.add_ref(g1_ref));
+
+    let mut d_dict = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut d_dict, "Name", store.add_str(mem.str_bytes("Custom")));
+    types.entries_set(&mut d_dict, "BaseState", store.add_name("OFF"));
+    types.entries_set(&mut d_dict, "ON", store.add_array(on_arr));
+
+    let mut oc_props = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut oc_props, "OCGs", store.add_array(ocgs_arr));
+    types.entries_set(&mut oc_props, "D", store.add_dict(d_dict));
+
+    let mut cat = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut cat, "Type", store.add_name("Catalog"));
+    types.entries_set(&mut cat, "Pages", store.add_ref(pages_ref));
+    types.entries_set(&mut cat, "OCProperties", store.add_dict(oc_props));
+    objs.push(writer.IndirectObj.{ obj_ref: cat_ref, id: store.add_dict(cat) });
+
+    let mut pages = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut pages, "Type", store.add_name("Pages"));
+    types.entries_set(&mut pages, "Kids", store.add_array(vec.Vec::<idx.Id<types.ObjSlot>>.new()));
+    types.entries_set(&mut pages, "Count", store.add_int(0));
+    objs.push(writer.IndirectObj.{ obj_ref: pages_ref, id: store.add_dict(pages) });
+
+    let pdf_bytes = writer.write_pdf(&store, objs.as_slice(), cat_ref, Option.None);
+    let cfg = read_ocgs(pdf_bytes.as_slice()).unwrap();
+    debug.assert(mem.str_bytes(cfg.name.as_str()).eq(mem.str_bytes("Custom")), "config name");
+    debug.assert(match cfg.base_state { OcBaseState.Off => true, _ => false }, "BaseState OFF");
+    debug.assert(cfg.groups.len() == 2, "2 groups");
+    debug.assert(cfg.groups[0].visible, "LayerA overridden ON");
+    debug.assert(!cfg.groups[1].visible, "LayerB inherits BaseState OFF");
+    debug.assert(mem.str_bytes(cfg.groups[1].intent.as_str()).eq(mem.str_bytes("Design")), "array intent");
+}

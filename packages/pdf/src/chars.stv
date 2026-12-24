@@ -1,0 +1,209 @@
+// Shared ASCII byte constants and PDF 1.7 (§7.2) character classifiers.
+
+import std.debug;
+import std.string;
+
+// Whitespace bytes (PDF 1.7 §7.2.2 Table 1)
+pub const NUL: u8 = 0x00;
+pub const BS: u8 = 0x08;
+pub const TAB: u8 = 0x09;
+pub const LF: u8 = 0x0A;
+pub const FF: u8 = 0x0C;
+pub const CR: u8 = 0x0D;
+pub const SPACE: u8 = 0x20;
+
+// Delimiter & syntax bytes (PDF 1.7 §7.2.2 Table 2)
+pub const BANG: u8 = 0x21;      // '!'
+pub const HASH: u8 = 0x23;      // '#'
+pub const PERCENT: u8 = 0x25;   // '%'
+pub const LPAREN: u8 = 0x28;    // '('
+pub const RPAREN: u8 = 0x29;    // ')'
+pub const PLUS: u8 = 0x2B;      // '+'
+pub const MINUS: u8 = 0x2D;     // '-'
+pub const DOT: u8 = 0x2E;       // '.'
+pub const SLASH: u8 = 0x2F;     // '/'
+pub const LT: u8 = 0x3C;        // '<'
+pub const GT: u8 = 0x3E;        // '>'
+pub const LBRACKET: u8 = 0x5B;  // '['
+pub const BACKSLASH: u8 = 0x5C; // '\'
+pub const RBRACKET: u8 = 0x5D;  // ']'
+pub const LBRACE: u8 = 0x7B;    // '{'
+pub const RBRACE: u8 = 0x7D;    // '}'
+pub const TILDE: u8 = 0x7E;     // '~'
+
+// Digits & ASCII letters used in tokens/escapes
+pub const ZERO: u8 = 0x30;
+pub const SEVEN: u8 = 0x37;
+pub const NINE: u8 = 0x39;
+pub const UPPER_A: u8 = 0x41;
+pub const UPPER_D: u8 = 0x44;
+pub const UPPER_F: u8 = 0x46;
+pub const UPPER_P: u8 = 0x50;
+pub const LOWER_A: u8 = 0x61;
+pub const LOWER_B: u8 = 0x62;
+pub const LOWER_F: u8 = 0x66;
+pub const LOWER_N: u8 = 0x6E;
+pub const LOWER_R: u8 = 0x72;
+pub const LOWER_T: u8 = 0x74;
+pub const LOWER_U: u8 = 0x75;
+pub const LOWER_Z: u8 = 0x7A;
+
+// Bitmask over bytes 0..=32 for the six PDF whitespace characters.
+pub const WS_MASK: u64 = (1 << (NUL as u64))
+    | (1 << (TAB as u64))
+    | (1 << (LF as u64))
+    | (1 << (FF as u64))
+    | (1 << (CR as u64))
+    | (1 << (SPACE as u64));
+
+// Bitmasks over ASCII 0..128 for the ten PDF Table 2 delimiter characters.
+pub const DELIM_LO: u64 = (1 << (PERCENT as u64))
+    | (1 << (LPAREN as u64))
+    | (1 << (RPAREN as u64))
+    | (1 << (SLASH as u64))
+    | (1 << (LT as u64))
+    | (1 << (GT as u64));
+
+pub const DELIM_HI: u64 = (1 << ((LBRACKET - 64) as u64))
+    | (1 << ((RBRACKET - 64) as u64))
+    | (1 << ((LBRACE - 64) as u64))
+    | (1 << ((RBRACE - 64) as u64));
+
+pub const WS_DELIM_LO: u64 = WS_MASK | DELIM_LO;
+pub const WS_DELIM_HI: u64 = DELIM_HI;
+
+// Byte class bits shared by the scalar table and the SIMD nibble tables below.
+pub const CLS_WS: u8 = 0x03;       // PDF whitespace (Table 1)
+pub const CLS_DELIM: u8 = 0x1C;    // PDF delimiter (Table 2)
+pub const CLS_WS_DELIM: u8 = 0x1F; // whitespace or delimiter
+pub const CLS_HIGH: u8 = 0x20;     // byte >= 0x80
+pub const CLS_HASH: u8 = 0x40;     // '#'
+pub const CLS_DIGIT: u8 = 0x80;    // '0'..='9'
+
+// `BYTE_CLASS[b]` = class bits of byte `b` (== CLASS_LO[b & 15] & CLASS_HI[b >> 4]).
+pub static BYTE_CLASS: [u8; 256] = [
+    0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x01, 0x00, 0x01, 0x01, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x02, 0x00, 0x00, 0x40, 0x00, 0x04, 0x00, 0x00, 0x04, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0x04,
+    0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x00, 0x00, 0x08, 0x00, 0x08, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00, 0x10, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00, 0x10, 0x00, 0x00,
+    0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20,
+    0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20,
+    0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20,
+    0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20,
+    0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20,
+    0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20,
+    0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20,
+    0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20,
+];
+
+// Nibble tables for `class16` (simdjson-style): class(b) = CLASS_LO[b & 15] & CLASS_HI[b >> 4].
+static CLASS_LO: [u8; 16] = [0xA3, 0xA0, 0xA0, 0xE0, 0xA0, 0xA4, 0xA0, 0xA0, 0xA4, 0xA5, 0x21, 0x30, 0x29, 0x31, 0x28, 0x24];
+static CLASS_HI: [u8; 16] = [0x01, 0x00, 0x46, 0x88, 0x00, 0x10, 0x00, 0x10, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20];
+
+/// Class bits (`CLS_*`) of the 16 bytes `src[pos..pos + 16]`; traps unless `pos + 16 <= src.len()`.
+pub fn class16(src: &[u8], pos: usize) -> u8x16 {
+    let v = u8x16.load(src, pos);
+    let lo = v & u8x16.splat(0x0F);
+    let hi = v >> 4;
+    return u8x16.load(&CLASS_LO, 0).lookup(lo) & u8x16.load(&CLASS_HI, 0).lookup(hi);
+}
+
+/// Bit i set iff lane i of `cls` has any bit of `m`.
+pub fn class_bits(cls: u8x16, m: u8) -> u32 {
+    return ((cls & u8x16.splat(m)) != u8x16.splat(0)).to_bits() as u32;
+}
+
+pub fn is_whitespace(b: u8) -> bool {
+    return (BYTE_CLASS[b as usize] & CLS_WS) != 0;
+}
+
+pub fn is_delimiter(b: u8) -> bool {
+    return (BYTE_CLASS[b as usize] & CLS_DELIM) != 0;
+}
+
+pub fn is_ws_or_delim(b: u8) -> bool {
+    return (BYTE_CLASS[b as usize] & CLS_WS_DELIM) != 0;
+}
+
+pub fn is_digit(b: u8) -> bool {
+    return (BYTE_CLASS[b as usize] & CLS_DIGIT) != 0;
+}
+
+pub fn is_octal_digit(b: u8) -> bool {
+    return b >= ZERO && b <= SEVEN;
+}
+
+pub fn hex_val(b: u8) -> Option<u8> {
+    if b >= ZERO && b <= NINE {
+        return Option.Some(b - ZERO);
+    }
+    if b >= UPPER_A && b <= UPPER_F {
+        return Option.Some(b - UPPER_A + 10);
+    }
+    if b >= LOWER_A && b <= LOWER_F {
+        return Option.Some(b - LOWER_A + 10);
+    }
+    return Option.None;
+}
+
+pub fn hex_upper(nibble: u8) -> u8 {
+    let n = nibble & 0x0F;
+    if n < 10 {
+        return ZERO + n;
+    }
+    return UPPER_A + (n - 10);
+}
+
+test fn chars_classifiers() {
+    debug.assert(is_whitespace(NUL) && is_whitespace(TAB) && is_whitespace(LF), "ws low");
+    debug.assert(is_whitespace(FF) && is_whitespace(CR) && is_whitespace(SPACE), "ws high");
+    debug.assert(!is_whitespace(BS) && !is_whitespace(ZERO) && !is_whitespace(LOWER_A), "non-ws");
+    debug.assert(is_delimiter(LPAREN) && is_delimiter(PERCENT) && is_delimiter(RBRACE), "delims");
+    debug.assert(!is_delimiter(SPACE) && !is_delimiter(HASH), "non-delims");
+    debug.assert(is_digit(ZERO) && is_digit(NINE) && !is_digit(SLASH), "digits");
+    debug.assert(hex_val(UPPER_F).unwrap() == 15 && hex_val(LOWER_A).unwrap() == 10, "hex_val");
+    debug.assert(hex_upper(15) == UPPER_F && hex_upper(9) == NINE, "hex_upper");
+
+    for bi in 0..256u16 {
+        let b = bi as% u8;
+        let exp_ws = b == NUL || b == TAB || b == LF || b == FF || b == CR || b == SPACE;
+        let exp_delim = b == LPAREN
+            || b == RPAREN
+            || b == LT
+            || b == GT
+            || b == LBRACKET
+            || b == RBRACKET
+            || b == LBRACE
+            || b == RBRACE
+            || b == SLASH
+            || b == PERCENT;
+        debug.assert(is_whitespace(b) == exp_ws, "all-bytes is_whitespace");
+        debug.assert(is_delimiter(b) == exp_delim, "all-bytes is_delimiter");
+        debug.assert(is_ws_or_delim(b) == (exp_ws || exp_delim), "all-bytes is_ws_or_delim");
+        debug.assert(is_digit(b) == (b >= ZERO && b <= NINE), "all-bytes is_digit");
+        debug.assert(((BYTE_CLASS[b as usize] & CLS_HIGH) != 0) == (b >= 0x80), "all-bytes high");
+        debug.assert(((BYTE_CLASS[b as usize] & CLS_HASH) != 0) == (b == HASH), "all-bytes hash");
+    }
+    let mut buf: [u8; 256] = [0; 256];
+    for bi in 0..256usize {
+        buf[bi] = bi as% u8;
+    }
+    let mut p: usize = 0;
+    while p + 16 <= 256 {
+        let cls = class16(&buf, p);
+        let mut got: [u8; 16] = [0; 16];
+        cls.store(&mut got, 0);
+        for k in 0..16usize {
+            debug.assert(got[k] == BYTE_CLASS[p + k], "class16 matches BYTE_CLASS");
+        }
+        let ws = class_bits(cls, CLS_WS);
+        for k in 0..16u32 {
+            debug.assert(((ws >> k) & 1 != 0) == is_whitespace(buf[p + (k as usize)]), "class_bits ws");
+        }
+        p = p + 16;
+    }
+}

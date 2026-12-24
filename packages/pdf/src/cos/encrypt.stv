@@ -1,0 +1,3045 @@
+// PDF 1.7 (§7.6) Standard Security Handler: RC4 (40..128-bit) and AES-128-CBC encryption/decryption.
+
+import chars;
+import cos.lexer;
+import cos.parser;
+import cos.types;
+import cos.writer;
+import cos.xref;
+import crypto.aes;
+import crypto.md5;
+import crypto.pdf_sec;
+import crypto.rc4;
+import crypto.sha256;
+import error;
+import filter.pipeline;
+import std.debug;
+import std.idx;
+import std.map;
+import std.mem;
+import std.string;
+import std.vec;
+
+pub struct EncryptContext {
+    pub file_key: vec.Vec<u8>,
+    pub str_cipher: pdf_sec.CipherKind,
+    pub stm_cipher: pdf_sec.CipherKind,
+    pub encrypt_metadata: bool,
+    pub encrypt_obj_num: u32,
+    pub str_identity: bool,
+    pub stm_identity: bool,
+    pub permissions_p: i32,
+    pub revision: u32,
+}
+
+impl EncryptContext {
+    pub fn clone(&self) -> EncryptContext {
+        return EncryptContext.{
+            file_key: vec.Vec::<u8>.from_slice(self.file_key.as_slice()),
+            str_cipher: self.str_cipher,
+            stm_cipher: self.stm_cipher,
+            encrypt_metadata: self.encrypt_metadata,
+            encrypt_obj_num: self.encrypt_obj_num,
+            str_identity: self.str_identity,
+            stm_identity: self.stm_identity,
+            permissions_p: self.permissions_p,
+            revision: self.revision,
+        };
+    }
+}
+
+fn resolve_enc_entry(
+    src: &[u8],
+    tbl: &xref.XrefTable,
+    store: &mut types.CosStore,
+    id_in: idx.Id<types.ObjSlot>,
+) -> Result<idx.Id<types.ObjSlot>, error.PdfError> {
+    let mut cur = id_in;
+    for _ in 0..8u32 {
+        let mut rnum: u32 = 0;
+        let mut is_ref = false;
+        match store.get(cur) {
+            types.CosObj.Ref(r) => {
+                rnum = r.num;
+                is_ref = true;
+            }
+            _ => {}
+        }
+        if !is_ref {
+            return Result.Ok(cur);
+        }
+        match tbl.get(rnum) {
+            Option.Some(xref.XrefEntry.Uncompressed.{ offset, gen: _ }) => {
+                let (_, next_id) = parser.parse_indirect_object(src, offset, store)?;
+                cur = next_id;
+            }
+            _ => {
+                return Result.Err(error.PdfError.UnsupportedEncryption);
+            }
+        }
+    }
+    return Result.Err(error.PdfError.RecursionLimit);
+}
+
+fn dict_get_resolved(
+    src: &[u8],
+    tbl: &xref.XrefTable,
+    store: &mut types.CosStore,
+    dict_id: idx.Id<types.ObjSlot>,
+    key: &str,
+) -> Result<Option<idx.Id<types.ObjSlot>>, error.PdfError> {
+    let Option.Some(vid) = store.dict_get(dict_id, key) else {
+        return Result.Ok(Option.None);
+    };
+    let rv = resolve_enc_entry(src, tbl, store, vid)?;
+    return Result.Ok(Option.Some(rv));
+}
+
+fn resolve_cf_cipher(
+    src: &[u8],
+    tbl: &xref.XrefTable,
+    store: &mut types.CosStore,
+    enc_dict_id: idx.Id<types.ObjSlot>,
+    filter_name: &str,
+) -> Result<(pdf_sec.CipherKind, bool), error.PdfError> {
+    if filter_name.eq("Identity") {
+        return Result.Ok((pdf_sec.CipherKind.Rc4, true));
+    }
+    let cf_dict_id = dict_get_resolved(src, tbl, store, enc_dict_id, "CF")?
+        .ok_or(error.PdfError.UnsupportedEncryption)?;
+    let sub_cf_id = dict_get_resolved(src, tbl, store, cf_dict_id, filter_name)?
+        .ok_or(error.PdfError.UnsupportedEncryption)?;
+    let cid = dict_get_resolved(src, tbl, store, sub_cf_id, "CFM")?
+        .ok_or(error.PdfError.UnsupportedEncryption)?;
+    let types.CosObj.Name(cfm_name) = store.get(cid) else {
+        return Result.Err(error.PdfError.UnsupportedEncryption);
+    };
+    return match cfm_name.as_str() {
+        "V2" => Result.Ok((pdf_sec.CipherKind.Rc4, false)),
+        "AESV2" => Result.Ok((pdf_sec.CipherKind.Aes128, false)),
+        "AESV3" => Result.Ok((pdf_sec.CipherKind.Aes256, false)),
+        _ => Result.Err(error.PdfError.UnsupportedEncryption),
+    };
+}
+
+fn try_owner_password(
+    owner_pw: &[u8],
+    o_entry: &[u8; 32],
+    revision: u32,
+    key_len_bytes: usize,
+    params: &pdf_sec.SecurityParams,
+) -> Option<vec.Vec<u8>> {
+    let padded_owner = pdf_sec.pad_password(owner_pw);
+    let mut digest = md5.md5(&padded_owner);
+    if revision >= 3 {
+        for _ in 0..50usize {
+            digest = md5.md5(&digest);
+        }
+    }
+    let key = &digest[0..key_len_bytes];
+    let mut recovered: vec.Vec<u8>;
+    if revision == 2 {
+        recovered = rc4.rc4_crypt(key, o_entry);
+    } else {
+        recovered = vec.Vec::<u8>.from_slice(o_entry);
+        let mut round_key = vec.Vec::<u8>.filled(key_len_bytes, 0);
+        let mut iter: usize = 20;
+        while iter > 0 {
+            iter = iter - 1;
+            let mask = iter as% u8;
+            for j in 0..key_len_bytes {
+                round_key[j] = key[j] ^ mask;
+            }
+            recovered = rc4.rc4_crypt(round_key.as_slice(), recovered.as_slice());
+        }
+    }
+    return pdf_sec.authenticate_user_password(recovered.as_slice(), params);
+}
+
+fn build_r56_ctx(
+    arr32: &[u8; 32],
+    str_cipher: pdf_sec.CipherKind,
+    stm_cipher: pdf_sec.CipherKind,
+    encrypt_metadata: bool,
+    encrypt_obj_num: u32,
+    str_identity: bool,
+    stm_identity: bool,
+    permissions_p: i32,
+    revision: u32,
+) -> EncryptContext {
+    return EncryptContext.{
+        file_key: vec.Vec::<u8>.from_slice(arr32),
+        str_cipher: str_cipher,
+        stm_cipher: stm_cipher,
+        encrypt_metadata: encrypt_metadata,
+        encrypt_obj_num: encrypt_obj_num,
+        str_identity: str_identity,
+        stm_identity: stm_identity,
+        permissions_p: permissions_p,
+        revision: revision,
+    };
+}
+
+pub fn init_encrypt_context(
+    src: &[u8],
+    tbl: &xref.XrefTable,
+    store: &mut types.CosStore,
+    enc_val_id: idx.Id<types.ObjSlot>,
+    password: &[u8],
+) -> Result<EncryptContext, error.PdfError> {
+    let mut encrypt_obj_num: u32 = 0;
+    match store.get(enc_val_id) {
+        types.CosObj.Ref(r) => {
+            encrypt_obj_num = r.num;
+        }
+        _ => {}
+    }
+    let enc_dict_id = resolve_enc_entry(src, tbl, store, enc_val_id)?;
+
+    let Option.Some(fid) = dict_get_resolved(src, tbl, store, enc_dict_id, "Filter")? else {
+        return Result.Err(error.PdfError.UnsupportedEncryption);
+    };
+    let types.CosObj.Name(fs) = store.get(fid) else {
+        return Result.Err(error.PdfError.UnsupportedEncryption);
+    };
+    if !fs.as_str().eq("Standard") {
+        return Result.Err(error.PdfError.UnsupportedEncryption);
+    }
+
+    let mut v_num: i64 = 0;
+    match dict_get_resolved(src, tbl, store, enc_dict_id, "V")? {
+        Option.Some(vid) => {
+            let types.CosObj.Int(n) = store.get(vid) else {
+                return Result.Err(error.PdfError.UnsupportedEncryption);
+            };
+            v_num = *n;
+        }
+        Option.None => {}
+    }
+
+    let Option.Some(rid) = dict_get_resolved(src, tbl, store, enc_dict_id, "R")? else {
+        return Result.Err(error.PdfError.UnsupportedEncryption);
+    };
+    let types.CosObj.Int(rn) = store.get(rid) else {
+        return Result.Err(error.PdfError.UnsupportedEncryption);
+    };
+    let r_num = *rn;
+
+    let valid_vr = (v_num == 1 && (r_num == 2 || r_num == 3))
+        || (v_num == 2 && r_num == 3)
+        || (v_num == 4 && r_num == 4)
+        || (v_num == 5 && (r_num == 5 || r_num == 6));
+    if !valid_vr {
+        return Result.Err(error.PdfError.UnsupportedEncryption);
+    }
+
+    let key_len_bytes: usize;
+    if r_num == 2 {
+        key_len_bytes = 5;
+    } else if r_num == 3 {
+        let mut len_bits: i64 = 40;
+        match dict_get_resolved(src, tbl, store, enc_dict_id, "Length")? {
+            Option.Some(lid) => {
+                let types.CosObj.Int(n) = store.get(lid) else {
+                    return Result.Err(error.PdfError.UnsupportedEncryption);
+                };
+                len_bits = *n;
+            }
+            Option.None => {}
+        }
+        if len_bits < 40 || len_bits > 128 || (len_bits % 8) != 0 {
+            return Result.Err(error.PdfError.UnsupportedEncryption);
+        }
+        key_len_bytes = (len_bits / 8) as% usize;
+    } else if r_num == 4 {
+        let mut len_bits: i64 = 128;
+        match dict_get_resolved(src, tbl, store, enc_dict_id, "Length")? {
+            Option.Some(lid) => {
+                let types.CosObj.Int(n) = store.get(lid) else {
+                    return Result.Err(error.PdfError.UnsupportedEncryption);
+                };
+                len_bits = *n;
+            }
+            Option.None => {}
+        }
+        if len_bits == 16 {
+            key_len_bytes = 16;
+        } else if len_bits >= 40 && len_bits <= 128 && (len_bits % 8) == 0 {
+            key_len_bytes = (len_bits / 8) as% usize;
+        } else {
+            return Result.Err(error.PdfError.UnsupportedEncryption);
+        }
+    } else {
+        key_len_bytes = 32;
+    }
+
+    let mut encrypt_metadata = true;
+    if r_num >= 4 {
+        match dict_get_resolved(src, tbl, store, enc_dict_id, "EncryptMetadata")? {
+            Option.Some(mid) => {
+                match store.get(mid) {
+                    types.CosObj.Bool(b) => { encrypt_metadata = *b; }
+                    _ => {}
+                }
+            }
+            Option.None => {}
+        }
+    }
+
+    let mut str_cipher = pdf_sec.CipherKind.Rc4;
+    let mut stm_cipher = pdf_sec.CipherKind.Rc4;
+    let mut str_identity = false;
+    let mut stm_identity = false;
+    if r_num >= 4 {
+        let mut stmf_name = string.String.from_str("Identity");
+        match dict_get_resolved(src, tbl, store, enc_dict_id, "StmF")? {
+            Option.Some(sid) => {
+                match store.get(sid) {
+                    types.CosObj.Name(s) => { stmf_name = string.String.from_str(s.as_str()); }
+                    _ => { return Result.Err(error.PdfError.UnsupportedEncryption); }
+                }
+            }
+            Option.None => {}
+        }
+        let mut strf_name = string.String.from_str("Identity");
+        match dict_get_resolved(src, tbl, store, enc_dict_id, "StrF")? {
+            Option.Some(sid) => {
+                match store.get(sid) {
+                    types.CosObj.Name(s) => { strf_name = string.String.from_str(s.as_str()); }
+                    _ => { return Result.Err(error.PdfError.UnsupportedEncryption); }
+                }
+            }
+            Option.None => {}
+        }
+        let (sc, si) = resolve_cf_cipher(src, tbl, store, enc_dict_id, strf_name.as_str())?;
+        let (mc, mi) = resolve_cf_cipher(src, tbl, store, enc_dict_id, stmf_name.as_str())?;
+        str_cipher = sc;
+        str_identity = si;
+        stm_cipher = mc;
+        stm_identity = mi;
+    }
+
+    if r_num >= 5 {
+        let Option.Some(pid) = dict_get_resolved(src, tbl, store, enc_dict_id, "P")? else {
+            return Result.Err(error.PdfError.InvalidSyntax);
+        };
+        let types.CosObj.Int(pn) = store.get(pid) else {
+            return Result.Err(error.PdfError.InvalidSyntax);
+        };
+        let p_val = (*pn) as% i32;
+
+        let Option.Some(oid) = dict_get_resolved(src, tbl, store, enc_dict_id, "O")? else {
+            return Result.Err(error.PdfError.InvalidSyntax);
+        };
+        let types.CosObj.Str(ob) = store.get(oid) else {
+            return Result.Err(error.PdfError.InvalidSyntax);
+        };
+        if ob.len() < 48 {
+            return Result.Err(error.PdfError.InvalidSyntax);
+        }
+        let mut o48: [u8; 48] = [0; 48];
+        o48[0..48usize].copy_from(&ob[0..48usize]);
+
+        let Option.Some(uid) = dict_get_resolved(src, tbl, store, enc_dict_id, "U")? else {
+            return Result.Err(error.PdfError.InvalidSyntax);
+        };
+        let types.CosObj.Str(ub) = store.get(uid) else {
+            return Result.Err(error.PdfError.InvalidSyntax);
+        };
+        if ub.len() < 48 {
+            return Result.Err(error.PdfError.InvalidSyntax);
+        }
+        let mut u48: [u8; 48] = [0; 48];
+        u48[0..48usize].copy_from(&ub[0..48usize]);
+
+        let Option.Some(oeid) = dict_get_resolved(src, tbl, store, enc_dict_id, "OE")? else {
+            return Result.Err(error.PdfError.InvalidSyntax);
+        };
+        let types.CosObj.Str(oeb) = store.get(oeid) else {
+            return Result.Err(error.PdfError.InvalidSyntax);
+        };
+        if oeb.len() < 32 {
+            return Result.Err(error.PdfError.InvalidSyntax);
+        }
+        let mut oe32: [u8; 32] = [0; 32];
+        oe32[0..32usize].copy_from(&oeb[0..32usize]);
+
+        let Option.Some(ueid) = dict_get_resolved(src, tbl, store, enc_dict_id, "UE")? else {
+            return Result.Err(error.PdfError.InvalidSyntax);
+        };
+        let types.CosObj.Str(ueb) = store.get(ueid) else {
+            return Result.Err(error.PdfError.InvalidSyntax);
+        };
+        if ueb.len() < 32 {
+            return Result.Err(error.PdfError.InvalidSyntax);
+        }
+        let mut ue32: [u8; 32] = [0; 32];
+        ue32[0..32usize].copy_from(&ueb[0..32usize]);
+
+        let rev_u32 = r_num as% u32;
+        let mut fk_opt = pdf_sec.authenticate_user_password_r56(password, &u48, &ue32, rev_u32);
+        if fk_opt.is_none() {
+            fk_opt = pdf_sec.authenticate_owner_password_r56(password, &o48, &oe32, &u48, rev_u32);
+        }
+        let Option.Some(arr32) = fk_opt else {
+            return Result.Err(error.PdfError.InvalidPassword);
+        };
+        match dict_get_resolved(src, tbl, store, enc_dict_id, "Perms")? {
+            Option.Some(perms_id) => {
+                let types.CosObj.Str(pb) = store.get(perms_id) else {
+                    return Result.Err(error.PdfError.InvalidSyntax);
+                };
+                if pb.len() < 16 {
+                    return Result.Err(error.PdfError.InvalidSyntax);
+                }
+                let mut perms16: [u8; 16] = [0; 16];
+                perms16[0..16usize].copy_from(&pb[0..16usize]);
+                if !pdf_sec.verify_r56_perms(&arr32, &perms16, p_val, encrypt_metadata) {
+                    return Result.Err(error.PdfError.InvalidPassword);
+                }
+            }
+            Option.None => {
+                if r_num == 6 {
+                    return Result.Err(error.PdfError.InvalidSyntax);
+                }
+            }
+        }
+        return Result.Ok(build_r56_ctx(
+            &arr32,
+            str_cipher,
+            stm_cipher,
+            encrypt_metadata,
+            encrypt_obj_num,
+            str_identity,
+            stm_identity,
+            p_val,
+            rev_u32,
+        ));
+    }
+
+    let Option.Some(pid) = dict_get_resolved(src, tbl, store, enc_dict_id, "P")? else {
+        return Result.Err(error.PdfError.InvalidSyntax);
+    };
+    let types.CosObj.Int(pn) = store.get(pid) else {
+        return Result.Err(error.PdfError.InvalidSyntax);
+    };
+    let p_val = (*pn) as% i32;
+
+    let Option.Some(oid) = dict_get_resolved(src, tbl, store, enc_dict_id, "O")? else {
+        return Result.Err(error.PdfError.InvalidSyntax);
+    };
+    let types.CosObj.Str(ob) = store.get(oid) else {
+        return Result.Err(error.PdfError.InvalidSyntax);
+    };
+    if ob.len() < 32 {
+        return Result.Err(error.PdfError.InvalidSyntax);
+    }
+    let mut o_entry: [u8; 32] = [0; 32];
+    o_entry[0..32usize].copy_from(&ob[0..32usize]);
+
+    let Option.Some(uid) = dict_get_resolved(src, tbl, store, enc_dict_id, "U")? else {
+        return Result.Err(error.PdfError.InvalidSyntax);
+    };
+    let types.CosObj.Str(ub) = store.get(uid) else {
+        return Result.Err(error.PdfError.InvalidSyntax);
+    };
+    if ub.len() < 32 {
+        return Result.Err(error.PdfError.InvalidSyntax);
+    }
+    let mut u_entry: [u8; 32] = [0; 32];
+    u_entry[0..32usize].copy_from(&ub[0..32usize]);
+
+    let mut file_id = vec.Vec::<u8>.new();
+    match types.entries_get(tbl.trailer_dict.as_slice(), "ID") {
+        Option.Some(id_raw) => {
+            let id_arr_id = resolve_enc_entry(src, tbl, store, id_raw)?;
+            let mut first_elem = idx.Id::<types.ObjSlot>.none();
+            let mut has_first = false;
+            match store.get(id_arr_id) {
+                types.CosObj.Array(arr) => {
+                    if !arr.is_empty() {
+                        first_elem = arr[0];
+                        has_first = true;
+                    }
+                }
+                _ => {}
+            }
+            if has_first {
+                let first_id = resolve_enc_entry(src, tbl, store, first_elem)?;
+                match store.get(first_id) {
+                    types.CosObj.Str(b) => {
+                        file_id.extend_from_slice(b.as_slice());
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Option.None => {}
+    }
+
+    let params = pdf_sec.SecurityParams.{
+        revision: r_num as% u32,
+        key_len_bytes: key_len_bytes,
+        permissions: p_val,
+        file_id: file_id,
+        o_entry: o_entry,
+        u_entry: u_entry,
+        encrypt_metadata: encrypt_metadata,
+    };
+
+    let mut matched_key: Option<vec.Vec<u8>> = pdf_sec.authenticate_user_password(password, &params);
+    if matched_key.is_none() {
+        matched_key = try_owner_password(password, &o_entry, r_num as% u32, key_len_bytes, &params);
+    }
+
+    return match matched_key {
+        Option.Some(fk) => Result.Ok(EncryptContext.{
+            file_key: fk,
+            str_cipher: str_cipher,
+            stm_cipher: stm_cipher,
+            encrypt_metadata: encrypt_metadata,
+            encrypt_obj_num: encrypt_obj_num,
+            str_identity: str_identity,
+            stm_identity: stm_identity,
+            permissions_p: p_val,
+            revision: r_num as% u32,
+        }),
+        Option.None => Result.Err(error.PdfError.InvalidPassword),
+    };
+}
+
+fn cos_needs_decrypt(store: &types.CosStore, id: idx.Id<types.ObjSlot>) -> bool {
+    return match store.get(id) {
+        types.CosObj.Str(_) | types.CosObj.Array(_) | types.CosObj.Dict(_) | types.CosObj.Stream(_) => true,
+        _ => false,
+    };
+}
+
+// RC4 identity permutation (start state of the key schedule).
+static RC4_ID: [u8; 256] = [
+    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
+    16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31,
+    32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47,
+    48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63,
+    64, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79,
+    80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95,
+    96, 97, 98, 99, 100, 101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111,
+    112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122, 123, 124, 125, 126, 127,
+    128, 129, 130, 131, 132, 133, 134, 135, 136, 137, 138, 139, 140, 141, 142, 143,
+    144, 145, 146, 147, 148, 149, 150, 151, 152, 153, 154, 155, 156, 157, 158, 159,
+    160, 161, 162, 163, 164, 165, 166, 167, 168, 169, 170, 171, 172, 173, 174, 175,
+    176, 177, 178, 179, 180, 181, 182, 183, 184, 185, 186, 187, 188, 189, 190, 191,
+    192, 193, 194, 195, 196, 197, 198, 199, 200, 201, 202, 203, 204, 205, 206, 207,
+    208, 209, 210, 211, 212, 213, 214, 215, 216, 217, 218, 219, 220, 221, 222, 223,
+    224, 225, 226, 227, 228, 229, 230, 231, 232, 233, 234, 235, 236, 237, 238, 239,
+    240, 241, 242, 243, 244, 245, 246, 247, 248, 249, 250, 251, 252, 253, 254, 255,
+];
+
+// Writes the RC4 identity permutation (start state of the key schedule) into `s`.
+fn rc4_identity_into(s: &mut [u8; 256]) {
+    let step = u8x16.splat(16);
+    let mut v = u8x16.load(&RC4_ID, 0);
+    for blk in 0..16usize {
+        v.store(s, blk * 16);
+        v = v +% step;
+    }
+}
+
+// One RC4 key-schedule step at index `i` with key byte `k`. `jj` is `j` before the `& 255`, so
+// the serial chain from one step to the next is a single add.
+fn rc4_ksa_step(s: &mut [u8; 256], i: usize, k: u32, jj: u32) -> u32 {
+    let si = s[i];
+    let nj = jj +% ((si as u32) +% k);
+    let j = (nj & 255) as usize;
+    s[i] = s[j];
+    s[j] = si;
+    return nj;
+}
+
+// Steps 64q..64q + 64 of the key schedule of a 10-byte key `k0..k9` (40-bit file key). The key
+// bytes stay in locals and `rc4_ksa_step` inlines with a constant `i`, so no step checks an
+// index; four quarters keep each body within the inliner's budget.
+fn rc4_ksa10_q0(s: &mut [u8; 256], k0: u32, k1: u32, k2: u32, k3: u32, k4: u32, k5: u32, k6: u32, k7: u32, k8: u32, k9: u32, jj0: u32) -> u32 {
+    let mut jj = jj0;
+    jj = rc4_ksa_step(s, 0, k0, jj);
+    jj = rc4_ksa_step(s, 1, k1, jj);
+    jj = rc4_ksa_step(s, 2, k2, jj);
+    jj = rc4_ksa_step(s, 3, k3, jj);
+    jj = rc4_ksa_step(s, 4, k4, jj);
+    jj = rc4_ksa_step(s, 5, k5, jj);
+    jj = rc4_ksa_step(s, 6, k6, jj);
+    jj = rc4_ksa_step(s, 7, k7, jj);
+    jj = rc4_ksa_step(s, 8, k8, jj);
+    jj = rc4_ksa_step(s, 9, k9, jj);
+    jj = rc4_ksa_step(s, 10, k0, jj);
+    jj = rc4_ksa_step(s, 11, k1, jj);
+    jj = rc4_ksa_step(s, 12, k2, jj);
+    jj = rc4_ksa_step(s, 13, k3, jj);
+    jj = rc4_ksa_step(s, 14, k4, jj);
+    jj = rc4_ksa_step(s, 15, k5, jj);
+    jj = rc4_ksa_step(s, 16, k6, jj);
+    jj = rc4_ksa_step(s, 17, k7, jj);
+    jj = rc4_ksa_step(s, 18, k8, jj);
+    jj = rc4_ksa_step(s, 19, k9, jj);
+    jj = rc4_ksa_step(s, 20, k0, jj);
+    jj = rc4_ksa_step(s, 21, k1, jj);
+    jj = rc4_ksa_step(s, 22, k2, jj);
+    jj = rc4_ksa_step(s, 23, k3, jj);
+    jj = rc4_ksa_step(s, 24, k4, jj);
+    jj = rc4_ksa_step(s, 25, k5, jj);
+    jj = rc4_ksa_step(s, 26, k6, jj);
+    jj = rc4_ksa_step(s, 27, k7, jj);
+    jj = rc4_ksa_step(s, 28, k8, jj);
+    jj = rc4_ksa_step(s, 29, k9, jj);
+    jj = rc4_ksa_step(s, 30, k0, jj);
+    jj = rc4_ksa_step(s, 31, k1, jj);
+    jj = rc4_ksa_step(s, 32, k2, jj);
+    jj = rc4_ksa_step(s, 33, k3, jj);
+    jj = rc4_ksa_step(s, 34, k4, jj);
+    jj = rc4_ksa_step(s, 35, k5, jj);
+    jj = rc4_ksa_step(s, 36, k6, jj);
+    jj = rc4_ksa_step(s, 37, k7, jj);
+    jj = rc4_ksa_step(s, 38, k8, jj);
+    jj = rc4_ksa_step(s, 39, k9, jj);
+    jj = rc4_ksa_step(s, 40, k0, jj);
+    jj = rc4_ksa_step(s, 41, k1, jj);
+    jj = rc4_ksa_step(s, 42, k2, jj);
+    jj = rc4_ksa_step(s, 43, k3, jj);
+    jj = rc4_ksa_step(s, 44, k4, jj);
+    jj = rc4_ksa_step(s, 45, k5, jj);
+    jj = rc4_ksa_step(s, 46, k6, jj);
+    jj = rc4_ksa_step(s, 47, k7, jj);
+    jj = rc4_ksa_step(s, 48, k8, jj);
+    jj = rc4_ksa_step(s, 49, k9, jj);
+    jj = rc4_ksa_step(s, 50, k0, jj);
+    jj = rc4_ksa_step(s, 51, k1, jj);
+    jj = rc4_ksa_step(s, 52, k2, jj);
+    jj = rc4_ksa_step(s, 53, k3, jj);
+    jj = rc4_ksa_step(s, 54, k4, jj);
+    jj = rc4_ksa_step(s, 55, k5, jj);
+    jj = rc4_ksa_step(s, 56, k6, jj);
+    jj = rc4_ksa_step(s, 57, k7, jj);
+    jj = rc4_ksa_step(s, 58, k8, jj);
+    jj = rc4_ksa_step(s, 59, k9, jj);
+    jj = rc4_ksa_step(s, 60, k0, jj);
+    jj = rc4_ksa_step(s, 61, k1, jj);
+    jj = rc4_ksa_step(s, 62, k2, jj);
+    jj = rc4_ksa_step(s, 63, k3, jj);
+    return jj;
+}
+
+fn rc4_ksa10_q1(s: &mut [u8; 256], k0: u32, k1: u32, k2: u32, k3: u32, k4: u32, k5: u32, k6: u32, k7: u32, k8: u32, k9: u32, jj0: u32) -> u32 {
+    let mut jj = jj0;
+    jj = rc4_ksa_step(s, 64, k4, jj);
+    jj = rc4_ksa_step(s, 65, k5, jj);
+    jj = rc4_ksa_step(s, 66, k6, jj);
+    jj = rc4_ksa_step(s, 67, k7, jj);
+    jj = rc4_ksa_step(s, 68, k8, jj);
+    jj = rc4_ksa_step(s, 69, k9, jj);
+    jj = rc4_ksa_step(s, 70, k0, jj);
+    jj = rc4_ksa_step(s, 71, k1, jj);
+    jj = rc4_ksa_step(s, 72, k2, jj);
+    jj = rc4_ksa_step(s, 73, k3, jj);
+    jj = rc4_ksa_step(s, 74, k4, jj);
+    jj = rc4_ksa_step(s, 75, k5, jj);
+    jj = rc4_ksa_step(s, 76, k6, jj);
+    jj = rc4_ksa_step(s, 77, k7, jj);
+    jj = rc4_ksa_step(s, 78, k8, jj);
+    jj = rc4_ksa_step(s, 79, k9, jj);
+    jj = rc4_ksa_step(s, 80, k0, jj);
+    jj = rc4_ksa_step(s, 81, k1, jj);
+    jj = rc4_ksa_step(s, 82, k2, jj);
+    jj = rc4_ksa_step(s, 83, k3, jj);
+    jj = rc4_ksa_step(s, 84, k4, jj);
+    jj = rc4_ksa_step(s, 85, k5, jj);
+    jj = rc4_ksa_step(s, 86, k6, jj);
+    jj = rc4_ksa_step(s, 87, k7, jj);
+    jj = rc4_ksa_step(s, 88, k8, jj);
+    jj = rc4_ksa_step(s, 89, k9, jj);
+    jj = rc4_ksa_step(s, 90, k0, jj);
+    jj = rc4_ksa_step(s, 91, k1, jj);
+    jj = rc4_ksa_step(s, 92, k2, jj);
+    jj = rc4_ksa_step(s, 93, k3, jj);
+    jj = rc4_ksa_step(s, 94, k4, jj);
+    jj = rc4_ksa_step(s, 95, k5, jj);
+    jj = rc4_ksa_step(s, 96, k6, jj);
+    jj = rc4_ksa_step(s, 97, k7, jj);
+    jj = rc4_ksa_step(s, 98, k8, jj);
+    jj = rc4_ksa_step(s, 99, k9, jj);
+    jj = rc4_ksa_step(s, 100, k0, jj);
+    jj = rc4_ksa_step(s, 101, k1, jj);
+    jj = rc4_ksa_step(s, 102, k2, jj);
+    jj = rc4_ksa_step(s, 103, k3, jj);
+    jj = rc4_ksa_step(s, 104, k4, jj);
+    jj = rc4_ksa_step(s, 105, k5, jj);
+    jj = rc4_ksa_step(s, 106, k6, jj);
+    jj = rc4_ksa_step(s, 107, k7, jj);
+    jj = rc4_ksa_step(s, 108, k8, jj);
+    jj = rc4_ksa_step(s, 109, k9, jj);
+    jj = rc4_ksa_step(s, 110, k0, jj);
+    jj = rc4_ksa_step(s, 111, k1, jj);
+    jj = rc4_ksa_step(s, 112, k2, jj);
+    jj = rc4_ksa_step(s, 113, k3, jj);
+    jj = rc4_ksa_step(s, 114, k4, jj);
+    jj = rc4_ksa_step(s, 115, k5, jj);
+    jj = rc4_ksa_step(s, 116, k6, jj);
+    jj = rc4_ksa_step(s, 117, k7, jj);
+    jj = rc4_ksa_step(s, 118, k8, jj);
+    jj = rc4_ksa_step(s, 119, k9, jj);
+    jj = rc4_ksa_step(s, 120, k0, jj);
+    jj = rc4_ksa_step(s, 121, k1, jj);
+    jj = rc4_ksa_step(s, 122, k2, jj);
+    jj = rc4_ksa_step(s, 123, k3, jj);
+    jj = rc4_ksa_step(s, 124, k4, jj);
+    jj = rc4_ksa_step(s, 125, k5, jj);
+    jj = rc4_ksa_step(s, 126, k6, jj);
+    jj = rc4_ksa_step(s, 127, k7, jj);
+    return jj;
+}
+
+fn rc4_ksa10_q2(s: &mut [u8; 256], k0: u32, k1: u32, k2: u32, k3: u32, k4: u32, k5: u32, k6: u32, k7: u32, k8: u32, k9: u32, jj0: u32) -> u32 {
+    let mut jj = jj0;
+    jj = rc4_ksa_step(s, 128, k8, jj);
+    jj = rc4_ksa_step(s, 129, k9, jj);
+    jj = rc4_ksa_step(s, 130, k0, jj);
+    jj = rc4_ksa_step(s, 131, k1, jj);
+    jj = rc4_ksa_step(s, 132, k2, jj);
+    jj = rc4_ksa_step(s, 133, k3, jj);
+    jj = rc4_ksa_step(s, 134, k4, jj);
+    jj = rc4_ksa_step(s, 135, k5, jj);
+    jj = rc4_ksa_step(s, 136, k6, jj);
+    jj = rc4_ksa_step(s, 137, k7, jj);
+    jj = rc4_ksa_step(s, 138, k8, jj);
+    jj = rc4_ksa_step(s, 139, k9, jj);
+    jj = rc4_ksa_step(s, 140, k0, jj);
+    jj = rc4_ksa_step(s, 141, k1, jj);
+    jj = rc4_ksa_step(s, 142, k2, jj);
+    jj = rc4_ksa_step(s, 143, k3, jj);
+    jj = rc4_ksa_step(s, 144, k4, jj);
+    jj = rc4_ksa_step(s, 145, k5, jj);
+    jj = rc4_ksa_step(s, 146, k6, jj);
+    jj = rc4_ksa_step(s, 147, k7, jj);
+    jj = rc4_ksa_step(s, 148, k8, jj);
+    jj = rc4_ksa_step(s, 149, k9, jj);
+    jj = rc4_ksa_step(s, 150, k0, jj);
+    jj = rc4_ksa_step(s, 151, k1, jj);
+    jj = rc4_ksa_step(s, 152, k2, jj);
+    jj = rc4_ksa_step(s, 153, k3, jj);
+    jj = rc4_ksa_step(s, 154, k4, jj);
+    jj = rc4_ksa_step(s, 155, k5, jj);
+    jj = rc4_ksa_step(s, 156, k6, jj);
+    jj = rc4_ksa_step(s, 157, k7, jj);
+    jj = rc4_ksa_step(s, 158, k8, jj);
+    jj = rc4_ksa_step(s, 159, k9, jj);
+    jj = rc4_ksa_step(s, 160, k0, jj);
+    jj = rc4_ksa_step(s, 161, k1, jj);
+    jj = rc4_ksa_step(s, 162, k2, jj);
+    jj = rc4_ksa_step(s, 163, k3, jj);
+    jj = rc4_ksa_step(s, 164, k4, jj);
+    jj = rc4_ksa_step(s, 165, k5, jj);
+    jj = rc4_ksa_step(s, 166, k6, jj);
+    jj = rc4_ksa_step(s, 167, k7, jj);
+    jj = rc4_ksa_step(s, 168, k8, jj);
+    jj = rc4_ksa_step(s, 169, k9, jj);
+    jj = rc4_ksa_step(s, 170, k0, jj);
+    jj = rc4_ksa_step(s, 171, k1, jj);
+    jj = rc4_ksa_step(s, 172, k2, jj);
+    jj = rc4_ksa_step(s, 173, k3, jj);
+    jj = rc4_ksa_step(s, 174, k4, jj);
+    jj = rc4_ksa_step(s, 175, k5, jj);
+    jj = rc4_ksa_step(s, 176, k6, jj);
+    jj = rc4_ksa_step(s, 177, k7, jj);
+    jj = rc4_ksa_step(s, 178, k8, jj);
+    jj = rc4_ksa_step(s, 179, k9, jj);
+    jj = rc4_ksa_step(s, 180, k0, jj);
+    jj = rc4_ksa_step(s, 181, k1, jj);
+    jj = rc4_ksa_step(s, 182, k2, jj);
+    jj = rc4_ksa_step(s, 183, k3, jj);
+    jj = rc4_ksa_step(s, 184, k4, jj);
+    jj = rc4_ksa_step(s, 185, k5, jj);
+    jj = rc4_ksa_step(s, 186, k6, jj);
+    jj = rc4_ksa_step(s, 187, k7, jj);
+    jj = rc4_ksa_step(s, 188, k8, jj);
+    jj = rc4_ksa_step(s, 189, k9, jj);
+    jj = rc4_ksa_step(s, 190, k0, jj);
+    jj = rc4_ksa_step(s, 191, k1, jj);
+    return jj;
+}
+
+fn rc4_ksa10_q3(s: &mut [u8; 256], k0: u32, k1: u32, k2: u32, k3: u32, k4: u32, k5: u32, k6: u32, k7: u32, k8: u32, k9: u32, jj0: u32) -> u32 {
+    let mut jj = jj0;
+    jj = rc4_ksa_step(s, 192, k2, jj);
+    jj = rc4_ksa_step(s, 193, k3, jj);
+    jj = rc4_ksa_step(s, 194, k4, jj);
+    jj = rc4_ksa_step(s, 195, k5, jj);
+    jj = rc4_ksa_step(s, 196, k6, jj);
+    jj = rc4_ksa_step(s, 197, k7, jj);
+    jj = rc4_ksa_step(s, 198, k8, jj);
+    jj = rc4_ksa_step(s, 199, k9, jj);
+    jj = rc4_ksa_step(s, 200, k0, jj);
+    jj = rc4_ksa_step(s, 201, k1, jj);
+    jj = rc4_ksa_step(s, 202, k2, jj);
+    jj = rc4_ksa_step(s, 203, k3, jj);
+    jj = rc4_ksa_step(s, 204, k4, jj);
+    jj = rc4_ksa_step(s, 205, k5, jj);
+    jj = rc4_ksa_step(s, 206, k6, jj);
+    jj = rc4_ksa_step(s, 207, k7, jj);
+    jj = rc4_ksa_step(s, 208, k8, jj);
+    jj = rc4_ksa_step(s, 209, k9, jj);
+    jj = rc4_ksa_step(s, 210, k0, jj);
+    jj = rc4_ksa_step(s, 211, k1, jj);
+    jj = rc4_ksa_step(s, 212, k2, jj);
+    jj = rc4_ksa_step(s, 213, k3, jj);
+    jj = rc4_ksa_step(s, 214, k4, jj);
+    jj = rc4_ksa_step(s, 215, k5, jj);
+    jj = rc4_ksa_step(s, 216, k6, jj);
+    jj = rc4_ksa_step(s, 217, k7, jj);
+    jj = rc4_ksa_step(s, 218, k8, jj);
+    jj = rc4_ksa_step(s, 219, k9, jj);
+    jj = rc4_ksa_step(s, 220, k0, jj);
+    jj = rc4_ksa_step(s, 221, k1, jj);
+    jj = rc4_ksa_step(s, 222, k2, jj);
+    jj = rc4_ksa_step(s, 223, k3, jj);
+    jj = rc4_ksa_step(s, 224, k4, jj);
+    jj = rc4_ksa_step(s, 225, k5, jj);
+    jj = rc4_ksa_step(s, 226, k6, jj);
+    jj = rc4_ksa_step(s, 227, k7, jj);
+    jj = rc4_ksa_step(s, 228, k8, jj);
+    jj = rc4_ksa_step(s, 229, k9, jj);
+    jj = rc4_ksa_step(s, 230, k0, jj);
+    jj = rc4_ksa_step(s, 231, k1, jj);
+    jj = rc4_ksa_step(s, 232, k2, jj);
+    jj = rc4_ksa_step(s, 233, k3, jj);
+    jj = rc4_ksa_step(s, 234, k4, jj);
+    jj = rc4_ksa_step(s, 235, k5, jj);
+    jj = rc4_ksa_step(s, 236, k6, jj);
+    jj = rc4_ksa_step(s, 237, k7, jj);
+    jj = rc4_ksa_step(s, 238, k8, jj);
+    jj = rc4_ksa_step(s, 239, k9, jj);
+    jj = rc4_ksa_step(s, 240, k0, jj);
+    jj = rc4_ksa_step(s, 241, k1, jj);
+    jj = rc4_ksa_step(s, 242, k2, jj);
+    jj = rc4_ksa_step(s, 243, k3, jj);
+    jj = rc4_ksa_step(s, 244, k4, jj);
+    jj = rc4_ksa_step(s, 245, k5, jj);
+    jj = rc4_ksa_step(s, 246, k6, jj);
+    jj = rc4_ksa_step(s, 247, k7, jj);
+    jj = rc4_ksa_step(s, 248, k8, jj);
+    jj = rc4_ksa_step(s, 249, k9, jj);
+    jj = rc4_ksa_step(s, 250, k0, jj);
+    jj = rc4_ksa_step(s, 251, k1, jj);
+    jj = rc4_ksa_step(s, 252, k2, jj);
+    jj = rc4_ksa_step(s, 253, k3, jj);
+    jj = rc4_ksa_step(s, 254, k4, jj);
+    jj = rc4_ksa_step(s, 255, k5, jj);
+    return jj;
+}
+
+// RC4 key schedule (the permutation of `rc4.rc4_ksa_into`) for a 10-byte key.
+fn rc4_ksa10_into(key: &[u8], s: &mut [u8; 256]) {
+    let kk = &key[0..10];
+    let k0 = kk[0] as u32;
+    let k1 = kk[1] as u32;
+    let k2 = kk[2] as u32;
+    let k3 = kk[3] as u32;
+    let k4 = kk[4] as u32;
+    let k5 = kk[5] as u32;
+    let k6 = kk[6] as u32;
+    let k7 = kk[7] as u32;
+    let k8 = kk[8] as u32;
+    let k9 = kk[9] as u32;
+    rc4_identity_into(s);
+    let mut jj: u32 = 0;
+    jj = rc4_ksa10_q0(s, k0, k1, k2, k3, k4, k5, k6, k7, k8, k9, jj);
+    jj = rc4_ksa10_q1(s, k0, k1, k2, k3, k4, k5, k6, k7, k8, k9, jj);
+    jj = rc4_ksa10_q2(s, k0, k1, k2, k3, k4, k5, k6, k7, k8, k9, jj);
+    let _ = rc4_ksa10_q3(s, k0, k1, k2, k3, k4, k5, k6, k7, k8, k9, jj);
+}
+
+// Steps 64q..64q + 64 of the key schedule of a 16-byte key (128-bit file key), as above.
+fn rc4_ksa16_q0(s: &mut [u8; 256], k0: u32, k1: u32, k2: u32, k3: u32, k4: u32, k5: u32, k6: u32, k7: u32, k8: u32, k9: u32, k10: u32, k11: u32, k12: u32, k13: u32, k14: u32, k15: u32, jj0: u32) -> u32 {
+    let mut jj = jj0;
+    jj = rc4_ksa_step(s, 0, k0, jj);
+    jj = rc4_ksa_step(s, 1, k1, jj);
+    jj = rc4_ksa_step(s, 2, k2, jj);
+    jj = rc4_ksa_step(s, 3, k3, jj);
+    jj = rc4_ksa_step(s, 4, k4, jj);
+    jj = rc4_ksa_step(s, 5, k5, jj);
+    jj = rc4_ksa_step(s, 6, k6, jj);
+    jj = rc4_ksa_step(s, 7, k7, jj);
+    jj = rc4_ksa_step(s, 8, k8, jj);
+    jj = rc4_ksa_step(s, 9, k9, jj);
+    jj = rc4_ksa_step(s, 10, k10, jj);
+    jj = rc4_ksa_step(s, 11, k11, jj);
+    jj = rc4_ksa_step(s, 12, k12, jj);
+    jj = rc4_ksa_step(s, 13, k13, jj);
+    jj = rc4_ksa_step(s, 14, k14, jj);
+    jj = rc4_ksa_step(s, 15, k15, jj);
+    jj = rc4_ksa_step(s, 16, k0, jj);
+    jj = rc4_ksa_step(s, 17, k1, jj);
+    jj = rc4_ksa_step(s, 18, k2, jj);
+    jj = rc4_ksa_step(s, 19, k3, jj);
+    jj = rc4_ksa_step(s, 20, k4, jj);
+    jj = rc4_ksa_step(s, 21, k5, jj);
+    jj = rc4_ksa_step(s, 22, k6, jj);
+    jj = rc4_ksa_step(s, 23, k7, jj);
+    jj = rc4_ksa_step(s, 24, k8, jj);
+    jj = rc4_ksa_step(s, 25, k9, jj);
+    jj = rc4_ksa_step(s, 26, k10, jj);
+    jj = rc4_ksa_step(s, 27, k11, jj);
+    jj = rc4_ksa_step(s, 28, k12, jj);
+    jj = rc4_ksa_step(s, 29, k13, jj);
+    jj = rc4_ksa_step(s, 30, k14, jj);
+    jj = rc4_ksa_step(s, 31, k15, jj);
+    jj = rc4_ksa_step(s, 32, k0, jj);
+    jj = rc4_ksa_step(s, 33, k1, jj);
+    jj = rc4_ksa_step(s, 34, k2, jj);
+    jj = rc4_ksa_step(s, 35, k3, jj);
+    jj = rc4_ksa_step(s, 36, k4, jj);
+    jj = rc4_ksa_step(s, 37, k5, jj);
+    jj = rc4_ksa_step(s, 38, k6, jj);
+    jj = rc4_ksa_step(s, 39, k7, jj);
+    jj = rc4_ksa_step(s, 40, k8, jj);
+    jj = rc4_ksa_step(s, 41, k9, jj);
+    jj = rc4_ksa_step(s, 42, k10, jj);
+    jj = rc4_ksa_step(s, 43, k11, jj);
+    jj = rc4_ksa_step(s, 44, k12, jj);
+    jj = rc4_ksa_step(s, 45, k13, jj);
+    jj = rc4_ksa_step(s, 46, k14, jj);
+    jj = rc4_ksa_step(s, 47, k15, jj);
+    jj = rc4_ksa_step(s, 48, k0, jj);
+    jj = rc4_ksa_step(s, 49, k1, jj);
+    jj = rc4_ksa_step(s, 50, k2, jj);
+    jj = rc4_ksa_step(s, 51, k3, jj);
+    jj = rc4_ksa_step(s, 52, k4, jj);
+    jj = rc4_ksa_step(s, 53, k5, jj);
+    jj = rc4_ksa_step(s, 54, k6, jj);
+    jj = rc4_ksa_step(s, 55, k7, jj);
+    jj = rc4_ksa_step(s, 56, k8, jj);
+    jj = rc4_ksa_step(s, 57, k9, jj);
+    jj = rc4_ksa_step(s, 58, k10, jj);
+    jj = rc4_ksa_step(s, 59, k11, jj);
+    jj = rc4_ksa_step(s, 60, k12, jj);
+    jj = rc4_ksa_step(s, 61, k13, jj);
+    jj = rc4_ksa_step(s, 62, k14, jj);
+    jj = rc4_ksa_step(s, 63, k15, jj);
+    return jj;
+}
+
+fn rc4_ksa16_q1(s: &mut [u8; 256], k0: u32, k1: u32, k2: u32, k3: u32, k4: u32, k5: u32, k6: u32, k7: u32, k8: u32, k9: u32, k10: u32, k11: u32, k12: u32, k13: u32, k14: u32, k15: u32, jj0: u32) -> u32 {
+    let mut jj = jj0;
+    jj = rc4_ksa_step(s, 64, k0, jj);
+    jj = rc4_ksa_step(s, 65, k1, jj);
+    jj = rc4_ksa_step(s, 66, k2, jj);
+    jj = rc4_ksa_step(s, 67, k3, jj);
+    jj = rc4_ksa_step(s, 68, k4, jj);
+    jj = rc4_ksa_step(s, 69, k5, jj);
+    jj = rc4_ksa_step(s, 70, k6, jj);
+    jj = rc4_ksa_step(s, 71, k7, jj);
+    jj = rc4_ksa_step(s, 72, k8, jj);
+    jj = rc4_ksa_step(s, 73, k9, jj);
+    jj = rc4_ksa_step(s, 74, k10, jj);
+    jj = rc4_ksa_step(s, 75, k11, jj);
+    jj = rc4_ksa_step(s, 76, k12, jj);
+    jj = rc4_ksa_step(s, 77, k13, jj);
+    jj = rc4_ksa_step(s, 78, k14, jj);
+    jj = rc4_ksa_step(s, 79, k15, jj);
+    jj = rc4_ksa_step(s, 80, k0, jj);
+    jj = rc4_ksa_step(s, 81, k1, jj);
+    jj = rc4_ksa_step(s, 82, k2, jj);
+    jj = rc4_ksa_step(s, 83, k3, jj);
+    jj = rc4_ksa_step(s, 84, k4, jj);
+    jj = rc4_ksa_step(s, 85, k5, jj);
+    jj = rc4_ksa_step(s, 86, k6, jj);
+    jj = rc4_ksa_step(s, 87, k7, jj);
+    jj = rc4_ksa_step(s, 88, k8, jj);
+    jj = rc4_ksa_step(s, 89, k9, jj);
+    jj = rc4_ksa_step(s, 90, k10, jj);
+    jj = rc4_ksa_step(s, 91, k11, jj);
+    jj = rc4_ksa_step(s, 92, k12, jj);
+    jj = rc4_ksa_step(s, 93, k13, jj);
+    jj = rc4_ksa_step(s, 94, k14, jj);
+    jj = rc4_ksa_step(s, 95, k15, jj);
+    jj = rc4_ksa_step(s, 96, k0, jj);
+    jj = rc4_ksa_step(s, 97, k1, jj);
+    jj = rc4_ksa_step(s, 98, k2, jj);
+    jj = rc4_ksa_step(s, 99, k3, jj);
+    jj = rc4_ksa_step(s, 100, k4, jj);
+    jj = rc4_ksa_step(s, 101, k5, jj);
+    jj = rc4_ksa_step(s, 102, k6, jj);
+    jj = rc4_ksa_step(s, 103, k7, jj);
+    jj = rc4_ksa_step(s, 104, k8, jj);
+    jj = rc4_ksa_step(s, 105, k9, jj);
+    jj = rc4_ksa_step(s, 106, k10, jj);
+    jj = rc4_ksa_step(s, 107, k11, jj);
+    jj = rc4_ksa_step(s, 108, k12, jj);
+    jj = rc4_ksa_step(s, 109, k13, jj);
+    jj = rc4_ksa_step(s, 110, k14, jj);
+    jj = rc4_ksa_step(s, 111, k15, jj);
+    jj = rc4_ksa_step(s, 112, k0, jj);
+    jj = rc4_ksa_step(s, 113, k1, jj);
+    jj = rc4_ksa_step(s, 114, k2, jj);
+    jj = rc4_ksa_step(s, 115, k3, jj);
+    jj = rc4_ksa_step(s, 116, k4, jj);
+    jj = rc4_ksa_step(s, 117, k5, jj);
+    jj = rc4_ksa_step(s, 118, k6, jj);
+    jj = rc4_ksa_step(s, 119, k7, jj);
+    jj = rc4_ksa_step(s, 120, k8, jj);
+    jj = rc4_ksa_step(s, 121, k9, jj);
+    jj = rc4_ksa_step(s, 122, k10, jj);
+    jj = rc4_ksa_step(s, 123, k11, jj);
+    jj = rc4_ksa_step(s, 124, k12, jj);
+    jj = rc4_ksa_step(s, 125, k13, jj);
+    jj = rc4_ksa_step(s, 126, k14, jj);
+    jj = rc4_ksa_step(s, 127, k15, jj);
+    return jj;
+}
+
+fn rc4_ksa16_q2(s: &mut [u8; 256], k0: u32, k1: u32, k2: u32, k3: u32, k4: u32, k5: u32, k6: u32, k7: u32, k8: u32, k9: u32, k10: u32, k11: u32, k12: u32, k13: u32, k14: u32, k15: u32, jj0: u32) -> u32 {
+    let mut jj = jj0;
+    jj = rc4_ksa_step(s, 128, k0, jj);
+    jj = rc4_ksa_step(s, 129, k1, jj);
+    jj = rc4_ksa_step(s, 130, k2, jj);
+    jj = rc4_ksa_step(s, 131, k3, jj);
+    jj = rc4_ksa_step(s, 132, k4, jj);
+    jj = rc4_ksa_step(s, 133, k5, jj);
+    jj = rc4_ksa_step(s, 134, k6, jj);
+    jj = rc4_ksa_step(s, 135, k7, jj);
+    jj = rc4_ksa_step(s, 136, k8, jj);
+    jj = rc4_ksa_step(s, 137, k9, jj);
+    jj = rc4_ksa_step(s, 138, k10, jj);
+    jj = rc4_ksa_step(s, 139, k11, jj);
+    jj = rc4_ksa_step(s, 140, k12, jj);
+    jj = rc4_ksa_step(s, 141, k13, jj);
+    jj = rc4_ksa_step(s, 142, k14, jj);
+    jj = rc4_ksa_step(s, 143, k15, jj);
+    jj = rc4_ksa_step(s, 144, k0, jj);
+    jj = rc4_ksa_step(s, 145, k1, jj);
+    jj = rc4_ksa_step(s, 146, k2, jj);
+    jj = rc4_ksa_step(s, 147, k3, jj);
+    jj = rc4_ksa_step(s, 148, k4, jj);
+    jj = rc4_ksa_step(s, 149, k5, jj);
+    jj = rc4_ksa_step(s, 150, k6, jj);
+    jj = rc4_ksa_step(s, 151, k7, jj);
+    jj = rc4_ksa_step(s, 152, k8, jj);
+    jj = rc4_ksa_step(s, 153, k9, jj);
+    jj = rc4_ksa_step(s, 154, k10, jj);
+    jj = rc4_ksa_step(s, 155, k11, jj);
+    jj = rc4_ksa_step(s, 156, k12, jj);
+    jj = rc4_ksa_step(s, 157, k13, jj);
+    jj = rc4_ksa_step(s, 158, k14, jj);
+    jj = rc4_ksa_step(s, 159, k15, jj);
+    jj = rc4_ksa_step(s, 160, k0, jj);
+    jj = rc4_ksa_step(s, 161, k1, jj);
+    jj = rc4_ksa_step(s, 162, k2, jj);
+    jj = rc4_ksa_step(s, 163, k3, jj);
+    jj = rc4_ksa_step(s, 164, k4, jj);
+    jj = rc4_ksa_step(s, 165, k5, jj);
+    jj = rc4_ksa_step(s, 166, k6, jj);
+    jj = rc4_ksa_step(s, 167, k7, jj);
+    jj = rc4_ksa_step(s, 168, k8, jj);
+    jj = rc4_ksa_step(s, 169, k9, jj);
+    jj = rc4_ksa_step(s, 170, k10, jj);
+    jj = rc4_ksa_step(s, 171, k11, jj);
+    jj = rc4_ksa_step(s, 172, k12, jj);
+    jj = rc4_ksa_step(s, 173, k13, jj);
+    jj = rc4_ksa_step(s, 174, k14, jj);
+    jj = rc4_ksa_step(s, 175, k15, jj);
+    jj = rc4_ksa_step(s, 176, k0, jj);
+    jj = rc4_ksa_step(s, 177, k1, jj);
+    jj = rc4_ksa_step(s, 178, k2, jj);
+    jj = rc4_ksa_step(s, 179, k3, jj);
+    jj = rc4_ksa_step(s, 180, k4, jj);
+    jj = rc4_ksa_step(s, 181, k5, jj);
+    jj = rc4_ksa_step(s, 182, k6, jj);
+    jj = rc4_ksa_step(s, 183, k7, jj);
+    jj = rc4_ksa_step(s, 184, k8, jj);
+    jj = rc4_ksa_step(s, 185, k9, jj);
+    jj = rc4_ksa_step(s, 186, k10, jj);
+    jj = rc4_ksa_step(s, 187, k11, jj);
+    jj = rc4_ksa_step(s, 188, k12, jj);
+    jj = rc4_ksa_step(s, 189, k13, jj);
+    jj = rc4_ksa_step(s, 190, k14, jj);
+    jj = rc4_ksa_step(s, 191, k15, jj);
+    return jj;
+}
+
+fn rc4_ksa16_q3(s: &mut [u8; 256], k0: u32, k1: u32, k2: u32, k3: u32, k4: u32, k5: u32, k6: u32, k7: u32, k8: u32, k9: u32, k10: u32, k11: u32, k12: u32, k13: u32, k14: u32, k15: u32, jj0: u32) -> u32 {
+    let mut jj = jj0;
+    jj = rc4_ksa_step(s, 192, k0, jj);
+    jj = rc4_ksa_step(s, 193, k1, jj);
+    jj = rc4_ksa_step(s, 194, k2, jj);
+    jj = rc4_ksa_step(s, 195, k3, jj);
+    jj = rc4_ksa_step(s, 196, k4, jj);
+    jj = rc4_ksa_step(s, 197, k5, jj);
+    jj = rc4_ksa_step(s, 198, k6, jj);
+    jj = rc4_ksa_step(s, 199, k7, jj);
+    jj = rc4_ksa_step(s, 200, k8, jj);
+    jj = rc4_ksa_step(s, 201, k9, jj);
+    jj = rc4_ksa_step(s, 202, k10, jj);
+    jj = rc4_ksa_step(s, 203, k11, jj);
+    jj = rc4_ksa_step(s, 204, k12, jj);
+    jj = rc4_ksa_step(s, 205, k13, jj);
+    jj = rc4_ksa_step(s, 206, k14, jj);
+    jj = rc4_ksa_step(s, 207, k15, jj);
+    jj = rc4_ksa_step(s, 208, k0, jj);
+    jj = rc4_ksa_step(s, 209, k1, jj);
+    jj = rc4_ksa_step(s, 210, k2, jj);
+    jj = rc4_ksa_step(s, 211, k3, jj);
+    jj = rc4_ksa_step(s, 212, k4, jj);
+    jj = rc4_ksa_step(s, 213, k5, jj);
+    jj = rc4_ksa_step(s, 214, k6, jj);
+    jj = rc4_ksa_step(s, 215, k7, jj);
+    jj = rc4_ksa_step(s, 216, k8, jj);
+    jj = rc4_ksa_step(s, 217, k9, jj);
+    jj = rc4_ksa_step(s, 218, k10, jj);
+    jj = rc4_ksa_step(s, 219, k11, jj);
+    jj = rc4_ksa_step(s, 220, k12, jj);
+    jj = rc4_ksa_step(s, 221, k13, jj);
+    jj = rc4_ksa_step(s, 222, k14, jj);
+    jj = rc4_ksa_step(s, 223, k15, jj);
+    jj = rc4_ksa_step(s, 224, k0, jj);
+    jj = rc4_ksa_step(s, 225, k1, jj);
+    jj = rc4_ksa_step(s, 226, k2, jj);
+    jj = rc4_ksa_step(s, 227, k3, jj);
+    jj = rc4_ksa_step(s, 228, k4, jj);
+    jj = rc4_ksa_step(s, 229, k5, jj);
+    jj = rc4_ksa_step(s, 230, k6, jj);
+    jj = rc4_ksa_step(s, 231, k7, jj);
+    jj = rc4_ksa_step(s, 232, k8, jj);
+    jj = rc4_ksa_step(s, 233, k9, jj);
+    jj = rc4_ksa_step(s, 234, k10, jj);
+    jj = rc4_ksa_step(s, 235, k11, jj);
+    jj = rc4_ksa_step(s, 236, k12, jj);
+    jj = rc4_ksa_step(s, 237, k13, jj);
+    jj = rc4_ksa_step(s, 238, k14, jj);
+    jj = rc4_ksa_step(s, 239, k15, jj);
+    jj = rc4_ksa_step(s, 240, k0, jj);
+    jj = rc4_ksa_step(s, 241, k1, jj);
+    jj = rc4_ksa_step(s, 242, k2, jj);
+    jj = rc4_ksa_step(s, 243, k3, jj);
+    jj = rc4_ksa_step(s, 244, k4, jj);
+    jj = rc4_ksa_step(s, 245, k5, jj);
+    jj = rc4_ksa_step(s, 246, k6, jj);
+    jj = rc4_ksa_step(s, 247, k7, jj);
+    jj = rc4_ksa_step(s, 248, k8, jj);
+    jj = rc4_ksa_step(s, 249, k9, jj);
+    jj = rc4_ksa_step(s, 250, k10, jj);
+    jj = rc4_ksa_step(s, 251, k11, jj);
+    jj = rc4_ksa_step(s, 252, k12, jj);
+    jj = rc4_ksa_step(s, 253, k13, jj);
+    jj = rc4_ksa_step(s, 254, k14, jj);
+    jj = rc4_ksa_step(s, 255, k15, jj);
+    return jj;
+}
+
+// RC4 key schedule for a 16-byte key.
+fn rc4_ksa16_into(key: &[u8], s: &mut [u8; 256]) {
+    let kk = &key[0..16];
+    let k0 = kk[0] as u32;
+    let k1 = kk[1] as u32;
+    let k2 = kk[2] as u32;
+    let k3 = kk[3] as u32;
+    let k4 = kk[4] as u32;
+    let k5 = kk[5] as u32;
+    let k6 = kk[6] as u32;
+    let k7 = kk[7] as u32;
+    let k8 = kk[8] as u32;
+    let k9 = kk[9] as u32;
+    let k10 = kk[10] as u32;
+    let k11 = kk[11] as u32;
+    let k12 = kk[12] as u32;
+    let k13 = kk[13] as u32;
+    let k14 = kk[14] as u32;
+    let k15 = kk[15] as u32;
+    rc4_identity_into(s);
+    let mut jj: u32 = 0;
+    jj = rc4_ksa16_q0(s, k0, k1, k2, k3, k4, k5, k6, k7, k8, k9, k10, k11, k12, k13, k14, k15, jj);
+    jj = rc4_ksa16_q1(s, k0, k1, k2, k3, k4, k5, k6, k7, k8, k9, k10, k11, k12, k13, k14, k15, jj);
+    jj = rc4_ksa16_q2(s, k0, k1, k2, k3, k4, k5, k6, k7, k8, k9, k10, k11, k12, k13, k14, k15, jj);
+    let _ = rc4_ksa16_q3(s, k0, k1, k2, k3, k4, k5, k6, k7, k8, k9, k10, k11, k12, k13, k14, k15, jj);
+}
+
+/// Writes the RC4 key schedule of object `obj_num`/`gen_num` (PDF 1.7 §7.6.2 Algorithm 1 key)
+/// into `s`; same permutation as `rc4.rc4_ksa_into(derive_object_key_fixed(..))`.
+pub fn rc4_object_ksa_into(file_key: &[u8], obj_num: u32, gen_num: u32, s: &mut [u8; 256]) {
+    let (okey, oklen) = pdf_sec.derive_object_key_fixed(file_key, obj_num, gen_num, false);
+    if oklen == 10 {
+        rc4_ksa10_into(&okey[0..10], s);
+    } else if oklen == 16 {
+        rc4_ksa16_into(&okey[0..16], s);
+    } else {
+        rc4.rc4_ksa_into(&okey[0..oklen], s);
+    }
+}
+
+fn ensure_rc4_sbox(
+    file_key: &[u8],
+    obj_num: u32,
+    gen_num: u16,
+    has_rc4_sbox: &mut bool,
+    rc4_sbox: &mut [u8; 256],
+) {
+    if !*has_rc4_sbox {
+        rc4_object_ksa_into(file_key, obj_num, gen_num as u32, rc4_sbox);
+        *has_rc4_sbox = true;
+    }
+}
+
+rec fn decrypt_cos_object_rec(
+    ctx: &EncryptContext,
+    store: &mut types.CosStore,
+    obj_id: idx.Id<types.ObjSlot>,
+    obj_num: u32,
+    gen_num: u16,
+    work: &mut vec.Vec<idx.Id<types.ObjSlot>>,
+    has_rc4_sbox: &mut bool,
+    rc4_sbox: &mut [u8; 256],
+    depth: u32,
+) -> Result<(), error.PdfError> {
+    if depth > 128 {
+        return Result.Err(error.PdfError.RecursionLimit);
+    }
+
+    // 0: other, 1: Str, 2: Array, 3: Dict, 4: Stream
+    let mut kind: u8 = 0;
+    let work_start = work.len();
+    let mut is_metadata_stm = false;
+
+    match store.get(obj_id) {
+        types.CosObj.Str(_) => { kind = 1; }
+        types.CosObj.Array(arr) => {
+            kind = 2;
+            for cid_ref in arr {
+                let cid = *cid_ref;
+                if cos_needs_decrypt(store, cid) {
+                    work.push(cid);
+                }
+            }
+        }
+        types.CosObj.Dict(entries) => {
+            kind = 3;
+            for entry in entries {
+                let cid = entry.val;
+                if cos_needs_decrypt(store, cid) {
+                    work.push(cid);
+                }
+            }
+        }
+        types.CosObj.Stream(st) => {
+            kind = 4;
+            for entry in &st.dict {
+                let cid = entry.val;
+                if cos_needs_decrypt(store, cid) {
+                    work.push(cid);
+                }
+            }
+            match types.entries_get(st.dict.as_slice(), "Type") {
+                Option.Some(tid) => {
+                    match store.get(tid) {
+                        types.CosObj.Name(nm) => {
+                            if nm.as_str().eq("Metadata") {
+                                is_metadata_stm = true;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                Option.None => {}
+            }
+        }
+        _ => {}
+    }
+    let work_end = work.len();
+
+    if kind == 1 {
+        if ctx.str_identity {
+            return Result.Ok(());
+        }
+        let is_rc4 = match ctx.str_cipher {
+            pdf_sec.CipherKind.Rc4 => true,
+            _ => false,
+        };
+        if is_rc4 {
+            ensure_rc4_sbox(ctx.file_key.as_slice(), obj_num, gen_num, has_rc4_sbox, rc4_sbox);
+            match store.get_mut(obj_id) {
+                types.CosObj.Str(raw) => {
+                    rc4.rc4_crypt_in_place_sbox(rc4_sbox, raw.as_mut_slice());
+                    return Result.Ok(());
+                }
+                _ => {
+                    return Result.Err(error.PdfError.InvalidSyntax);
+                }
+            }
+        }
+        let prev = mem.replace(store.get_mut(obj_id), types.CosObj.Null);
+        match prev {
+            types.CosObj.Str(raw) => {
+                let dec = pdf_sec.decrypt_pdf_bytes(
+                    ctx.file_key.as_slice(),
+                    obj_num,
+                    gen_num as u32,
+                    ctx.str_cipher,
+                    raw.as_slice(),
+                ).ok_or(error.PdfError.InvalidSyntax)?;
+                *store.get_mut(obj_id) = types.CosObj.Str(dec);
+                return Result.Ok(());
+            }
+            _ => {
+                return Result.Err(error.PdfError.InvalidSyntax);
+            }
+        }
+    }
+
+    if kind == 2 || kind == 3 {
+        for i in work_start..work_end {
+            let cid = work[i];
+            match decrypt_cos_object_rec(ctx, store, cid, obj_num, gen_num, work, has_rc4_sbox, rc4_sbox, depth + 1) {
+                Result.Ok(()) => {}
+                Result.Err(e) => {
+                    work.truncate(work_start);
+                    return Result.Err(e);
+                }
+            }
+        }
+        work.truncate(work_start);
+        return Result.Ok(());
+    }
+
+    if kind == 4 {
+        for i in work_start..work_end {
+            let cid = work[i];
+            match decrypt_cos_object_rec(ctx, store, cid, obj_num, gen_num, work, has_rc4_sbox, rc4_sbox, depth + 1) {
+                Result.Ok(()) => {}
+                Result.Err(e) => {
+                    work.truncate(work_start);
+                    return Result.Err(e);
+                }
+            }
+        }
+        work.truncate(work_start);
+        if (!ctx.encrypt_metadata && is_metadata_stm) || ctx.stm_identity {
+            return Result.Ok(());
+        }
+        let is_rc4 = match ctx.stm_cipher {
+            pdf_sec.CipherKind.Rc4 => true,
+            _ => false,
+        };
+        if is_rc4 {
+            ensure_rc4_sbox(ctx.file_key.as_slice(), obj_num, gen_num, has_rc4_sbox, rc4_sbox);
+            match store.get_mut(obj_id) {
+                types.CosObj.Stream(st) => {
+                    rc4.rc4_crypt_in_place_sbox(rc4_sbox, st.data.as_mut_slice());
+                    return Result.Ok(());
+                }
+                _ => {
+                    return Result.Err(error.PdfError.InvalidStream);
+                }
+            }
+        }
+        let prev = mem.replace(store.get_mut(obj_id), types.CosObj.Null);
+        match prev {
+            types.CosObj.Stream(st) => {
+                let types.StreamObj.{ dict, data, src_off: _, src_len: _ } = st;
+                let dec = pdf_sec.decrypt_pdf_bytes(
+                    ctx.file_key.as_slice(),
+                    obj_num,
+                    gen_num as u32,
+                    ctx.stm_cipher,
+                    data.as_slice(),
+                ).ok_or(error.PdfError.InvalidStream)?;
+                *store.get_mut(obj_id) = types.CosObj.Stream(types.StreamObj.{ dict: dict, data: dec, src_off: 0, src_len: 0 });
+                return Result.Ok(());
+            }
+            _ => {
+                return Result.Err(error.PdfError.InvalidStream);
+            }
+        }
+    }
+
+    return Result.Ok(());
+}
+
+pub fn decrypt_string_bytes(
+    ctx: &EncryptContext,
+    obj_num: u32,
+    gen_num: u16,
+    raw: &[u8],
+) -> Result<vec.Vec<u8>, error.PdfError> {
+    if (ctx.encrypt_obj_num != 0 && obj_num == ctx.encrypt_obj_num) || ctx.str_identity {
+        return Result.Ok(vec.Vec::<u8>.from_slice(raw));
+    }
+    let is_rc4 = match ctx.str_cipher {
+        pdf_sec.CipherKind.Rc4 => true,
+        _ => false,
+    };
+    if is_rc4 {
+        let mut sbox: [u8; 256] = RC4_ID;
+        rc4_object_ksa_into(ctx.file_key.as_slice(), obj_num, gen_num as u32, &mut sbox);
+        let mut out = vec.Vec::<u8>.from_slice(raw);
+        rc4.rc4_crypt_in_place_sbox_mut(&mut sbox, out.as_mut_slice());
+        return Result.Ok(out);
+    }
+    return match pdf_sec.decrypt_pdf_bytes(
+        ctx.file_key.as_slice(),
+        obj_num,
+        gen_num as u32,
+        ctx.str_cipher,
+        raw,
+    ) {
+        Option.Some(dec) => Result.Ok(dec),
+        Option.None => Result.Err(error.PdfError.InvalidSyntax),
+    };
+}
+
+pub fn decrypt_cos_object(
+    ctx: &EncryptContext,
+    store: &mut types.CosStore,
+    obj_id: idx.Id<types.ObjSlot>,
+    obj_num: u32,
+    gen_num: u16,
+) -> Result<(), error.PdfError> {
+    if ctx.encrypt_obj_num != 0 && obj_num == ctx.encrypt_obj_num {
+        return Result.Ok(());
+    }
+    if ctx.str_identity && ctx.stm_identity {
+        return Result.Ok(());
+    }
+    let mut work = vec.Vec::<idx.Id<types.ObjSlot>>.new();
+    let mut has_rc4_sbox = false;
+    let mut rc4_sbox: [u8; 256] = [0; 256];
+    return decrypt_cos_object_rec(
+        ctx,
+        store,
+        obj_id,
+        obj_num,
+        gen_num,
+        &mut work,
+        &mut has_rc4_sbox,
+        &mut rc4_sbox,
+        0,
+    );
+}
+
+fn is_all_zero32(b: &[u8; 32]) -> bool {
+    let mut acc: u8 = 0;
+    for i in 0..32usize {
+        acc = acc | b[i];
+    }
+    return acc == 0;
+}
+
+fn expand_entropy_block(seed: &[u8; 32], tag: u8, counter: u64) -> [u8; 32] {
+    let mut h = sha256.Sha256.new();
+    h.update(mem.str_bytes("clef-pdf-rng-v1"));
+    h.update(&[tag]);
+    let ctr_le: [u8; 8] = [
+        (counter & 0xFF) as% u8,
+        ((counter >> 8) & 0xFF) as% u8,
+        ((counter >> 16) & 0xFF) as% u8,
+        ((counter >> 24) & 0xFF) as% u8,
+        ((counter >> 32) & 0xFF) as% u8,
+        ((counter >> 40) & 0xFF) as% u8,
+        ((counter >> 48) & 0xFF) as% u8,
+        ((counter >> 56) & 0xFF) as% u8,
+    ];
+    h.update(&ctr_le);
+    h.update(&seed[0..32usize]);
+    return h.finalize();
+}
+
+fn derive_aes_iv(iv_seed: &[u8; 32], obj_num: u32, gen_num: u16, item_seq: u32) -> [u8; 16] {
+    let mut h = sha256.Sha256.new();
+    h.update(mem.str_bytes("clef-pdf-cbc-iv-v1"));
+    h.update(&iv_seed[0..32usize]);
+    let meta: [u8; 10] = [
+        (obj_num & 0xFF) as% u8,
+        ((obj_num >> 8) & 0xFF) as% u8,
+        ((obj_num >> 16) & 0xFF) as% u8,
+        ((obj_num >> 24) & 0xFF) as% u8,
+        (gen_num & 0xFF) as% u8,
+        ((gen_num >> 8) & 0xFF) as% u8,
+        (item_seq & 0xFF) as% u8,
+        ((item_seq >> 8) & 0xFF) as% u8,
+        ((item_seq >> 16) & 0xFF) as% u8,
+        ((item_seq >> 24) & 0xFF) as% u8,
+    ];
+    h.update(&meta);
+    let digest = h.finalize();
+    let mut iv: [u8; 16] = [0; 16];
+    iv[0..16usize].copy_from(&digest[0..16usize]);
+    return iv;
+}
+
+rec fn encrypt_cos_object_rec(
+    file_key: &[u8],
+    str_cipher: pdf_sec.CipherKind,
+    stm_cipher: pdf_sec.CipherKind,
+    str_identity: bool,
+    stm_identity: bool,
+    encrypt_metadata: bool,
+    iv_seed: &[u8; 32],
+    store: &mut types.CosStore,
+    obj_id: idx.Id<types.ObjSlot>,
+    obj_num: u32,
+    gen_num: u16,
+    item_seq: &mut u32,
+    depth: u32,
+) -> Result<(), error.PdfError> {
+    if depth > 128 {
+        return Result.Err(error.PdfError.RecursionLimit);
+    }
+
+    let mut kind: u8 = 0;
+    let mut is_metadata_stm = false;
+    let mut child_ids = vec.Vec::<idx.Id<types.ObjSlot>>.new();
+    match store.get(obj_id) {
+        types.CosObj.Str(_) => { kind = 1; }
+        types.CosObj.Array(arr) => {
+            kind = 2;
+            child_ids = vec.Vec::<idx.Id<types.ObjSlot>>.from_slice(arr.as_slice());
+        }
+        types.CosObj.Dict(entries) => {
+            kind = 3;
+            child_ids = vec.Vec::<idx.Id<types.ObjSlot>>.with_capacity(entries.len());
+            for entry in entries {
+                child_ids.push(entry.val);
+            }
+        }
+        types.CosObj.Stream(st) => {
+            kind = 4;
+            child_ids = vec.Vec::<idx.Id<types.ObjSlot>>.with_capacity(st.dict.len());
+            for entry in &st.dict {
+                child_ids.push(entry.val);
+            }
+            match types.entries_get(st.dict.as_slice(), "Type") {
+                Option.Some(tid) => {
+                    match store.get(tid) {
+                        types.CosObj.Name(nm) => {
+                            if nm.as_str().eq("Metadata") {
+                                is_metadata_stm = true;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                Option.None => {}
+            }
+        }
+        _ => {}
+    }
+
+    if kind == 1 {
+        if str_identity {
+            return Result.Ok(());
+        }
+        let iv = derive_aes_iv(iv_seed, obj_num, gen_num, *item_seq);
+        *item_seq = *item_seq + 1;
+        let prev = mem.replace(store.get_mut(obj_id), types.CosObj.Null);
+        match prev {
+            types.CosObj.Str(raw) => {
+                let enc = pdf_sec.encrypt_pdf_bytes(file_key, obj_num, gen_num as u32, str_cipher, &iv, raw.as_slice())
+                    .ok_or(error.PdfError.InvalidSyntax)?;
+                *store.get_mut(obj_id) = types.CosObj.Str(enc);
+                return Result.Ok(());
+            }
+            _ => {
+                return Result.Err(error.PdfError.InvalidSyntax);
+            }
+        }
+    }
+
+    if kind == 2 || kind == 3 {
+        for cid in &child_ids {
+            encrypt_cos_object_rec(
+                file_key,
+                str_cipher,
+                stm_cipher,
+                str_identity,
+                stm_identity,
+                encrypt_metadata,
+                iv_seed,
+                store,
+                *cid,
+                obj_num,
+                gen_num,
+                item_seq,
+                depth + 1,
+            )?;
+        }
+        return Result.Ok(());
+    }
+
+    if kind == 4 {
+        for cid in &child_ids {
+            encrypt_cos_object_rec(
+                file_key,
+                str_cipher,
+                stm_cipher,
+                str_identity,
+                stm_identity,
+                encrypt_metadata,
+                iv_seed,
+                store,
+                *cid,
+                obj_num,
+                gen_num,
+                item_seq,
+                depth + 1,
+            )?;
+        }
+        if (!encrypt_metadata && is_metadata_stm) || stm_identity {
+            return Result.Ok(());
+        }
+        let iv = derive_aes_iv(iv_seed, obj_num, gen_num, *item_seq);
+        *item_seq = *item_seq + 1;
+        let prev = mem.replace(store.get_mut(obj_id), types.CosObj.Null);
+        match prev {
+            types.CosObj.Stream(st) => {
+                let types.StreamObj.{ dict, data, src_off: _, src_len: _ } = st;
+                let enc = pdf_sec.encrypt_pdf_bytes(file_key, obj_num, gen_num as u32, stm_cipher, &iv, data.as_slice())
+                    .ok_or(error.PdfError.InvalidStream)?;
+                *store.get_mut(obj_id) = types.CosObj.Stream(types.StreamObj.{ dict: dict, data: enc, src_off: 0, src_len: 0 });
+                return Result.Ok(());
+            }
+            _ => {
+                return Result.Err(error.PdfError.InvalidStream);
+            }
+        }
+    }
+
+    return Result.Ok(());
+}
+
+pub fn encrypt_cos_object_with_iv_seed(
+    ctx: &EncryptContext,
+    store: &mut types.CosStore,
+    obj_id: idx.Id<types.ObjSlot>,
+    obj_num: u32,
+    gen_num: u16,
+    iv_seed: &[u8; 32],
+) -> Result<(), error.PdfError> {
+    if ctx.encrypt_obj_num != 0 && obj_num == ctx.encrypt_obj_num {
+        return Result.Ok(());
+    }
+    let mut seq: u32 = 0;
+    return encrypt_cos_object_rec(
+        ctx.file_key.as_slice(),
+        ctx.str_cipher,
+        ctx.stm_cipher,
+        ctx.str_identity,
+        ctx.stm_identity,
+        ctx.encrypt_metadata,
+        iv_seed,
+        store,
+        obj_id,
+        obj_num,
+        gen_num,
+        &mut seq,
+        0,
+    );
+}
+
+pub fn encrypt_cos_object_with_salt(
+    ctx: &EncryptContext,
+    store: &mut types.CosStore,
+    obj_id: idx.Id<types.ObjSlot>,
+    obj_num: u32,
+    gen_num: u16,
+    iv_salt: u64,
+) -> Result<(), error.PdfError> {
+    let mut h = sha256.Sha256.new();
+    h.update(mem.str_bytes("clef-pdf-legacy-salt-iv"));
+    h.update(ctx.file_key.as_slice());
+    let salt_le: [u8; 8] = [
+        (iv_salt & 0xFF) as% u8,
+        ((iv_salt >> 8) & 0xFF) as% u8,
+        ((iv_salt >> 16) & 0xFF) as% u8,
+        ((iv_salt >> 24) & 0xFF) as% u8,
+        ((iv_salt >> 32) & 0xFF) as% u8,
+        ((iv_salt >> 40) & 0xFF) as% u8,
+        ((iv_salt >> 48) & 0xFF) as% u8,
+        ((iv_salt >> 56) & 0xFF) as% u8,
+    ];
+    h.update(&salt_le);
+    let iv_seed = h.finalize();
+    return encrypt_cos_object_with_iv_seed(ctx, store, obj_id, obj_num, gen_num, &iv_seed);
+}
+
+pub fn encrypt_cos_object(
+    ctx: &EncryptContext,
+    store: &mut types.CosStore,
+    obj_id: idx.Id<types.ObjSlot>,
+    obj_num: u32,
+    gen_num: u16,
+) -> Result<(), error.PdfError> {
+    return encrypt_cos_object_with_salt(ctx, store, obj_id, obj_num, gen_num, 0);
+}
+
+fn load_objstm_for_encrypt(
+    src: &[u8],
+    tbl: &xref.XrefTable,
+    store: &mut types.CosStore,
+    obj_cache: &mut map.HashMap<u32, idx.Id<types.ObjSlot>>,
+    objstm_loaded: &mut map.HashMap<u32, bool>,
+    objstm_num: u32,
+) -> Result<(), error.PdfError> {
+    if objstm_loaded.contains_key(&objstm_num) {
+        return Result.Ok(());
+    }
+    let Option.Some(xref.XrefEntry.Uncompressed.{ offset: stm_offset, gen: _ }) = tbl.get(objstm_num) else {
+        return Result.Err(error.PdfError.InvalidStream);
+    };
+    let (_, stm_id) = parser.parse_indirect_object(src, stm_offset, store)?;
+    let types.CosObj.Stream(st) = store.get(stm_id) else {
+        return Result.Err(error.PdfError.InvalidStream);
+    };
+    let dict = types.clone_dict_entries(st.dict.as_slice());
+    let raw = vec.Vec::<u8>.from_slice(st.data.as_slice());
+    let n_i64 = match types.entries_get(dict.as_slice(), "N") {
+        Option.Some(id) => match store.get(id) {
+            types.CosObj.Int(v) => *v,
+            _ => -1,
+        },
+        Option.None => -1,
+    };
+    let first_i64 = match types.entries_get(dict.as_slice(), "First") {
+        Option.Some(id) => match store.get(id) {
+            types.CosObj.Int(v) => *v,
+            _ => -1,
+        },
+        Option.None => -1,
+    };
+    if n_i64 < 0 || first_i64 < 0 {
+        return Result.Err(error.PdfError.InvalidStream);
+    }
+    let Option.Some(count) = n_i64 as? usize else {
+        return Result.Err(error.PdfError.InvalidStream);
+    };
+    let Option.Some(first) = first_i64 as? usize else {
+        return Result.Err(error.PdfError.InvalidStream);
+    };
+    let decoded = pipeline.decode_stream_filters(raw.as_slice(), store, dict.as_slice())?;
+    let data = decoded.as_slice();
+    if first > data.len() || count > first / 2 {
+        return Result.Err(error.PdfError.InvalidStream);
+    }
+    let mut hdr_lex = lexer.new(&data[0..first]);
+    let mut pairs = vec.Vec::<(u32, usize)>.with_capacity(count);
+    for _ in 0..count {
+        let num_i64 = match hdr_lex.next_token()? {
+            lexer.Token.Int(v) => v,
+            _ => -1,
+        };
+        let off_i64 = match hdr_lex.next_token()? {
+            lexer.Token.Int(v) => v,
+            _ => -1,
+        };
+        if num_i64 < 0 || num_i64 > 0xFFFF_FFFF || off_i64 < 0 {
+            return Result.Err(error.PdfError.InvalidStream);
+        }
+        let Option.Some(rel_u) = off_i64 as? usize else {
+            return Result.Err(error.PdfError.InvalidStream);
+        };
+        pairs.push((num_i64 as% u32, rel_u));
+    }
+    for pair in &pairs {
+        let (obj_num, rel_off) = *pair;
+        if rel_off >= data.len() - first {
+            return Result.Err(error.PdfError.InvalidStream);
+        }
+        let abs_off = first + rel_off;
+        let mut obj_lex = lexer.at(data, abs_off);
+        let parsed_id = parser.parse_object(&mut obj_lex, store, 0)?;
+        if !obj_cache.contains_key(&obj_num) {
+            let _ = obj_cache.insert(obj_num, parsed_id);
+        }
+    }
+    let _ = objstm_loaded.insert(objstm_num, true);
+    return Result.Ok(());
+}
+
+// Whether `dict` is the dictionary of a metadata stream.
+fn is_metadata_dict(store: &types.CosStore, dict: &[types.DictEntry]) -> bool {
+    let Option.Some(tid) = types.entries_get(dict, "Type") else {
+        return false;
+    };
+    return match store.get(tid) {
+        types.CosObj.Name(nm) => nm.as_str().eq("Metadata"),
+        _ => false,
+    };
+}
+
+/// Decrypts object `id`, just parsed from `src` with `parse_indirect_object_ref_stream`, as
+/// `decrypt_cos_object` decrypts one parsed with its stream data copied. RC4 stream data is left in `src`,
+/// still encrypted: then the object's RC4 table goes to `sbox` and the result is true.
+pub fn decrypt_ref_stream_object(
+    ctx: &EncryptContext,
+    src: &[u8],
+    store: &mut types.CosStore,
+    id: idx.Id<types.ObjSlot>,
+    obj_ref: types.ObjRef,
+    sbox: &mut [u8; 256],
+) -> Result<bool, error.PdfError> {
+    let is_rc4 = match ctx.stm_cipher {
+        pdf_sec.CipherKind.Rc4 => true,
+        _ => false,
+    };
+    let mut sealed = false;
+    if store.is_stream(id) {
+        let skip = (ctx.encrypt_obj_num != 0 && obj_ref.num == ctx.encrypt_obj_num) || ctx.stm_identity;
+        let mut is_metadata = false;
+        match store.get_mut(id) {
+            types.CosObj.Stream(st) => {
+                if !skip && !is_rc4 {
+                    st.data = vec.Vec::<u8>.from_slice(&src[st.src_off..(st.src_off + st.src_len)]);
+                    st.src_len = 0;
+                }
+            }
+            _ => {}
+        }
+        match store.get(id) {
+            types.CosObj.Stream(st) => {
+                is_metadata = is_metadata_dict(store, st.dict.as_slice());
+            }
+            _ => {}
+        }
+        sealed = !skip && is_rc4 && !(is_metadata && !ctx.encrypt_metadata);
+    }
+    decrypt_cos_object(ctx, store, id, obj_ref.num, obj_ref.gen)?;
+    if sealed {
+        rc4_object_ksa_into(ctx.file_key.as_slice(), obj_ref.num, obj_ref.gen as u32, sbox);
+    }
+    return Result.Ok(sealed);
+}
+
+/// Decrypts the strings of one object at a time, deriving its RC4 table once.
+pub struct StrDecryptor {
+    num: u32,
+    gen: u16,
+    has_sbox: bool,
+    sbox: [u8; 256],
+}
+
+impl StrDecryptor {
+    pub fn new() -> StrDecryptor {
+        return StrDecryptor.{ num: 0, gen: 0, has_sbox: false, sbox: [0; 256] };
+    }
+
+    pub fn begin_object(&mut self, num: u32, gen: u16) {
+        self.num = num;
+        self.gen = gen;
+        self.has_sbox = false;
+    }
+
+    /// Replaces `bytes` with what `decrypt_string_bytes` gives.
+    pub fn decrypt(&mut self, ctx: &EncryptContext, bytes: &mut vec.Vec<u8>) -> Result<(), error.PdfError> {
+        if ctx.str_identity || (ctx.encrypt_obj_num != 0 && self.num == ctx.encrypt_obj_num) {
+            return Result.Ok(());
+        }
+        let is_rc4 = match ctx.str_cipher {
+            pdf_sec.CipherKind.Rc4 => true,
+            _ => false,
+        };
+        if is_rc4 {
+            ensure_rc4_sbox(ctx.file_key.as_slice(), self.num, self.gen, &mut self.has_sbox, &mut self.sbox);
+            rc4.rc4_crypt_in_place_sbox(&self.sbox, bytes.as_mut_slice());
+            return Result.Ok(());
+        }
+        let plain = decrypt_string_bytes(ctx, self.num, self.gen, bytes.as_slice())?;
+        *bytes = plain;
+        return Result.Ok(());
+    }
+}
+
+/// Encrypts strings and stream data as they are written, object by object, with one file key. The bytes are
+/// those of `encrypt_cos_object_with_iv_seed` followed by `writer.write_obj`. An inactive one writes plain.
+pub struct ObjEncryptor {
+    pub active: bool,
+    file_key: vec.Vec<u8>,
+    cipher: pdf_sec.CipherKind,
+    iv_seed: [u8; 32],
+    num: u32,
+    gen: u16,
+    // Strings and streams encrypted so far in the object (part of each AES IV).
+    seq: u32,
+    has_sbox: bool,
+    sbox: [u8; 256],
+    buf: vec.Vec<u8>,
+}
+
+impl ObjEncryptor {
+    pub fn inactive() -> ObjEncryptor {
+        return ObjEncryptor.{
+            active: false,
+            file_key: vec.Vec::<u8>.new(),
+            cipher: pdf_sec.CipherKind.Rc4,
+            iv_seed: [0; 32],
+            num: 0,
+            gen: 0,
+            seq: 0,
+            has_sbox: false,
+            sbox: [0; 256],
+            buf: vec.Vec::<u8>.new(),
+        };
+    }
+
+    fn is_rc4(&self) -> bool {
+        return match self.cipher {
+            pdf_sec.CipherKind.Rc4 => true,
+            _ => false,
+        };
+    }
+
+    pub fn begin_object(&mut self, r: types.ObjRef) {
+        self.num = r.num;
+        self.gen = r.gen;
+        self.seq = 0;
+        self.has_sbox = false;
+    }
+
+    /// Forgets what was encrypted since `begin_object`, to write the object again.
+    pub fn restart_object(&mut self) {
+        self.seq = 0;
+    }
+
+    // Appends the encryption of `data` to `out` (AES: after its IV).
+    fn push_encrypted(&mut self, data: &[u8], out: &mut vec.Vec<u8>) -> Result<(), error.PdfError> {
+        if self.is_rc4() {
+            let start = out.len();
+            out.extend_from_slice(data);
+            self.rc4_in_place(&mut out.as_mut_slice()[start..(start + data.len())]);
+            return Result.Ok(());
+        }
+        let iv = derive_aes_iv(&self.iv_seed, self.num, self.gen, self.seq);
+        self.seq = self.seq + 1;
+        out.extend_from_slice(&iv);
+        let is_aes256 = match self.cipher {
+            pdf_sec.CipherKind.Aes256 => true,
+            _ => false,
+        };
+        if is_aes256 {
+            return aes.aes_cbc_encrypt_into(self.file_key.as_slice(), &iv, data, out).ok_or(error.PdfError.InvalidSyntax);
+        }
+        let (okey, oklen) = pdf_sec.derive_object_key_fixed(self.file_key.as_slice(), self.num, self.gen as u32, true);
+        return aes.aes_cbc_encrypt_into(&okey[0..oklen], &iv, data, out).ok_or(error.PdfError.InvalidSyntax);
+    }
+
+    fn rc4_in_place(&mut self, data: &mut [u8]) {
+        ensure_rc4_sbox(self.file_key.as_slice(), self.num, self.gen, &mut self.has_sbox, &mut self.sbox);
+        rc4.rc4_crypt_in_place_sbox(&self.sbox, data);
+    }
+
+    pub fn write_str(&mut self, bytes: &[u8], out: &mut vec.Vec<u8>) -> Result<(), error.PdfError> {
+        if !self.active {
+            writer.write_pdf_str(bytes, out);
+            return Result.Ok(());
+        }
+        let mut buf = mem.replace(&mut self.buf, vec.Vec::<u8>.new());
+        buf.clear();
+        self.push_encrypted(bytes, &mut buf)?;
+        writer.write_pdf_str(buf.as_slice(), out);
+        self.buf = buf;
+        return Result.Ok(());
+    }
+
+    /// ` /Length n >>`, then the stream data, as `writer.write_obj` ends a stream. `sealed` is the RC4 table
+    /// that decrypts `data` when it is still encrypted with the source file's key.
+    pub fn write_stream_tail(
+        &mut self,
+        data: &[u8],
+        sealed: Option<&[u8; 256]>,
+        out: &mut vec.Vec<u8>,
+    ) -> Result<(), error.PdfError> {
+        let is_rc4 = self.is_rc4();
+        // AES: a 16-byte IV, and 1 to 16 bytes of padding.
+        let out_len = if self.active && !is_rc4 then 32 + data.len() - data.len() % 16 else data.len();
+        writer.push_bytes(out, " /Length ");
+        writer.push_u64(out, out_len as u64);
+        writer.push_bytes(out, " >>\nstream\n");
+        if self.active && !is_rc4 {
+            match sealed {
+                Option.Some(sbox) => {
+                    let mut plain = vec.Vec::<u8>.from_slice(data);
+                    rc4.rc4_crypt_in_place_sbox(sbox, plain.as_mut_slice());
+                    self.push_encrypted(plain.as_slice(), out)?;
+                }
+                Option.None => { self.push_encrypted(data, out)?; }
+            }
+        } else {
+            let start = out.len();
+            out.extend_from_slice(data);
+            let written = &mut out.as_mut_slice()[start..(start + data.len())];
+            match sealed {
+                Option.Some(sbox) => { rc4.rc4_crypt_in_place_sbox(sbox, written); }
+                Option.None => {}
+            }
+            if self.active {
+                self.rc4_in_place(written);
+            }
+        }
+        writer.push_bytes(out, "\nendstream");
+        return Result.Ok(());
+    }
+}
+
+/// What a freshly encrypted file needs: its object encryptor, the trailer /ID and the /Encrypt dictionary.
+pub struct FileEncryptor {
+    pub enc: ObjEncryptor,
+    pub file_id: [u8; 16],
+    // AES-256 (R=6) also declares the Adobe extension level in the catalog.
+    pub adbe_ext8: bool,
+    dict_store: types.CosStore,
+    dict_id: idx.Id<types.ObjSlot>,
+}
+
+impl FileEncryptor {
+    /// Writes the /Encrypt dictionary as object `r`.
+    pub fn write_encrypt_dict(&self, r: types.ObjRef, out: &mut vec.Vec<u8>) {
+        writer.begin_indirect(out, r);
+        writer.write_obj(&self.dict_store, self.dict_id, out);
+        writer.end_indirect(out);
+    }
+}
+
+/// Writes object `id` of `store` (its stream data possibly in `src`) encrypted, references unchanged, and
+/// appends the numbers it refers to, in order, to `refs`.
+pub rec fn write_encrypted_obj(
+    enc: &mut ObjEncryptor,
+    src: &[u8],
+    store: &types.CosStore,
+    id: idx.Id<types.ObjSlot>,
+    out: &mut vec.Vec<u8>,
+    refs: &mut vec.Vec<u32>,
+    depth: u32,
+) -> Result<(), error.PdfError> {
+    if depth > 128 {
+        return Result.Err(error.PdfError.RecursionLimit);
+    }
+    match store.get(id) {
+        types.CosObj.Str(bytes) => {
+            enc.write_str(bytes.as_slice(), out)?;
+        }
+        types.CosObj.Array(items) => {
+            out.push(0x5B);
+            for i in 0..items.len() {
+                if i > 0 {
+                    out.push(0x20);
+                }
+                write_encrypted_obj(enc, src, store, items[i], out, refs, depth + 1)?;
+            }
+            out.push(0x5D);
+        }
+        types.CosObj.Dict(entries) => {
+            writer.push_bytes(out, "<<");
+            for entry in entries {
+                out.push(0x20);
+                writer.write_pdf_name(entry.key.as_str(), out);
+                out.push(0x20);
+                write_encrypted_obj(enc, src, store, entry.val, out, refs, depth + 1)?;
+            }
+            writer.push_bytes(out, " >>");
+        }
+        types.CosObj.Stream(st) => {
+            writer.push_bytes(out, "<<");
+            for entry in &st.dict {
+                let start = out.len();
+                out.push(0x20);
+                writer.write_pdf_name(entry.key.as_str(), out);
+                out.push(0x20);
+                write_encrypted_obj(enc, src, store, entry.val, out, refs, depth + 1)?;
+                // The real length is written last. The old value still counts: an object it refers to is
+                // kept, and a string in it takes an IV number.
+                if entry.key.as_str().eq("Length") {
+                    out.truncate(start);
+                }
+            }
+            let data = if st.src_len > 0 then &src[st.src_off..(st.src_off + st.src_len)] else st.data.as_slice();
+            enc.write_stream_tail(data, Option.None, out)?;
+        }
+        types.CosObj.Ref(r) => {
+            refs.push(r.num);
+            writer.push_ref(out, *r);
+        }
+        _ => {
+            writer.write_obj(store, id, out);
+        }
+    }
+    return Result.Ok(());
+}
+
+/// Writes `body`, a plain indirect object as text (the catalog), as object `r` with the Adobe extension
+/// level added, encrypted.
+pub fn write_encrypted_catalog(
+    enc: &mut ObjEncryptor,
+    body: &[u8],
+    r: types.ObjRef,
+    out: &mut vec.Vec<u8>,
+) -> Result<(), error.PdfError> {
+    let mut tmp = types.CosStore.new();
+    let (_, cat_id) = parser.parse_indirect_object_ref_stream(body, 0, &mut tmp)?;
+    attach_adbe_ext8_to_catalog(&mut tmp, cat_id);
+    let mut refs = vec.Vec::<u32>.new();
+    enc.begin_object(r);
+    writer.begin_indirect(out, r);
+    write_encrypted_obj(enc, body, &tmp, cat_id, out, &mut refs, 0)?;
+    writer.end_indirect(out);
+    return Result.Ok(());
+}
+
+/// Room to reserve for encrypting `len` bytes of PDF with `objs` objects: AES adds an IV and padding to
+/// every string and stream.
+pub fn encrypted_size_hint(enc: &ObjEncryptor, len: usize, objs: usize) -> usize {
+    return len +| 8192 +| (if enc.active && !enc.is_rc4() then objs *| 32 else 0);
+}
+
+// Encrypts the plain PDF `pdf_bytes`: every object reachable from /Root and /Info keeps its number and is
+// written, encrypted, as soon as it is parsed, so only the objects of object streams are held in memory.
+fn encrypt_plain_pdf(pdf_bytes: &[u8], fe: &mut FileEncryptor) -> Result<vec.Vec<u8>, error.PdfError> {
+    let mut store = types.CosStore.new();
+    let _ = xref.find_header_version(pdf_bytes)?;
+    let tbl = xref.load_xref(pdf_bytes, &mut store)?;
+    if types.entries_get(tbl.trailer_dict.as_slice(), "Encrypt").is_some() {
+        return Result.Err(error.PdfError.UnsupportedEncryption);
+    }
+
+    let Option.Some(root_id) = types.entries_get(tbl.trailer_dict.as_slice(), "Root") else {
+        return Result.Err(error.PdfError.InvalidXref);
+    };
+    let types.CosObj.Ref(rr) = store.get(root_id) else {
+        return Result.Err(error.PdfError.InvalidXref);
+    };
+    let root_ref = *rr;
+    let info_ref = match types.entries_get(tbl.trailer_dict.as_slice(), "Info") {
+        Option.Some(id) => match store.get(id) {
+            types.CosObj.Ref(r) => Option.Some(*r),
+            _ => Option.None,
+        },
+        Option.None => Option.None,
+    };
+
+    let mut obj_cache = map.HashMap::<u32, idx.Id<types.ObjSlot>>.new();
+    let mut objstm_loaded = map.HashMap::<u32, bool>.new();
+    let mut entries = vec.Vec::<(u32, u16, u64)>.new();
+    let mut seen = map.HashMap::<u32, bool>.new();
+    let mut queue = vec.Vec::<u32>.new();
+    queue.push(root_ref.num);
+    match info_ref {
+        Option.Some(ir) => { queue.push(ir.num); }
+        Option.None => {}
+    }
+
+    let mut out = vec.Vec::<u8>.with_capacity(encrypted_size_hint(&fe.enc, pdf_bytes.len(), tbl.len()));
+    writer.write_header(&mut out);
+    let mut max_num: u32 = 0;
+    let mut root_pending = fe.adbe_ext8;
+    let mut tmp = types.CosStore.new();
+    let mut refs = vec.Vec::<u32>.new();
+    let mut q_idx: usize = 0;
+    while q_idx < queue.len() {
+        let cur_num = queue[q_idx];
+        q_idx = q_idx + 1;
+        if seen.contains_key(&cur_num) {
+            continue;
+        }
+        let _ = seen.insert(cur_num, true);
+
+        let obj_id: idx.Id<types.ObjSlot>;
+        let actual_ref: types.ObjRef;
+        let in_tmp: bool;
+        match tbl.get(cur_num) {
+            Option.Some(xref.XrefEntry.Uncompressed.{ offset, gen: _ }) => {
+                tmp.objs.clear();
+                let (parsed_ref, parsed_id) = parser.parse_indirect_object_ref_stream(pdf_bytes, offset, &mut tmp)?;
+                actual_ref = parsed_ref;
+                obj_id = parsed_id;
+                in_tmp = true;
+            }
+            Option.Some(xref.XrefEntry.Compressed.{ objstm_num, index: _ }) => {
+                load_objstm_for_encrypt(pdf_bytes, &tbl, &mut store, &mut obj_cache, &mut objstm_loaded, objstm_num)?;
+                let pid = obj_cache.get(&cur_num).ok_or(error.PdfError.ObjectNotFound)?;
+                obj_id = *pid;
+                actual_ref = types.ObjRef.{ num: cur_num, gen: 0 };
+                in_tmp = false;
+            }
+            _ => {
+                return Result.Err(error.PdfError.ObjectNotFound);
+            }
+        }
+        if actual_ref.num > max_num {
+            max_num = actual_ref.num;
+        }
+        entries.push((actual_ref.num, actual_ref.gen, out.len() as u64));
+        fe.enc.begin_object(actual_ref);
+        writer.begin_indirect(&mut out, actual_ref);
+        refs.clear();
+        let body = out.len();
+        write_encrypted_obj(&mut fe.enc, pdf_bytes, if in_tmp then &tmp else &store, obj_id, &mut out, &mut refs, 0)?;
+        if root_pending && actual_ref.num == root_ref.num {
+            // The catalog again with the extension level; `refs` stays that of the catalog as it was.
+            root_pending = false;
+            if in_tmp {
+                attach_adbe_ext8_to_catalog(&mut tmp, obj_id);
+            } else {
+                attach_adbe_ext8_to_catalog(&mut store, obj_id);
+            }
+            out.truncate(body);
+            fe.enc.begin_object(actual_ref);
+            let mut no_refs = vec.Vec::<u32>.new();
+            write_encrypted_obj(&mut fe.enc, pdf_bytes, if in_tmp then &tmp else &store, obj_id, &mut out, &mut no_refs, 0)?;
+        }
+        writer.end_indirect(&mut out);
+        for num in &refs {
+            if !seen.contains_key(num) {
+                queue.push(*num);
+            }
+        }
+    }
+
+    if max_num == 0xFFFF_FFFF {
+        return Result.Err(error.PdfError.InvalidXref);
+    }
+    let enc_ref = types.ObjRef.{ num: max_num + 1, gen: 0 };
+    entries.push((enc_ref.num, enc_ref.gen, out.len() as u64));
+    fe.write_encrypt_dict(enc_ref, &mut out);
+    writer.write_xref_and_trailer(
+        &mut out,
+        &mut entries,
+        root_ref,
+        info_ref,
+        Option.Some(enc_ref),
+        Option.Some((fe.file_id, fe.file_id)),
+    );
+    return Result.Ok(out);
+}
+
+fn test_fallback_entropy(pdf_bytes: &[u8], user_pw: &[u8], owner_pw: &[u8], p_val: i32) -> [u8; 32] {
+    let mut h = sha256.Sha256.new();
+    h.update(mem.str_bytes("clef-pdf-test-seed"));
+    h.update(pdf_bytes);
+    h.update(&[0u8]);
+    h.update(user_pw);
+    h.update(&[0u8]);
+    h.update(owner_pw);
+    let p_u32 = p_val as% u32;
+    let p_le: [u8; 4] = [
+        (p_u32 & 0xFF) as% u8,
+        ((p_u32 >> 8) & 0xFF) as% u8,
+        ((p_u32 >> 16) & 0xFF) as% u8,
+        ((p_u32 >> 24) & 0xFF) as% u8,
+    ];
+    h.update(&p_le);
+    return h.finalize();
+}
+
+/// The encryption of one file with RC4-128 (`mode` 0), AES-128 (1) or ISO 32000-2 R=6 AES-256 (2), its keys,
+/// IVs, salts and /ID drawn from CSPRNG `entropy`.
+pub fn new_file_encryptor(
+    user_pw: &[u8],
+    owner_pw: &[u8],
+    p_val: i32,
+    mode: u32,
+    entropy: &[u8; 32],
+) -> Result<FileEncryptor, error.PdfError> {
+    if is_all_zero32(entropy) {
+        return Result.Err(error.PdfError.InvalidSyntax);
+    }
+    return Result.Ok(
+        if mode == 2
+            then new_aes256_encryptor(user_pw, owner_pw, p_val, entropy)
+            else new_r34_encryptor(user_pw, owner_pw, p_val, mode == 1, entropy),
+    );
+}
+
+/// Encrypts `pdf_bytes` with RC4-128 (`use_aes128 == false`) or AES-128 (`use_aes128 == true`) using CSPRNG `entropy`.
+pub fn encrypt_pdf_with_entropy(
+    pdf_bytes: &[u8],
+    user_pw: &[u8],
+    owner_pw: &[u8],
+    p_val: i32,
+    use_aes128: bool,
+    entropy: &[u8; 32],
+) -> Result<vec.Vec<u8>, error.PdfError> {
+    let mut fe = new_file_encryptor(user_pw, owner_pw, p_val, if use_aes128 then 1 else 0, entropy)?;
+    return encrypt_plain_pdf(pdf_bytes, &mut fe);
+}
+
+fn new_r34_encryptor(
+    user_pw: &[u8],
+    owner_pw: &[u8],
+    p_val: i32,
+    use_aes128: bool,
+    entropy: &[u8; 32],
+) -> FileEncryptor {
+    let mut store = types.CosStore.new();
+
+    let id_blk = expand_entropy_block(entropy, 0x01, 0);
+    let mut file_id_arr: [u8; 16] = [0; 16];
+    file_id_arr[0..16usize].copy_from(&id_blk[0..16usize]);
+    let iv_seed = expand_entropy_block(entropy, 0x02, 0);
+    let u_pad = expand_entropy_block(entropy, 0x03, 0);
+
+    let revision: u32 = if use_aes128 then 4 else 3;
+    let key_len_bytes: usize = 16;
+    let cipher = if use_aes128 then pdf_sec.CipherKind.Aes128 else pdf_sec.CipherKind.Rc4;
+    let encrypt_metadata = true;
+
+    let o_entry = pdf_sec.compute_owner_entry(owner_pw, user_pw, revision, key_len_bytes);
+    let file_key = pdf_sec.compute_encryption_key(
+        user_pw,
+        &o_entry,
+        p_val,
+        &file_id_arr,
+        revision,
+        key_len_bytes,
+        encrypt_metadata,
+    );
+    let mut u_entry = pdf_sec.compute_user_entry(file_key.as_slice(), &file_id_arr, revision);
+    u_entry[16..32usize].copy_from(&u_pad[0..16usize]);
+
+    let mut enc_dict = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut enc_dict, "Filter", store.add_name("Standard"));
+    types.entries_set(&mut enc_dict, "V", store.add_int(if use_aes128 then 4 else 2));
+    types.entries_set(&mut enc_dict, "R", store.add_int(if use_aes128 then 4 else 3));
+    types.entries_set(&mut enc_dict, "Length", store.add_int(128));
+    types.entries_set(&mut enc_dict, "P", store.add_int(p_val as i64));
+    types.entries_set(&mut enc_dict, "O", store.add_str(&o_entry));
+    types.entries_set(&mut enc_dict, "U", store.add_str(&u_entry));
+
+    if use_aes128 {
+        types.entries_set(&mut enc_dict, "EncryptMetadata", store.add_bool(true));
+        let mut stdcf = vec.Vec::<types.DictEntry>.new();
+        types.entries_set(&mut stdcf, "Type", store.add_name("CryptFilter"));
+        types.entries_set(&mut stdcf, "CFM", store.add_name("AESV2"));
+        types.entries_set(&mut stdcf, "AuthEvent", store.add_name("DocOpen"));
+        types.entries_set(&mut stdcf, "Length", store.add_int(16));
+
+        let mut cf_dict = vec.Vec::<types.DictEntry>.new();
+        types.entries_set(&mut cf_dict, "StdCF", store.add_dict(stdcf));
+        types.entries_set(&mut enc_dict, "CF", store.add_dict(cf_dict));
+        types.entries_set(&mut enc_dict, "StmF", store.add_name("StdCF"));
+        types.entries_set(&mut enc_dict, "StrF", store.add_name("StdCF"));
+    }
+
+    let mut enc = ObjEncryptor.inactive();
+    enc.active = true;
+    enc.file_key = file_key;
+    enc.cipher = cipher;
+    enc.iv_seed = iv_seed;
+    let dict_id = store.add_dict(enc_dict);
+    return FileEncryptor.{ enc: enc, file_id: file_id_arr, adbe_ext8: false, dict_store: store, dict_id: dict_id };
+}
+
+/// Deterministic wrapper for unit tests; production callers MUST use `encrypt_pdf_with_entropy`.
+pub fn encrypt_pdf(
+    pdf_bytes: &[u8],
+    user_pw: &[u8],
+    owner_pw: &[u8],
+    p_val: i32,
+    use_aes128: bool,
+) -> Result<vec.Vec<u8>, error.PdfError> {
+    let seed = test_fallback_entropy(pdf_bytes, user_pw, owner_pw, p_val);
+    return encrypt_pdf_with_entropy(pdf_bytes, user_pw, owner_pw, p_val, use_aes128, &seed);
+}
+
+fn attach_adbe_ext8_to_catalog(store: &mut types.CosStore, cat_id: idx.Id<types.ObjSlot>) {
+    let mut adbe = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut adbe, "BaseVersion", store.add_name("1.7"));
+    types.entries_set(&mut adbe, "ExtensionLevel", store.add_int(8));
+    let adbe_id = store.add_dict(adbe);
+
+    let mut existing_ext_id = idx.Id::<types.ObjSlot>.none();
+    match store.dict_get(cat_id, "Extensions") {
+        Option.Some(eid) => {
+            if store.is_dict(eid) {
+                existing_ext_id = eid;
+            }
+        }
+        Option.None => {}
+    }
+
+    if !existing_ext_id.is_none() {
+        match store.get_mut(existing_ext_id) {
+            types.CosObj.Dict(ext_entries) => {
+                types.entries_set(ext_entries, "ADBE", adbe_id);
+            }
+            _ => {}
+        }
+        return;
+    }
+
+    let mut ext = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut ext, "ADBE", adbe_id);
+    let ext_id = store.add_dict(ext);
+    match store.get_mut(cat_id) {
+        types.CosObj.Dict(cat_entries) => {
+            types.entries_set(cat_entries, "Extensions", ext_id);
+        }
+        _ => {}
+    }
+}
+
+/// Encrypts `pdf_bytes` with ISO 32000-2 R=6 AES-256 using CSPRNG `entropy`.
+pub fn encrypt_pdf_aes256_with_entropy(
+    pdf_bytes: &[u8],
+    user_pw: &[u8],
+    owner_pw: &[u8],
+    p_val: i32,
+    entropy: &[u8; 32],
+) -> Result<vec.Vec<u8>, error.PdfError> {
+    let mut fe = new_file_encryptor(user_pw, owner_pw, p_val, 2, entropy)?;
+    return encrypt_plain_pdf(pdf_bytes, &mut fe);
+}
+
+fn new_aes256_encryptor(user_pw: &[u8], owner_pw: &[u8], p_val: i32, entropy: &[u8; 32]) -> FileEncryptor {
+    let mut store = types.CosStore.new();
+    let file_key = expand_entropy_block(entropy, 0x10, 0);
+    let salts_blk = expand_entropy_block(entropy, 0x11, 0);
+    let id_pad_blk = expand_entropy_block(entropy, 0x12, 0);
+    let iv_seed = expand_entropy_block(entropy, 0x13, 0);
+
+    let mut u_vs: [u8; 8] = [0; 8];
+    let mut u_ks: [u8; 8] = [0; 8];
+    let mut o_vs: [u8; 8] = [0; 8];
+    let mut o_ks: [u8; 8] = [0; 8];
+    u_vs[0..8usize].copy_from(&salts_blk[0..8usize]);
+    u_ks[0..8usize].copy_from(&salts_blk[8..16usize]);
+    o_vs[0..8usize].copy_from(&salts_blk[16..24usize]);
+    o_ks[0..8usize].copy_from(&salts_blk[24..32usize]);
+
+    let mut file_id_arr: [u8; 16] = [0; 16];
+    file_id_arr[0..16usize].copy_from(&id_pad_blk[0..16usize]);
+    let mut perms_pad: [u8; 4] = [0; 4];
+    perms_pad[0..4usize].copy_from(&id_pad_blk[16..20usize]);
+
+    let (u48, ue32) = pdf_sec.build_r56_user_entries(user_pw, &file_key, &u_vs, &u_ks, 6);
+    let (o48, oe32) = pdf_sec.build_r56_owner_entries(owner_pw, &u48, &file_key, &o_vs, &o_ks, 6);
+    let perms16 = pdf_sec.build_r56_perms_with_pad(&file_key, p_val, true, &perms_pad);
+    let cipher = pdf_sec.CipherKind.Aes256;
+
+    let mut enc_dict = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut enc_dict, "Filter", store.add_name("Standard"));
+    types.entries_set(&mut enc_dict, "V", store.add_int(5));
+    types.entries_set(&mut enc_dict, "R", store.add_int(6));
+    types.entries_set(&mut enc_dict, "Length", store.add_int(256));
+    types.entries_set(&mut enc_dict, "P", store.add_int(p_val as i64));
+    types.entries_set(&mut enc_dict, "O", store.add_str(&o48));
+    types.entries_set(&mut enc_dict, "U", store.add_str(&u48));
+    types.entries_set(&mut enc_dict, "OE", store.add_str(&oe32));
+    types.entries_set(&mut enc_dict, "UE", store.add_str(&ue32));
+    types.entries_set(&mut enc_dict, "Perms", store.add_str(&perms16));
+    types.entries_set(&mut enc_dict, "EncryptMetadata", store.add_bool(true));
+
+    let mut stdcf = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut stdcf, "Type", store.add_name("CryptFilter"));
+    types.entries_set(&mut stdcf, "CFM", store.add_name("AESV3"));
+    types.entries_set(&mut stdcf, "AuthEvent", store.add_name("DocOpen"));
+    types.entries_set(&mut stdcf, "Length", store.add_int(32));
+
+    let mut cf_dict = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut cf_dict, "StdCF", store.add_dict(stdcf));
+    types.entries_set(&mut enc_dict, "CF", store.add_dict(cf_dict));
+    types.entries_set(&mut enc_dict, "StmF", store.add_name("StdCF"));
+    types.entries_set(&mut enc_dict, "StrF", store.add_name("StdCF"));
+
+    let mut enc = ObjEncryptor.inactive();
+    enc.active = true;
+    enc.file_key = vec.Vec::<u8>.from_slice(&file_key);
+    enc.cipher = cipher;
+    enc.iv_seed = iv_seed;
+    let dict_id = store.add_dict(enc_dict);
+    return FileEncryptor.{ enc: enc, file_id: file_id_arr, adbe_ext8: true, dict_store: store, dict_id: dict_id };
+}
+
+/// Deterministic wrapper for unit tests; production callers MUST use `encrypt_pdf_aes256_with_entropy`.
+pub fn encrypt_pdf_aes256(
+    pdf_bytes: &[u8],
+    user_pw: &[u8],
+    owner_pw: &[u8],
+    p_val: i32,
+) -> Result<vec.Vec<u8>, error.PdfError> {
+    let seed = test_fallback_entropy(pdf_bytes, user_pw, owner_pw, p_val);
+    return encrypt_pdf_aes256_with_entropy(pdf_bytes, user_pw, owner_pw, p_val, &seed);
+}
+
+fn build_plain_pdf_with_info() -> vec.Vec<u8> {
+    let mut store = types.CosStore.new();
+    let r_cat = types.ObjRef.{ num: 1, gen: 0 };
+    let r_pages = types.ObjRef.{ num: 2, gen: 0 };
+    let r_page = types.ObjRef.{ num: 3, gen: 0 };
+    let r_cont = types.ObjRef.{ num: 4, gen: 0 };
+    let r_info = types.ObjRef.{ num: 5, gen: 0 };
+
+    let mut cat = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut cat, "Type", store.add_name("Catalog"));
+    types.entries_set(&mut cat, "Pages", store.add_ref(r_pages));
+
+    let mut kids = vec.Vec::<idx.Id<types.ObjSlot>>.new();
+    kids.push(store.add_ref(r_page));
+    let mut pages = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut pages, "Type", store.add_name("Pages"));
+    types.entries_set(&mut pages, "Kids", store.add_array(kids));
+    types.entries_set(&mut pages, "Count", store.add_int(1));
+
+    let mut page = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut page, "Type", store.add_name("Page"));
+    types.entries_set(&mut page, "Parent", store.add_ref(r_pages));
+    types.entries_set(&mut page, "Contents", store.add_ref(r_cont));
+
+    let mut cont_data = vec.Vec::<u8>.new();
+    cont_data.extend_from_slice(mem.str_bytes("BT /F1 12 Tf (Secret Text) Tj ET"));
+
+    let mut info = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut info, "Title", store.add_str(mem.str_bytes("Encrypted Title")));
+
+    let objs: [writer.IndirectObj; 5] = [
+        writer.IndirectObj.{ obj_ref: r_cat, id: store.add_dict(cat) },
+        writer.IndirectObj.{ obj_ref: r_pages, id: store.add_dict(pages) },
+        writer.IndirectObj.{ obj_ref: r_page, id: store.add_dict(page) },
+        writer.IndirectObj.{ obj_ref: r_cont, id: store.add_stream(vec.Vec::<types.DictEntry>.new(), cont_data) },
+        writer.IndirectObj.{ obj_ref: r_info, id: store.add_dict(info) },
+    ];
+    return writer.write_pdf(&store, &objs, r_cat, Option.Some(r_info));
+}
+
+test fn encrypt_pdf_rc4_and_aes128_roundtrip() {
+    let plain = build_plain_pdf_with_info();
+    let user_pw = mem.str_bytes("userpass");
+    let owner_pw = mem.str_bytes("ownerpass");
+    let wrong_pw = mem.str_bytes("wrongpass");
+
+    for use_aes in [false, true] {
+        let enc = encrypt_pdf(plain.as_slice(), user_pw, owner_pw, -3904, use_aes).unwrap();
+        let mut store = types.CosStore.new();
+        let tbl = xref.load_xref(enc.as_slice(), &mut store).unwrap();
+        let enc_id = types.entries_get(tbl.trailer_dict.as_slice(), "Encrypt").unwrap();
+
+        // Wrong password returns InvalidPassword
+        match init_encrypt_context(enc.as_slice(), &tbl, &mut store, enc_id, wrong_pw) {
+            Result.Err(error.PdfError.InvalidPassword) => {}
+            _ => { debug.assert(false, "expected InvalidPassword"); }
+        }
+
+        // User password unlocks and decrypts strings and streams
+        let ctx_u = init_encrypt_context(enc.as_slice(), &tbl, &mut store, enc_id, user_pw).unwrap();
+        let mut off4: usize = 0;
+        match tbl.get(4).unwrap() {
+            xref.XrefEntry.Uncompressed.{ offset, gen: _ } => { off4 = offset; }
+            _ => { debug.assert(false, "obj 4 uncompressed"); }
+        }
+        let (r4, id4) = parser.parse_indirect_object(enc.as_slice(), off4, &mut store).unwrap();
+        decrypt_cos_object(&ctx_u, &mut store, id4, r4.num, r4.gen).unwrap();
+        match store.get(id4) {
+            types.CosObj.Stream(st) => {
+                debug.assert(st.data.as_slice().eq(mem.str_bytes("BT /F1 12 Tf (Secret Text) Tj ET")), "decrypted content stream");
+            }
+            _ => { debug.assert(false, "expected stream"); }
+        }
+
+        let mut off5: usize = 0;
+        match tbl.get(5).unwrap() {
+            xref.XrefEntry.Uncompressed.{ offset, gen: _ } => { off5 = offset; }
+            _ => { debug.assert(false, "obj 5 uncompressed"); }
+        }
+        let (r5, id5) = parser.parse_indirect_object(enc.as_slice(), off5, &mut store).unwrap();
+        decrypt_cos_object(&ctx_u, &mut store, id5, r5.num, r5.gen).unwrap();
+        match store.get(store.dict_get(id5, "Title").unwrap()) {
+            types.CosObj.Str(s) => {
+                debug.assert(s.as_slice().eq(mem.str_bytes("Encrypted Title")), "decrypted Info Title");
+            }
+            _ => { debug.assert(false, "expected Title Str"); }
+        }
+
+        // Owner password also unlocks
+        let _ = init_encrypt_context(enc.as_slice(), &tbl, &mut store, enc_id, owner_pw).unwrap();
+    }
+}
+
+test fn encrypt_r2_metadata_skip_and_unsupported_filter() {
+    let mut store = types.CosStore.new();
+    let r_cat = types.ObjRef.{ num: 1, gen: 0 };
+    let r_meta = types.ObjRef.{ num: 2, gen: 0 };
+    let r_enc = types.ObjRef.{ num: 3, gen: 0 };
+
+    let file_id: [u8; 16] = [0x42; 16];
+    let pw = mem.str_bytes("pw");
+    let o_entry = pdf_sec.compute_owner_entry(pw, pw, 4, 16);
+    let fk = pdf_sec.compute_encryption_key(pw, &o_entry, -4, &file_id, 4, 16, false);
+    let u_entry = pdf_sec.compute_user_entry(fk.as_slice(), &file_id, 4);
+
+    let mut cat = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut cat, "Type", store.add_name("Catalog"));
+    types.entries_set(&mut cat, "Metadata", store.add_ref(r_meta));
+
+    // Plaintext Metadata stream (must NOT be decrypted when EncryptMetadata=false)
+    let mut meta_dict = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut meta_dict, "Type", store.add_name("Metadata"));
+    let mut meta_raw = vec.Vec::<u8>.new();
+    meta_raw.extend_from_slice(mem.str_bytes("<x:xmpmeta/>"));
+
+    let mut stdcf = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut stdcf, "CFM", store.add_name("V2"));
+    types.entries_set(&mut stdcf, "Length", store.add_int(16));
+    let mut cf = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut cf, "StdCF", store.add_dict(stdcf));
+
+    let mut enc_dict = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut enc_dict, "Filter", store.add_name("Standard"));
+    types.entries_set(&mut enc_dict, "V", store.add_int(4));
+    types.entries_set(&mut enc_dict, "R", store.add_int(4));
+    types.entries_set(&mut enc_dict, "Length", store.add_int(128));
+    types.entries_set(&mut enc_dict, "P", store.add_int(-4));
+    types.entries_set(&mut enc_dict, "O", store.add_str(&o_entry));
+    types.entries_set(&mut enc_dict, "U", store.add_str(&u_entry));
+    types.entries_set(&mut enc_dict, "EncryptMetadata", store.add_bool(false));
+    types.entries_set(&mut enc_dict, "CF", store.add_dict(cf));
+    types.entries_set(&mut enc_dict, "StmF", store.add_name("StdCF"));
+    types.entries_set(&mut enc_dict, "StrF", store.add_name("StdCF"));
+
+    let objs: [writer.IndirectObj; 3] = [
+        writer.IndirectObj.{ obj_ref: r_cat, id: store.add_dict(cat) },
+        writer.IndirectObj.{ obj_ref: r_meta, id: store.add_stream(meta_dict, meta_raw) },
+        writer.IndirectObj.{ obj_ref: r_enc, id: store.add_dict(enc_dict) },
+    ];
+    let pdf = writer.write_pdf_with_trailer(
+        &store,
+        &objs,
+        r_cat,
+        Option.None,
+        Option.Some(r_enc),
+        Option.Some((file_id, file_id)),
+    );
+
+    let mut rstore = types.CosStore.new();
+    let tbl = xref.load_xref(pdf.as_slice(), &mut rstore).unwrap();
+    let enc_val = types.entries_get(tbl.trailer_dict.as_slice(), "Encrypt").unwrap();
+    let ctx = init_encrypt_context(pdf.as_slice(), &tbl, &mut rstore, enc_val, pw).unwrap();
+    debug.assert(!ctx.encrypt_metadata && ctx.encrypt_obj_num == 3, "parsed EncryptMetadata=false");
+
+    let mut off2: usize = 0;
+    match tbl.get(2).unwrap() {
+        xref.XrefEntry.Uncompressed.{ offset, gen: _ } => { off2 = offset; }
+        _ => { debug.assert(false, "obj 2 uncompressed"); }
+    }
+    let (rm, idm) = parser.parse_indirect_object(pdf.as_slice(), off2, &mut rstore).unwrap();
+    decrypt_cos_object(&ctx, &mut rstore, idm, rm.num, rm.gen).unwrap();
+    match rstore.get(idm) {
+        types.CosObj.Stream(st) => {
+            debug.assert(st.data.as_slice().eq(mem.str_bytes("<x:xmpmeta/>")), "Metadata stream left unencrypted");
+        }
+        _ => { debug.assert(false, "expected metadata stream"); }
+    }
+
+    // Unsupported filter (/Filter /Custom) returns UnsupportedEncryption
+    let mut bad_store = types.CosStore.new();
+    let mut bad_enc = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut bad_enc, "Filter", bad_store.add_name("Custom"));
+    let bad_objs: [writer.IndirectObj; 2] = [
+        writer.IndirectObj.{ obj_ref: types.ObjRef.{ num: 1, gen: 0 }, id: bad_store.add_dict(vec.Vec::<types.DictEntry>.new()) },
+        writer.IndirectObj.{ obj_ref: types.ObjRef.{ num: 2, gen: 0 }, id: bad_store.add_dict(bad_enc) },
+    ];
+    let bad_pdf = writer.write_pdf_with_trailer(
+        &bad_store,
+        &bad_objs,
+        types.ObjRef.{ num: 1, gen: 0 },
+        Option.None,
+        Option.Some(types.ObjRef.{ num: 2, gen: 0 }),
+        Option.None,
+    );
+    let mut bstore = types.CosStore.new();
+    let btbl = xref.load_xref(bad_pdf.as_slice(), &mut bstore).unwrap();
+    let benc = types.entries_get(btbl.trailer_dict.as_slice(), "Encrypt").unwrap();
+    match init_encrypt_context(bad_pdf.as_slice(), &btbl, &mut bstore, benc, pw) {
+        Result.Err(error.PdfError.UnsupportedEncryption) => {}
+        _ => { debug.assert(false, "expected UnsupportedEncryption for unknown filter"); }
+    }
+}
+
+test fn encrypt_pdf_aes256_r6_roundtrip() {
+    let plain = build_plain_pdf_with_info();
+    let user_pw = mem.str_bytes("r6user");
+    let owner_pw = mem.str_bytes("r6owner");
+    let wrong_pw = mem.str_bytes("badpw");
+
+    let enc = encrypt_pdf_aes256(plain.as_slice(), user_pw, owner_pw, -4).unwrap();
+    let mut store = types.CosStore.new();
+    let tbl = xref.load_xref(enc.as_slice(), &mut store).unwrap();
+    let enc_id = types.entries_get(tbl.trailer_dict.as_slice(), "Encrypt").unwrap();
+
+    match init_encrypt_context(enc.as_slice(), &tbl, &mut store, enc_id, wrong_pw) {
+        Result.Err(error.PdfError.InvalidPassword) => {}
+        _ => { debug.assert(false, "R6 wrong pw returns InvalidPassword"); }
+    }
+
+    let ctx_u = init_encrypt_context(enc.as_slice(), &tbl, &mut store, enc_id, user_pw).unwrap();
+    debug.assert(ctx_u.file_key.len() == 32, "R6 32-byte key");
+    let mut off4: usize = 0;
+    match tbl.get(4).unwrap() {
+        xref.XrefEntry.Uncompressed.{ offset, gen: _ } => { off4 = offset; }
+        _ => { debug.assert(false, "obj 4 uncompressed"); }
+    }
+    let (r4, id4) = parser.parse_indirect_object(enc.as_slice(), off4, &mut store).unwrap();
+    decrypt_cos_object(&ctx_u, &mut store, id4, r4.num, r4.gen).unwrap();
+    match store.get(id4) {
+        types.CosObj.Stream(st) => {
+            debug.assert(
+                st.data.as_slice().eq(mem.str_bytes("BT /F1 12 Tf (Secret Text) Tj ET")),
+                "R6 decrypted content stream",
+            );
+        }
+        _ => { debug.assert(false, "expected stream"); }
+    }
+
+    let _ = init_encrypt_context(enc.as_slice(), &tbl, &mut store, enc_id, owner_pw).unwrap();
+
+    // Incremental encryption respects EncryptMetadata=false, StrF=/Identity, and iv_salt differentiation.
+    let mut istore = types.CosStore.new();
+    let mut mdict = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut mdict, "Type", istore.add_name("Metadata"));
+    let meta_id = istore.add_stream(mdict, vec.Vec.from_slice(mem.str_bytes("<xmp/>")));
+    let str_id = istore.add_str(mem.str_bytes("plain-str"));
+    let ctx_meta = EncryptContext.{
+        file_key: vec.Vec.from_slice(&[0x42u8; 16]),
+        str_cipher: pdf_sec.CipherKind.Aes128,
+        stm_cipher: pdf_sec.CipherKind.Aes128,
+        str_identity: true,
+        stm_identity: false,
+        encrypt_metadata: false,
+        encrypt_obj_num: 99,
+        permissions_p: -4,
+        revision: 4,
+    };
+    encrypt_cos_object(&ctx_meta, &mut istore, meta_id, 10, 0).unwrap();
+    encrypt_cos_object(&ctx_meta, &mut istore, str_id, 11, 0).unwrap();
+    match istore.get(meta_id) {
+        types.CosObj.Stream(st) => {
+            debug.assert(st.data.as_slice().eq(mem.str_bytes("<xmp/>")), "encrypt_cos_object skips Metadata when EncryptMetadata=false");
+        }
+        _ => { debug.assert(false, "expected Metadata stream"); }
+    }
+    match istore.get(str_id) {
+        types.CosObj.Str(bs) => {
+            debug.assert(bs.as_slice().eq(mem.str_bytes("plain-str")), "encrypt_cos_object skips Str when str_identity=true");
+        }
+        _ => { debug.assert(false, "expected Str"); }
+    }
+    let s_a = istore.add_str(mem.str_bytes("hello"));
+    let s_b = istore.add_str(mem.str_bytes("hello"));
+    let mut ctx_aes = ctx_meta.clone();
+    ctx_aes.str_identity = false;
+    encrypt_cos_object_with_salt(&ctx_aes, &mut istore, s_a, 12, 0, 100).unwrap();
+    encrypt_cos_object_with_salt(&ctx_aes, &mut istore, s_b, 12, 0, 200).unwrap();
+    match (istore.get(s_a), istore.get(s_b)) {
+        (types.CosObj.Str(ba), types.CosObj.Str(bb)) => {
+            debug.assert(!ba.as_slice().eq(bb.as_slice()), "iv_salt prevents AES-CBC IV reuse");
+        }
+        _ => { debug.assert(false, "expected encrypted strings"); }
+    }
+}
+
+fn collect_aes_ivs(
+    pdf_bytes: &[u8],
+    pw: &[u8],
+) -> vec.Vec<[u8; 16]> {
+    let mut store = types.CosStore.new();
+    let tbl = xref.load_xref(pdf_bytes, &mut store).unwrap();
+    let enc_id = types.entries_get(tbl.trailer_dict.as_slice(), "Encrypt").unwrap();
+    let ctx = init_encrypt_context(pdf_bytes, &tbl, &mut store, enc_id, pw).unwrap();
+    let mut ivs = vec.Vec::<[u8; 16]>.new();
+    for num in 1..tbl.size {
+        if num == ctx.encrypt_obj_num {
+            continue;
+        }
+        match tbl.get(num) {
+            Option.Some(xref.XrefEntry.Uncompressed.{ offset, gen: _ }) => {
+                let (_, oid) = parser.parse_indirect_object(pdf_bytes, offset, &mut store).unwrap();
+                match store.get(oid) {
+                    types.CosObj.Stream(st) => {
+                        if st.data.len() >= 16 {
+                            let mut iv: [u8; 16] = [0; 16];
+                            iv[0..16usize].copy_from(&st.data.as_slice()[0..16usize]);
+                            ivs.push(iv);
+                        }
+                    }
+                    types.CosObj.Dict(es) => {
+                        for e in es {
+                            match store.get(e.val) {
+                                types.CosObj.Str(bs) => {
+                                    if bs.len() >= 16 {
+                                        let mut iv: [u8; 16] = [0; 16];
+                                        iv[0..16usize].copy_from(&bs.as_slice()[0..16usize]);
+                                        ivs.push(iv);
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+    return ivs;
+}
+
+test fn encrypt_rejects_zero_entropy_and_is_nondeterministic() {
+    let plain = build_plain_pdf_with_info();
+    let zero_ent: [u8; 32] = [0; 32];
+    let pw = mem.str_bytes("pw-nondet");
+    debug.assert(encrypt_pdf_with_entropy(plain.as_slice(), pw, pw, -4, true, &zero_ent).is_err(), "zero entropy rejected by encrypt_pdf_with_entropy");
+    debug.assert(encrypt_pdf_aes256_with_entropy(plain.as_slice(), pw, pw, -4, &zero_ent).is_err(), "zero entropy rejected by encrypt_pdf_aes256_with_entropy");
+
+    let ent_a: [u8; 32] = [0x11; 32];
+    let ent_b: [u8; 32] = [0x22; 32];
+    let enc_a = encrypt_pdf_aes256_with_entropy(plain.as_slice(), pw, pw, -4, &ent_a).unwrap();
+    let enc_b = encrypt_pdf_aes256_with_entropy(plain.as_slice(), pw, pw, -4, &ent_b).unwrap();
+    debug.assert(!enc_a.as_slice().eq(enc_b.as_slice()), "distinct entropy produces distinct encrypted PDFs");
+
+    let mut store_a = types.CosStore.new();
+    let tbl_a = xref.load_xref(enc_a.as_slice(), &mut store_a).unwrap();
+    let mut store_b = types.CosStore.new();
+    let tbl_b = xref.load_xref(enc_b.as_slice(), &mut store_b).unwrap();
+
+    // /ID differs and is not MD5(plain)
+    let id_a_arr = types.entries_get(tbl_a.trailer_dict.as_slice(), "ID").unwrap();
+    let id_b_arr = types.entries_get(tbl_b.trailer_dict.as_slice(), "ID").unwrap();
+    let types.CosObj.Array(arr_a) = store_a.get(id_a_arr) else {
+        debug.assert(false, "ID array a");
+        return;
+    };
+    let types.CosObj.Array(arr_b) = store_b.get(id_b_arr) else {
+        debug.assert(false, "ID array b");
+        return;
+    };
+    let types.CosObj.Str(id_a_bytes) = store_a.get(arr_a[0]) else {
+        debug.assert(false, "ID str a");
+        return;
+    };
+    let types.CosObj.Str(id_b_bytes) = store_b.get(arr_b[0]) else {
+        debug.assert(false, "ID str b");
+        return;
+    };
+    let plain_md5 = md5.md5(plain.as_slice());
+    debug.assert(!id_a_bytes.as_slice().eq(&plain_md5[0..16usize]), "/ID must not be MD5(plain)");
+    debug.assert(!id_a_bytes.as_slice().eq(id_b_bytes.as_slice()), "/ID differs across runs");
+
+    // Verify Catalog /Extensions /ADBE /ExtensionLevel 8
+    let root_ref_id = types.entries_get(tbl_a.trailer_dict.as_slice(), "Root").unwrap();
+    let types.CosObj.Ref(root_ref) = store_a.get(root_ref_id) else {
+        debug.assert(false, "Root ref");
+        return;
+    };
+    let xref.XrefEntry.Uncompressed.{ offset: root_off, gen: _ } = tbl_a.get(root_ref.num).unwrap() else {
+        debug.assert(false, "Root uncompressed");
+        return;
+    };
+    let (_, cat_id) = parser.parse_indirect_object(enc_a.as_slice(), root_off, &mut store_a).unwrap();
+    let ext_id = store_a.dict_get(cat_id, "Extensions").unwrap();
+    let adbe_id = store_a.dict_get(ext_id, "ADBE").unwrap();
+    debug.assert(store_a.dict_get_name(adbe_id, "BaseVersion").unwrap().eq("1.7"), "ADBE BaseVersion 1.7");
+    debug.assert(store_a.dict_get_int(adbe_id, "ExtensionLevel").unwrap() == 8, "ADBE ExtensionLevel 8");
+
+    // Verify U, O, UE, OE, Perms differ across ent_a vs ent_b
+    let enc_ref_a = types.entries_get(tbl_a.trailer_dict.as_slice(), "Encrypt").unwrap();
+    let enc_ref_b = types.entries_get(tbl_b.trailer_dict.as_slice(), "Encrypt").unwrap();
+    let enc_da = resolve_enc_entry(enc_a.as_slice(), &tbl_a, &mut store_a, enc_ref_a).unwrap();
+    let enc_db = resolve_enc_entry(enc_b.as_slice(), &tbl_b, &mut store_b, enc_ref_b).unwrap();
+    for key in ["U", "O", "UE", "OE", "Perms"] {
+        let types.CosObj.Str(va) = store_a.get(store_a.dict_get(enc_da, key).unwrap()) else {
+            debug.assert(false, "str a");
+            return;
+        };
+        let types.CosObj.Str(vb) = store_b.get(store_b.dict_get(enc_db, key).unwrap()) else {
+            debug.assert(false, "str b");
+            return;
+        };
+        debug.assert(!va.as_slice().eq(vb.as_slice()), "R=6 entry differs across runs");
+    }
+
+    // All IVs within enc_a (AES-256) and within AES-128 are unique
+    let ivs256 = collect_aes_ivs(enc_a.as_slice(), pw);
+    debug.assert(ivs256.len() >= 2, "at least 2 AES-256 IVs collected");
+    for i in 0..ivs256.len() {
+        for j in (i + 1)..ivs256.len() {
+            debug.assert(!ivs256[i][0..16].eq(&ivs256[j][0..16]), "AES-256 IVs unique within PDF");
+        }
+    }
+    let enc128 = encrypt_pdf_with_entropy(plain.as_slice(), pw, pw, -4, true, &ent_a).unwrap();
+    let ivs128 = collect_aes_ivs(enc128.as_slice(), pw);
+    debug.assert(ivs128.len() >= 2, "at least 2 AES-128 IVs collected");
+    for i in 0..ivs128.len() {
+        for j in (i + 1)..ivs128.len() {
+            debug.assert(!ivs128[i][0..16].eq(&ivs128[j][0..16]), "AES-128 IVs unique within PDF");
+        }
+    }
+}
+
+test fn encrypt_r6_perms_tamper_fails_closed() {
+    let plain = build_plain_pdf_with_info();
+    let pw = mem.str_bytes("r6-tamper-pw");
+    let ent: [u8; 32] = [0x7C; 32];
+    let enc = encrypt_pdf_aes256_with_entropy(plain.as_slice(), pw, pw, -4, &ent).unwrap();
+
+    // Flip /P value in serialized /Encrypt dict from "/P -4" to "/P -8" without updating /Perms
+    let needle = mem.str_bytes("/P -4");
+    let repl = mem.str_bytes("/P -8");
+    let mut tampered_p = vec.Vec.from_slice(enc.as_slice());
+    let mut replaced = false;
+    let end = tampered_p.len() - needle.len() + 1;
+    for i in 0..end {
+        if tampered_p.as_slice()[i..(i + needle.len())].eq(needle) {
+            (&mut tampered_p.as_mut_slice()[i..(i + repl.len())]).copy_from(repl);
+            replaced = true;
+            break;
+        }
+    }
+    debug.assert(replaced, "found /P -4 in R=6 PDF");
+
+    let mut store = types.CosStore.new();
+    let tbl = xref.load_xref(tampered_p.as_slice(), &mut store).unwrap();
+    let enc_id = types.entries_get(tbl.trailer_dict.as_slice(), "Encrypt").unwrap();
+    match init_encrypt_context(tampered_p.as_slice(), &tbl, &mut store, enc_id, pw) {
+        Result.Err(error.PdfError.InvalidPassword) => {}
+        _ => { debug.assert(false, "tampered /P without matching /Perms must fail closed"); }
+    }
+}
+
+test fn encrypt_forensic_zero_plaintext_leakage_all_modes() {
+    let mut store = types.CosStore.new();
+    let r_cat = types.ObjRef.{ num: 1, gen: 0 };
+    let r_pages = types.ObjRef.{ num: 2, gen: 0 };
+    let r_page = types.ObjRef.{ num: 3, gen: 0 };
+    let r_cont = types.ObjRef.{ num: 4, gen: 0 };
+    let r_info = types.ObjRef.{ num: 5, gen: 0 };
+    let r_meta = types.ObjRef.{ num: 6, gen: 0 };
+    let r_ann = types.ObjRef.{ num: 7, gen: 0 };
+    let r_ef = types.ObjRef.{ num: 8, gen: 0 };
+
+    let mut cat = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut cat, "Type", store.add_name("Catalog"));
+    types.entries_set(&mut cat, "Pages", store.add_ref(r_pages));
+    types.entries_set(&mut cat, "Metadata", store.add_ref(r_meta));
+    types.entries_set(&mut cat, "EmbeddedAttachment", store.add_ref(r_ef));
+
+    let mut kids = vec.Vec::<idx.Id<types.ObjSlot>>.new();
+    kids.push(store.add_ref(r_page));
+    let mut pages = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut pages, "Type", store.add_name("Pages"));
+    types.entries_set(&mut pages, "Kids", store.add_array(kids));
+    types.entries_set(&mut pages, "Count", store.add_int(1));
+
+    let mut annots = vec.Vec::<idx.Id<types.ObjSlot>>.new();
+    annots.push(store.add_ref(r_ann));
+    let mut page = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut page, "Type", store.add_name("Page"));
+    types.entries_set(&mut page, "Parent", store.add_ref(r_pages));
+    types.entries_set(&mut page, "Contents", store.add_ref(r_cont));
+    types.entries_set(&mut page, "Annots", store.add_array(annots));
+
+    let mut info = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut info, "Title", store.add_str(mem.str_bytes("SENTINEL_TITLE_9911")));
+    types.entries_set(&mut info, "Author", store.add_str(mem.str_bytes("SENTINEL_AUTHOR_9922")));
+
+    let mut meta_d = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut meta_d, "Type", store.add_name("Metadata"));
+    let mut ann_d = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut ann_d, "Subtype", store.add_name("Text"));
+    types.entries_set(&mut ann_d, "Contents", store.add_str(mem.str_bytes("SENTINEL_ANNOT_9933")));
+
+    let objs: [writer.IndirectObj; 8] = [
+        writer.IndirectObj.{ obj_ref: r_cat, id: store.add_dict(cat) },
+        writer.IndirectObj.{ obj_ref: r_pages, id: store.add_dict(pages) },
+        writer.IndirectObj.{ obj_ref: r_page, id: store.add_dict(page) },
+        writer.IndirectObj.{ obj_ref: r_cont, id: store.add_stream(vec.Vec::<types.DictEntry>.new(), vec.Vec.from_slice(mem.str_bytes("BT /F1 12 Tf (SENTINEL_CONTENT_9944) Tj ET"))) },
+        writer.IndirectObj.{ obj_ref: r_info, id: store.add_dict(info) },
+        writer.IndirectObj.{ obj_ref: r_meta, id: store.add_stream(meta_d, vec.Vec.from_slice(mem.str_bytes("<xmp>SENTINEL_XMP_9955</xmp>"))) },
+        writer.IndirectObj.{ obj_ref: r_ann, id: store.add_dict(ann_d) },
+        writer.IndirectObj.{ obj_ref: r_ef, id: store.add_stream(vec.Vec::<types.DictEntry>.new(), vec.Vec.from_slice(mem.str_bytes("SENTINEL_ATTACH_9966"))) },
+    ];
+    let plain = writer.write_pdf(&store, &objs, r_cat, Option.Some(r_info));
+
+    let pw = mem.str_bytes("forensic-pw");
+    let ent: [u8; 32] = [0x9D; 32];
+    let enc_rc4 = encrypt_pdf_with_entropy(plain.as_slice(), pw, pw, -4, false, &ent).unwrap();
+    let enc_aes128 = encrypt_pdf_with_entropy(plain.as_slice(), pw, pw, -4, true, &ent).unwrap();
+    let enc_aes256 = encrypt_pdf_aes256_with_entropy(plain.as_slice(), pw, pw, -4, &ent).unwrap();
+
+    let sentinels: [&str; 6] = [
+        "SENTINEL_TITLE_9911",
+        "SENTINEL_AUTHOR_9922",
+        "SENTINEL_ANNOT_9933",
+        "SENTINEL_CONTENT_9944",
+        "SENTINEL_XMP_9955",
+        "SENTINEL_ATTACH_9966",
+    ];
+    for enc_pdf in [enc_rc4.as_slice(), enc_aes128.as_slice(), enc_aes256.as_slice()] {
+        for s_ref in &sentinels {
+            let s = *s_ref;
+            debug.assert(!enc_pdf.contains(mem.str_bytes(s)), "raw encrypted PDF leaks no plaintext sentinel");
+        }
+    }
+}
+
+test fn rc4_ksa_unrolled_matches_crypto() {
+    let mut key: [u8; 16] = [0; 16];
+    for round in 0..6u32 {
+        for i in 0..16u32 {
+            key[i as usize] = (i * 37 + round * 101 + 11) as% u8;
+        }
+        let mut a: [u8; 256] = [0; 256];
+        let mut b: [u8; 256] = [0; 256];
+        rc4_ksa10_into(&key[0..10], &mut a);
+        rc4.rc4_ksa_into(&key[0..10], &mut b);
+        debug.assert(a[0..256].eq(&b[0..256]), "rc4_ksa10_into matches rc4_ksa_into");
+        rc4_ksa16_into(&key[0..16], &mut a);
+        rc4.rc4_ksa_into(&key[0..16], &mut b);
+        debug.assert(a[0..256].eq(&b[0..256]), "rc4_ksa16_into matches rc4_ksa_into");
+        for fk_len in 1..34usize {
+            let fk = &key[0..(if fk_len < 16 then fk_len else 16)];
+            rc4_object_ksa_into(fk, 1000 + round * 77, round, &mut a);
+            let (ok, oklen) = pdf_sec.derive_object_key_fixed(fk, 1000 + round * 77, round, false);
+            rc4.rc4_ksa_into(&ok[0..oklen], &mut b);
+            debug.assert(a[0..256].eq(&b[0..256]), "rc4_object_ksa_into matches crypto");
+        }
+    }
+}
+
+test fn write_encrypted_obj_writes_the_bytes_of_encrypt_then_write() {
+    let entropy: [u8; 32] = [0x5A; 32];
+    let user_pw = mem.str_bytes("u");
+    let owner_pw = mem.str_bytes("o");
+    let r = types.ObjRef.{ num: 7, gen: 2 };
+    let src = mem.str_bytes(
+        "7 2 obj << /A [(one) <74776F> 3 0 R [(three)]] /Length (len) /B#20 << /C (four) /Type /X >> /D 1.5 >>\nstream\nstream data, more than one block\nendstream endobj",
+    );
+    for mode in 0u32..3 {
+        let mut fe = new_file_encryptor(user_pw, owner_pw, -4, mode, &entropy).unwrap();
+        let ctx = EncryptContext.{
+            file_key: vec.Vec::<u8>.from_slice(fe.enc.file_key.as_slice()),
+            str_cipher: fe.enc.cipher,
+            stm_cipher: fe.enc.cipher,
+            encrypt_metadata: true,
+            encrypt_obj_num: 0,
+            str_identity: false,
+            stm_identity: false,
+            permissions_p: -4,
+            revision: 4,
+        };
+        let mut s1 = types.CosStore.new();
+        let (_, id1) = parser.parse_indirect_object(src, 0, &mut s1).unwrap();
+        encrypt_cos_object_with_iv_seed(&ctx, &mut s1, id1, r.num, r.gen, &fe.enc.iv_seed).unwrap();
+        let mut want = vec.Vec::<u8>.new();
+        writer.write_obj(&s1, id1, &mut want);
+
+        let mut s2 = types.CosStore.new();
+        let (_, id2) = parser.parse_indirect_object_ref_stream(src, 0, &mut s2).unwrap();
+        let mut got = vec.Vec::<u8>.new();
+        let mut refs = vec.Vec::<u32>.new();
+        fe.enc.begin_object(r);
+        write_encrypted_obj(&mut fe.enc, src, &s2, id2, &mut got, &mut refs, 0).unwrap();
+        debug.assert(got.as_slice().eq(want.as_slice()), "encrypted while written matches encrypt then write");
+        debug.assert(refs.len() == 1 && refs[0] == 3, "collects the references");
+    }
+}

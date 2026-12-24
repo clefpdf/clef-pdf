@@ -1,0 +1,342 @@
+// BMP with all header versions, and the variant without a file header inside ICO.
+
+import image;
+import std.mem;
+
+const MAX_SIDE: usize = 65535;
+const FILE_HEADER: usize = 14;
+
+enum Layout {
+    Plain,
+    // Channels given by bit masks.
+    Masked,
+    Runs,
+}
+
+impl Copy for Layout {}
+
+// A channel of a masked pixel.
+struct Channel {
+    mask: u32,
+    shift: u32,
+    bits: u32,
+}
+
+impl Copy for Channel {}
+
+pub struct Head {
+    pub width: usize,
+    pub height: usize,
+    top_down: bool,
+    pub bits: usize,
+    layout: Layout,
+    // Red, green, blue, alpha. 0 bits: the channel is 0, or opaque for alpha.
+    channels: [Channel; 4],
+    // Position, number and size of the colors.
+    palette: usize,
+    colors: usize,
+    color_size: usize,
+    data: usize,
+    in_ico: bool,
+}
+
+pub fn is_bmp(file: &[u8]) -> bool {
+    return image.has(file, 0, mem.str_bytes("BM"));
+}
+
+fn is_known_size(n: usize) -> bool {
+    return match n {
+        12 | 13 | 14 | 15 | 40 | 42 | 46 | 52 | 56 | 108 | 124 => true,
+        16 | 20 | 24 | 28 | 32 | 36 | 48 | 60 | 64 => true,
+        _ => false,
+    };
+}
+
+// Of a wide channel the upper 8 bits count. A gap in the mask reads as 0.
+fn read_mask(mask: u32) -> Channel {
+    if mask == 0 {
+        return Channel.{ mask: 0, shift: 0, bits: 0 };
+    }
+    let shift = mask.ctz();
+    let bits = 32 - (mask >> shift).clz();
+    return Channel.{ mask: mask, shift: shift + (bits -| 8), bits: bits.min(8) };
+}
+
+pub fn read_head(file: &[u8]) -> Option<Head> {
+    if !is_bmp(file) {
+        return Option.None;
+    }
+    return read_from(file, FILE_HEADER, false);
+}
+
+// `at`: position of the info header.
+pub fn read_from(file: &[u8], at: usize, in_ico: bool) -> Option<Head> {
+    if file.len() < at + 4 {
+        return Option.None;
+    }
+    let size = image.le32(file, at);
+    if !is_known_size(size) || file.len() - at < size {
+        return Option.None;
+    }
+    let old = size < 16;
+    let mut width = if old then image.le16(file, at + 4) else image.le32(file, at + 4);
+    let mut height = if old then image.le16(file, at + 6) else image.le32(file, at + 8);
+    let top_down = !old && height >= 0x8000_0000;
+    if top_down {
+        height = 0x1_0000_0000 - height;
+    }
+    if in_ico {
+        height = height / 2;
+    }
+    if width == 0 || height == 0 || width > MAX_SIDE || height > MAX_SIDE {
+        return Option.None;
+    }
+    let mut bits = if old then image.le16(file, at + 10) else image.le16(file, at + 14);
+    let compression = if size >= 20 then image.le32(file, at + 16) else 0;
+    let used = if size >= 36 then image.le32(file, at + 32) else 0;
+    let mut end = at + size;
+    let mut masks: [usize; 4] = [0x7C00, 0x3E0, 0x1F, 0];
+    let layout = match compression {
+        0 => if bits == 16 then Layout.Masked else Layout.Plain,
+        1 | 2 | 4 => Layout.Runs,
+        3 | 6 => Layout.Masked,
+        _ => Layout.Plain,
+    };
+    if compression > 6 || compression == 5 {
+        return Option.None;
+    }
+    if compression == 3 || compression == 6 {
+        let first = at + 40;
+        if size != 40 && size != 52 && size != 56 && size < 108 {
+            return Option.None;
+        }
+        if size == 40 {
+            end += 12;
+            if file.len() < end {
+                return Option.None;
+            }
+        }
+        masks = [image.le32(file, first), image.le32(file, first + 4), image.le32(file, first + 8), 0];
+        if size >= 108 {
+            masks[3] = image.le32(file, first + 12);
+        }
+    } else if compression == 1 {
+        bits = 8;
+    } else if compression == 2 {
+        bits = 4;
+    } else if compression == 4 && bits != 24 {
+        return Option.None;
+    }
+    let depths: usize = match layout {
+        Layout.Plain => 1 | 2 | 4 | 8 | 32,
+        Layout.Masked => 16 | 32,
+        Layout.Runs => 4 | 8,
+    };
+    if bits != 24 && (bits.popcount() != 1 || (depths & bits) == 0) {
+        return Option.None;
+    }
+    if in_ico && layout != Layout.Plain {
+        return Option.None;
+    }
+    let mut channels: [Channel; 4] = [read_mask(0); 4];
+    if layout == Layout.Masked {
+        let mut seen: usize = 0;
+        for i in 0..4usize {
+            let mask = if bits == 32 then masks[i] else masks[i] & ((1 << bits) - 1);
+            if (mask & seen) != 0 {
+                return Option.None;
+            }
+            seen = seen | mask;
+            channels[i] = read_mask(mask as% u32);
+        }
+    }
+    let color_size: usize = if old then 3 else 4;
+    let mut colors: usize = 0;
+    if bits <= 8 {
+        colors = 1 << bits;
+        if used != 0 {
+            colors = colors.min(used);
+        }
+    }
+    let palette_end = end + colors * color_size;
+    let mut data = palette_end;
+    if !in_ico {
+        data = image.le32(file, 10);
+        if palette_end > file.len() || data < palette_end || data > file.len() || (layout == Layout.Runs && image.le32(file, 2) <= data) {
+            return Option.None;
+        }
+    }
+    return Option.Some(Head.{
+        width: width,
+        height: height,
+        top_down: top_down,
+        bits: bits,
+        layout: layout,
+        channels: channels,
+        palette: end,
+        colors: colors,
+        color_size: color_size,
+        data: data,
+        in_ico: in_ico,
+    });
+}
+
+impl Head {
+    pub fn info(&self) -> image.Info {
+        let mut i = image.info(image.Format.Bmp, self.width, self.height);
+        i.alpha = self.in_ico || self.layout == Layout.Runs || self.channels[3].bits != 0;
+        return i;
+    }
+
+    fn row_of(&self, y: usize) -> usize {
+        return if self.top_down then y else self.height - 1 - y;
+    }
+}
+
+fn channel(v: u32, c: Channel) -> u8 {
+    if c.bits == 0 {
+        return 0;
+    }
+    let top = (1u32 << c.bits) - 1;
+    return ((((v & c.mask) >> c.shift) * 255 + top / 2) / top) as% u8;
+}
+
+fn decode_plain(h: &Head, file: &[u8], palette: &[u8; 1024], out: &mut [u8]) {
+    let row = (h.width * h.bits + 31) / 32 * 4;
+    for y in 0..h.height {
+        let at = h.data + y * row;
+        if at + row > file.len() {
+            return;
+        }
+        let s = &file[at..at + row];
+        let start = h.row_of(y) * h.width * 4;
+        let d = &mut out[start..start + h.width * 4];
+        if h.bits <= 8 {
+            let mask = (1usize << h.bits) - 1;
+            for x in 0..h.width {
+                let bit = x * h.bits;
+                let v = ((s[bit / 8] as usize) >>% (8 - h.bits - bit % 8)) & mask;
+                d[x * 4..x * 4 + 4].copy_from(&palette[v * 4..v * 4 + 4]);
+            }
+        } else if h.layout == Layout.Masked {
+            let n = h.bits / 8;
+            for x in 0..h.width {
+                let v = (if n == 2 then image.le16(s, x * 2) else if n == 3 then image.le24(s, x * 3) else image.le32(s, x * 4)) as% u32;
+                d[x * 4] = channel(v, h.channels[0]);
+                d[x * 4 + 1] = channel(v, h.channels[1]);
+                d[x * 4 + 2] = channel(v, h.channels[2]);
+                d[x * 4 + 3] = if h.channels[3].bits == 0 then 255u8 else channel(v, h.channels[3]);
+            }
+        } else {
+            let n = h.bits / 8;
+            for x in 0..h.width {
+                d[x * 4] = s[x * n + 2];
+                d[x * 4 + 1] = s[x * n + 1];
+                d[x * 4 + 2] = s[x * n];
+                d[x * 4 + 3] = if n == 4 && h.in_ico then s[x * n + 3] else 255u8;
+            }
+        }
+    }
+    if h.in_ico && h.bits != 32 {
+        apply_mask(h, file, h.data + row * h.height, out);
+    }
+}
+
+// The second image of an icon entry: pixels with a 1 are transparent.
+fn apply_mask(h: &Head, file: &[u8], start: usize, out: &mut [u8]) {
+    let row = (h.width + 31) / 32 * 4;
+    for y in 0..h.height {
+        let at = start + y * row;
+        if at + row > file.len() {
+            return;
+        }
+        for x in 0..h.width {
+            if ((file[at + x / 8] >>% ((7 - x % 8) as% u8)) & 1) == 1 {
+                let p = (h.row_of(y) * h.width + x) * 4;
+                out[p..p + 4].fill(0);
+            }
+        }
+    }
+}
+
+// RLE4, RLE8 and the RLE24 of OS/2. Pixels that no run covers stay transparent. Stops where Skia stops.
+fn decode_runs(h: &Head, file: &[u8], palette: &[u8; 1024], out: &mut [u8]) {
+    let mut at = h.data;
+    let mut x: usize = 0;
+    let mut y: usize = 0;
+    let size = h.bits / 8;
+    while y < h.height && file.len() - at >= 2 {
+        let n = file[at] as usize;
+        let value = file[at + 1] as usize;
+        at += 2;
+        if n == 0 && value == 0 {
+            x = 0;
+            y += 1;
+        } else if n == 0 && value == 1 {
+            return;
+        } else if n == 0 && value == 2 {
+            if file.len() - at < 2 {
+                return;
+            }
+            x += file[at] as usize;
+            y += file[at + 1] as usize;
+            at += 2;
+            if x > h.width {
+                return;
+            }
+        } else {
+            // `value` pixels as they are, or one color, two for RLE4, `n` times.
+            let literal = n == 0;
+            let count = if literal then value else n.min(h.width - x);
+            let bytes = if literal then (value * h.bits + 7) / 8 else (if size == 3 then 2 else 0);
+            let padded = bytes + bytes % 2;
+            if x + count > h.width || file.len() - at < padded {
+                return;
+            }
+            let base = if literal then at else at - 1;
+            let row = h.row_of(y) * h.width;
+            for i in 0..count {
+                let p = (row + x + i) * 4;
+                if size == 3 {
+                    let s = if literal then base + i * 3 else base;
+                    out[p] = file[s + 2];
+                    out[p + 1] = file[s + 1];
+                    out[p + 2] = file[s];
+                    out[p + 3] = 255;
+                } else {
+                    let step = if !literal then 0 else if size == 1 then i else i / 2;
+                    let b = file[base + step] as usize;
+                    let v = if size == 1 then b else if i % 2 == 0 then b >> 4 else b & 15;
+                    out[p..p + 4].copy_from(&palette[v * 4..v * 4 + 4]);
+                }
+            }
+            x += count;
+            at += padded;
+        }
+    }
+}
+
+pub fn decode(h: &Head, file: &[u8]) -> Result<image.Pixels, image.Fail> {
+    let end = h.palette + h.colors * h.color_size;
+    if end > file.len() || end > h.data || h.data > file.len() {
+        return Result.Err(image.Fail.Format);
+    }
+    // Values without a color are black.
+    let mut palette: [u8; 1024] = [0; 1024];
+    for i in 0..256usize {
+        if i < h.colors {
+            let c = h.palette + i * h.color_size;
+            palette[i * 4] = file[c + 2];
+            palette[i * 4 + 1] = file[c + 1];
+            palette[i * 4 + 2] = file[c];
+        }
+        palette[i * 4 + 3] = 255;
+    }
+    let mut img = image.blank(h.width, h.height)?;
+    if h.layout == Layout.Runs {
+        decode_runs(h, file, &palette, img.bytes());
+    } else {
+        decode_plain(h, file, &palette, img.bytes());
+    }
+    return Result.Ok(img);
+}

@@ -1,0 +1,675 @@
+// ITU-T T.4 / T.6 Modified Huffman tables and binary Huffman trie for CCITT G3/G4.
+
+import std.debug;
+import std.vec;
+
+pub struct CodeEntry {
+    pub code: u16,
+    pub len: u8,
+    pub run: u16,
+}
+
+impl Copy for CodeEntry {}
+
+pub static WHITE_TERM: [CodeEntry; 64] = [
+    CodeEntry.{ code: 0x0035, len: 8, run: 0 },
+    CodeEntry.{ code: 0x0007, len: 6, run: 1 },
+    CodeEntry.{ code: 0x0007, len: 4, run: 2 },
+    CodeEntry.{ code: 0x0008, len: 4, run: 3 },
+    CodeEntry.{ code: 0x000B, len: 4, run: 4 },
+    CodeEntry.{ code: 0x000C, len: 4, run: 5 },
+    CodeEntry.{ code: 0x000E, len: 4, run: 6 },
+    CodeEntry.{ code: 0x000F, len: 4, run: 7 },
+    CodeEntry.{ code: 0x0013, len: 5, run: 8 },
+    CodeEntry.{ code: 0x0014, len: 5, run: 9 },
+    CodeEntry.{ code: 0x0007, len: 5, run: 10 },
+    CodeEntry.{ code: 0x0008, len: 5, run: 11 },
+    CodeEntry.{ code: 0x0008, len: 6, run: 12 },
+    CodeEntry.{ code: 0x0003, len: 6, run: 13 },
+    CodeEntry.{ code: 0x0034, len: 6, run: 14 },
+    CodeEntry.{ code: 0x0035, len: 6, run: 15 },
+    CodeEntry.{ code: 0x002A, len: 6, run: 16 },
+    CodeEntry.{ code: 0x002B, len: 6, run: 17 },
+    CodeEntry.{ code: 0x0027, len: 7, run: 18 },
+    CodeEntry.{ code: 0x000C, len: 7, run: 19 },
+    CodeEntry.{ code: 0x0008, len: 7, run: 20 },
+    CodeEntry.{ code: 0x0017, len: 7, run: 21 },
+    CodeEntry.{ code: 0x0003, len: 7, run: 22 },
+    CodeEntry.{ code: 0x0004, len: 7, run: 23 },
+    CodeEntry.{ code: 0x0028, len: 7, run: 24 },
+    CodeEntry.{ code: 0x002B, len: 7, run: 25 },
+    CodeEntry.{ code: 0x0013, len: 7, run: 26 },
+    CodeEntry.{ code: 0x0024, len: 7, run: 27 },
+    CodeEntry.{ code: 0x0018, len: 7, run: 28 },
+    CodeEntry.{ code: 0x0002, len: 8, run: 29 },
+    CodeEntry.{ code: 0x0003, len: 8, run: 30 },
+    CodeEntry.{ code: 0x001A, len: 8, run: 31 },
+    CodeEntry.{ code: 0x001B, len: 8, run: 32 },
+    CodeEntry.{ code: 0x0012, len: 8, run: 33 },
+    CodeEntry.{ code: 0x0013, len: 8, run: 34 },
+    CodeEntry.{ code: 0x0014, len: 8, run: 35 },
+    CodeEntry.{ code: 0x0015, len: 8, run: 36 },
+    CodeEntry.{ code: 0x0016, len: 8, run: 37 },
+    CodeEntry.{ code: 0x0017, len: 8, run: 38 },
+    CodeEntry.{ code: 0x0028, len: 8, run: 39 },
+    CodeEntry.{ code: 0x0029, len: 8, run: 40 },
+    CodeEntry.{ code: 0x002A, len: 8, run: 41 },
+    CodeEntry.{ code: 0x002B, len: 8, run: 42 },
+    CodeEntry.{ code: 0x002C, len: 8, run: 43 },
+    CodeEntry.{ code: 0x002D, len: 8, run: 44 },
+    CodeEntry.{ code: 0x0004, len: 8, run: 45 },
+    CodeEntry.{ code: 0x0005, len: 8, run: 46 },
+    CodeEntry.{ code: 0x000A, len: 8, run: 47 },
+    CodeEntry.{ code: 0x000B, len: 8, run: 48 },
+    CodeEntry.{ code: 0x0052, len: 8, run: 49 },
+    CodeEntry.{ code: 0x0053, len: 8, run: 50 },
+    CodeEntry.{ code: 0x0054, len: 8, run: 51 },
+    CodeEntry.{ code: 0x0055, len: 8, run: 52 },
+    CodeEntry.{ code: 0x0024, len: 8, run: 53 },
+    CodeEntry.{ code: 0x0025, len: 8, run: 54 },
+    CodeEntry.{ code: 0x0058, len: 8, run: 55 },
+    CodeEntry.{ code: 0x0059, len: 8, run: 56 },
+    CodeEntry.{ code: 0x005A, len: 8, run: 57 },
+    CodeEntry.{ code: 0x005B, len: 8, run: 58 },
+    CodeEntry.{ code: 0x004A, len: 8, run: 59 },
+    CodeEntry.{ code: 0x004B, len: 8, run: 60 },
+    CodeEntry.{ code: 0x0032, len: 8, run: 61 },
+    CodeEntry.{ code: 0x0033, len: 8, run: 62 },
+    CodeEntry.{ code: 0x0034, len: 8, run: 63 },
+];
+
+pub static WHITE_MAKEUP: [CodeEntry; 27] = [
+    CodeEntry.{ code: 0x001B, len: 5, run: 64 },
+    CodeEntry.{ code: 0x0012, len: 5, run: 128 },
+    CodeEntry.{ code: 0x0017, len: 6, run: 192 },
+    CodeEntry.{ code: 0x0037, len: 7, run: 256 },
+    CodeEntry.{ code: 0x0036, len: 8, run: 320 },
+    CodeEntry.{ code: 0x0037, len: 8, run: 384 },
+    CodeEntry.{ code: 0x0064, len: 8, run: 448 },
+    CodeEntry.{ code: 0x0065, len: 8, run: 512 },
+    CodeEntry.{ code: 0x0068, len: 8, run: 576 },
+    CodeEntry.{ code: 0x0067, len: 8, run: 640 },
+    CodeEntry.{ code: 0x00CC, len: 9, run: 704 },
+    CodeEntry.{ code: 0x00CD, len: 9, run: 768 },
+    CodeEntry.{ code: 0x00D2, len: 9, run: 832 },
+    CodeEntry.{ code: 0x00D3, len: 9, run: 896 },
+    CodeEntry.{ code: 0x00D4, len: 9, run: 960 },
+    CodeEntry.{ code: 0x00D5, len: 9, run: 1024 },
+    CodeEntry.{ code: 0x00D6, len: 9, run: 1088 },
+    CodeEntry.{ code: 0x00D7, len: 9, run: 1152 },
+    CodeEntry.{ code: 0x00D8, len: 9, run: 1216 },
+    CodeEntry.{ code: 0x00D9, len: 9, run: 1280 },
+    CodeEntry.{ code: 0x00DA, len: 9, run: 1344 },
+    CodeEntry.{ code: 0x00DB, len: 9, run: 1408 },
+    CodeEntry.{ code: 0x0098, len: 9, run: 1472 },
+    CodeEntry.{ code: 0x0099, len: 9, run: 1536 },
+    CodeEntry.{ code: 0x009A, len: 9, run: 1600 },
+    CodeEntry.{ code: 0x0018, len: 6, run: 1664 },
+    CodeEntry.{ code: 0x009B, len: 9, run: 1728 },
+];
+
+pub static BLACK_TERM: [CodeEntry; 64] = [
+    CodeEntry.{ code: 0x0037, len: 10, run: 0 },
+    CodeEntry.{ code: 0x0002, len: 3, run: 1 },
+    CodeEntry.{ code: 0x0003, len: 2, run: 2 },
+    CodeEntry.{ code: 0x0002, len: 2, run: 3 },
+    CodeEntry.{ code: 0x0003, len: 3, run: 4 },
+    CodeEntry.{ code: 0x0003, len: 4, run: 5 },
+    CodeEntry.{ code: 0x0002, len: 4, run: 6 },
+    CodeEntry.{ code: 0x0003, len: 5, run: 7 },
+    CodeEntry.{ code: 0x0005, len: 6, run: 8 },
+    CodeEntry.{ code: 0x0004, len: 6, run: 9 },
+    CodeEntry.{ code: 0x0004, len: 7, run: 10 },
+    CodeEntry.{ code: 0x0005, len: 7, run: 11 },
+    CodeEntry.{ code: 0x0007, len: 7, run: 12 },
+    CodeEntry.{ code: 0x0004, len: 8, run: 13 },
+    CodeEntry.{ code: 0x0007, len: 8, run: 14 },
+    CodeEntry.{ code: 0x0018, len: 9, run: 15 },
+    CodeEntry.{ code: 0x0017, len: 10, run: 16 },
+    CodeEntry.{ code: 0x0018, len: 10, run: 17 },
+    CodeEntry.{ code: 0x0008, len: 10, run: 18 },
+    CodeEntry.{ code: 0x0067, len: 11, run: 19 },
+    CodeEntry.{ code: 0x0068, len: 11, run: 20 },
+    CodeEntry.{ code: 0x006C, len: 11, run: 21 },
+    CodeEntry.{ code: 0x0037, len: 11, run: 22 },
+    CodeEntry.{ code: 0x0028, len: 11, run: 23 },
+    CodeEntry.{ code: 0x0017, len: 11, run: 24 },
+    CodeEntry.{ code: 0x0018, len: 11, run: 25 },
+    CodeEntry.{ code: 0x00CA, len: 12, run: 26 },
+    CodeEntry.{ code: 0x00CB, len: 12, run: 27 },
+    CodeEntry.{ code: 0x00CC, len: 12, run: 28 },
+    CodeEntry.{ code: 0x00CD, len: 12, run: 29 },
+    CodeEntry.{ code: 0x0068, len: 12, run: 30 },
+    CodeEntry.{ code: 0x0069, len: 12, run: 31 },
+    CodeEntry.{ code: 0x006A, len: 12, run: 32 },
+    CodeEntry.{ code: 0x006B, len: 12, run: 33 },
+    CodeEntry.{ code: 0x00D2, len: 12, run: 34 },
+    CodeEntry.{ code: 0x00D3, len: 12, run: 35 },
+    CodeEntry.{ code: 0x00D4, len: 12, run: 36 },
+    CodeEntry.{ code: 0x00D5, len: 12, run: 37 },
+    CodeEntry.{ code: 0x00D6, len: 12, run: 38 },
+    CodeEntry.{ code: 0x00D7, len: 12, run: 39 },
+    CodeEntry.{ code: 0x006C, len: 12, run: 40 },
+    CodeEntry.{ code: 0x006D, len: 12, run: 41 },
+    CodeEntry.{ code: 0x00DA, len: 12, run: 42 },
+    CodeEntry.{ code: 0x00DB, len: 12, run: 43 },
+    CodeEntry.{ code: 0x0054, len: 12, run: 44 },
+    CodeEntry.{ code: 0x0055, len: 12, run: 45 },
+    CodeEntry.{ code: 0x0056, len: 12, run: 46 },
+    CodeEntry.{ code: 0x0057, len: 12, run: 47 },
+    CodeEntry.{ code: 0x0064, len: 12, run: 48 },
+    CodeEntry.{ code: 0x0065, len: 12, run: 49 },
+    CodeEntry.{ code: 0x0052, len: 12, run: 50 },
+    CodeEntry.{ code: 0x0053, len: 12, run: 51 },
+    CodeEntry.{ code: 0x0024, len: 12, run: 52 },
+    CodeEntry.{ code: 0x0037, len: 12, run: 53 },
+    CodeEntry.{ code: 0x0038, len: 12, run: 54 },
+    CodeEntry.{ code: 0x0027, len: 12, run: 55 },
+    CodeEntry.{ code: 0x0028, len: 12, run: 56 },
+    CodeEntry.{ code: 0x0058, len: 12, run: 57 },
+    CodeEntry.{ code: 0x0059, len: 12, run: 58 },
+    CodeEntry.{ code: 0x002B, len: 12, run: 59 },
+    CodeEntry.{ code: 0x002C, len: 12, run: 60 },
+    CodeEntry.{ code: 0x005A, len: 12, run: 61 },
+    CodeEntry.{ code: 0x0066, len: 12, run: 62 },
+    CodeEntry.{ code: 0x0067, len: 12, run: 63 },
+];
+
+pub static BLACK_MAKEUP: [CodeEntry; 27] = [
+    CodeEntry.{ code: 0x000F, len: 10, run: 64 },
+    CodeEntry.{ code: 0x00C8, len: 12, run: 128 },
+    CodeEntry.{ code: 0x00C9, len: 12, run: 192 },
+    CodeEntry.{ code: 0x005B, len: 12, run: 256 },
+    CodeEntry.{ code: 0x0033, len: 12, run: 320 },
+    CodeEntry.{ code: 0x0034, len: 12, run: 384 },
+    CodeEntry.{ code: 0x0035, len: 12, run: 448 },
+    CodeEntry.{ code: 0x006C, len: 13, run: 512 },
+    CodeEntry.{ code: 0x006D, len: 13, run: 576 },
+    CodeEntry.{ code: 0x004A, len: 13, run: 640 },
+    CodeEntry.{ code: 0x004B, len: 13, run: 704 },
+    CodeEntry.{ code: 0x004C, len: 13, run: 768 },
+    CodeEntry.{ code: 0x004D, len: 13, run: 832 },
+    CodeEntry.{ code: 0x0072, len: 13, run: 896 },
+    CodeEntry.{ code: 0x0073, len: 13, run: 960 },
+    CodeEntry.{ code: 0x0074, len: 13, run: 1024 },
+    CodeEntry.{ code: 0x0075, len: 13, run: 1088 },
+    CodeEntry.{ code: 0x0076, len: 13, run: 1152 },
+    CodeEntry.{ code: 0x0077, len: 13, run: 1216 },
+    CodeEntry.{ code: 0x0052, len: 13, run: 1280 },
+    CodeEntry.{ code: 0x0053, len: 13, run: 1344 },
+    CodeEntry.{ code: 0x0054, len: 13, run: 1408 },
+    CodeEntry.{ code: 0x0055, len: 13, run: 1472 },
+    CodeEntry.{ code: 0x005A, len: 13, run: 1536 },
+    CodeEntry.{ code: 0x005B, len: 13, run: 1600 },
+    CodeEntry.{ code: 0x0064, len: 13, run: 1664 },
+    CodeEntry.{ code: 0x0065, len: 13, run: 1728 },
+];
+
+pub static EXT_MAKEUP: [CodeEntry; 13] = [
+    CodeEntry.{ code: 0x0008, len: 11, run: 1792 },
+    CodeEntry.{ code: 0x000C, len: 11, run: 1856 },
+    CodeEntry.{ code: 0x000D, len: 11, run: 1920 },
+    CodeEntry.{ code: 0x0012, len: 12, run: 1984 },
+    CodeEntry.{ code: 0x0013, len: 12, run: 2048 },
+    CodeEntry.{ code: 0x0014, len: 12, run: 2112 },
+    CodeEntry.{ code: 0x0015, len: 12, run: 2176 },
+    CodeEntry.{ code: 0x0016, len: 12, run: 2240 },
+    CodeEntry.{ code: 0x0017, len: 12, run: 2304 },
+    CodeEntry.{ code: 0x001C, len: 12, run: 2368 },
+    CodeEntry.{ code: 0x001D, len: 12, run: 2432 },
+    CodeEntry.{ code: 0x001E, len: 12, run: 2496 },
+    CodeEntry.{ code: 0x001F, len: 12, run: 2560 },
+];
+
+pub const LUT_KIND_INVALID: u16 = 0;
+pub const LUT_KIND_EOL: u16 = 1;
+pub const LUT_KIND_TERM: u16 = 2;
+pub const LUT_KIND_MAKEUP: u16 = 3;
+
+pub static WHITE_L1: [u16; 512] = [
+    0x0000, 0x0000, 0x0000, 0x0000, 0x881D, 0x881D, 0x881E, 0x881E, 0x882D, 0x882D, 0x882E, 0x882E,
+    0x7816, 0x7816, 0x7816, 0x7816, 0x7817, 0x7817, 0x7817, 0x7817, 0x882F, 0x882F, 0x8830, 0x8830,
+    0x680D, 0x680D, 0x680D, 0x680D, 0x680D, 0x680D, 0x680D, 0x680D, 0x7814, 0x7814, 0x7814, 0x7814,
+    0x8821, 0x8821, 0x8822, 0x8822, 0x8823, 0x8823, 0x8824, 0x8824, 0x8825, 0x8825, 0x8826, 0x8826,
+    0x7813, 0x7813, 0x7813, 0x7813, 0x881F, 0x881F, 0x8820, 0x8820, 0x6801, 0x6801, 0x6801, 0x6801,
+    0x6801, 0x6801, 0x6801, 0x6801, 0x680C, 0x680C, 0x680C, 0x680C, 0x680C, 0x680C, 0x680C, 0x680C,
+    0x8835, 0x8835, 0x8836, 0x8836, 0x781A, 0x781A, 0x781A, 0x781A, 0x8827, 0x8827, 0x8828, 0x8828,
+    0x8829, 0x8829, 0x882A, 0x882A, 0x882B, 0x882B, 0x882C, 0x882C, 0x7815, 0x7815, 0x7815, 0x7815,
+    0x781C, 0x781C, 0x781C, 0x781C, 0x883D, 0x883D, 0x883E, 0x883E, 0x883F, 0x883F, 0x8800, 0x8800,
+    0x8C05, 0x8C05, 0x8C06, 0x8C06, 0x580A, 0x580A, 0x580A, 0x580A, 0x580A, 0x580A, 0x580A, 0x580A,
+    0x580A, 0x580A, 0x580A, 0x580A, 0x580A, 0x580A, 0x580A, 0x580A, 0x580B, 0x580B, 0x580B, 0x580B,
+    0x580B, 0x580B, 0x580B, 0x580B, 0x580B, 0x580B, 0x580B, 0x580B, 0x580B, 0x580B, 0x580B, 0x580B,
+    0x781B, 0x781B, 0x781B, 0x781B, 0x883B, 0x883B, 0x883C, 0x883C, 0x9C17, 0x9C18, 0x9C19, 0x9C1B,
+    0x7812, 0x7812, 0x7812, 0x7812, 0x7818, 0x7818, 0x7818, 0x7818, 0x8831, 0x8831, 0x8832, 0x8832,
+    0x8833, 0x8833, 0x8834, 0x8834, 0x7819, 0x7819, 0x7819, 0x7819, 0x8837, 0x8837, 0x8838, 0x8838,
+    0x8839, 0x8839, 0x883A, 0x883A, 0x6C03, 0x6C03, 0x6C03, 0x6C03, 0x6C03, 0x6C03, 0x6C03, 0x6C03,
+    0x6C1A, 0x6C1A, 0x6C1A, 0x6C1A, 0x6C1A, 0x6C1A, 0x6C1A, 0x6C1A, 0x8C07, 0x8C07, 0x8C08, 0x8C08,
+    0x9C0B, 0x9C0C, 0x8C0A, 0x8C0A, 0x8C09, 0x8C09, 0x9C0D, 0x9C0E, 0x9C0F, 0x9C10, 0x9C11, 0x9C12,
+    0x9C13, 0x9C14, 0x9C15, 0x9C16, 0x7C04, 0x7C04, 0x7C04, 0x7C04, 0x4802, 0x4802, 0x4802, 0x4802,
+    0x4802, 0x4802, 0x4802, 0x4802, 0x4802, 0x4802, 0x4802, 0x4802, 0x4802, 0x4802, 0x4802, 0x4802,
+    0x4802, 0x4802, 0x4802, 0x4802, 0x4802, 0x4802, 0x4802, 0x4802, 0x4802, 0x4802, 0x4802, 0x4802,
+    0x4802, 0x4802, 0x4802, 0x4802, 0x4803, 0x4803, 0x4803, 0x4803, 0x4803, 0x4803, 0x4803, 0x4803,
+    0x4803, 0x4803, 0x4803, 0x4803, 0x4803, 0x4803, 0x4803, 0x4803, 0x4803, 0x4803, 0x4803, 0x4803,
+    0x4803, 0x4803, 0x4803, 0x4803, 0x4803, 0x4803, 0x4803, 0x4803, 0x4803, 0x4803, 0x4803, 0x4803,
+    0x5C02, 0x5C02, 0x5C02, 0x5C02, 0x5C02, 0x5C02, 0x5C02, 0x5C02, 0x5C02, 0x5C02, 0x5C02, 0x5C02,
+    0x5C02, 0x5C02, 0x5C02, 0x5C02, 0x5808, 0x5808, 0x5808, 0x5808, 0x5808, 0x5808, 0x5808, 0x5808,
+    0x5808, 0x5808, 0x5808, 0x5808, 0x5808, 0x5808, 0x5808, 0x5808, 0x5809, 0x5809, 0x5809, 0x5809,
+    0x5809, 0x5809, 0x5809, 0x5809, 0x5809, 0x5809, 0x5809, 0x5809, 0x5809, 0x5809, 0x5809, 0x5809,
+    0x6810, 0x6810, 0x6810, 0x6810, 0x6810, 0x6810, 0x6810, 0x6810, 0x6811, 0x6811, 0x6811, 0x6811,
+    0x6811, 0x6811, 0x6811, 0x6811, 0x4804, 0x4804, 0x4804, 0x4804, 0x4804, 0x4804, 0x4804, 0x4804,
+    0x4804, 0x4804, 0x4804, 0x4804, 0x4804, 0x4804, 0x4804, 0x4804, 0x4804, 0x4804, 0x4804, 0x4804,
+    0x4804, 0x4804, 0x4804, 0x4804, 0x4804, 0x4804, 0x4804, 0x4804, 0x4804, 0x4804, 0x4804, 0x4804,
+    0x4805, 0x4805, 0x4805, 0x4805, 0x4805, 0x4805, 0x4805, 0x4805, 0x4805, 0x4805, 0x4805, 0x4805,
+    0x4805, 0x4805, 0x4805, 0x4805, 0x4805, 0x4805, 0x4805, 0x4805, 0x4805, 0x4805, 0x4805, 0x4805,
+    0x4805, 0x4805, 0x4805, 0x4805, 0x4805, 0x4805, 0x4805, 0x4805, 0x680E, 0x680E, 0x680E, 0x680E,
+    0x680E, 0x680E, 0x680E, 0x680E, 0x680F, 0x680F, 0x680F, 0x680F, 0x680F, 0x680F, 0x680F, 0x680F,
+    0x5C01, 0x5C01, 0x5C01, 0x5C01, 0x5C01, 0x5C01, 0x5C01, 0x5C01, 0x5C01, 0x5C01, 0x5C01, 0x5C01,
+    0x5C01, 0x5C01, 0x5C01, 0x5C01, 0x4806, 0x4806, 0x4806, 0x4806, 0x4806, 0x4806, 0x4806, 0x4806,
+    0x4806, 0x4806, 0x4806, 0x4806, 0x4806, 0x4806, 0x4806, 0x4806, 0x4806, 0x4806, 0x4806, 0x4806,
+    0x4806, 0x4806, 0x4806, 0x4806, 0x4806, 0x4806, 0x4806, 0x4806, 0x4806, 0x4806, 0x4806, 0x4806,
+    0x4807, 0x4807, 0x4807, 0x4807, 0x4807, 0x4807, 0x4807, 0x4807, 0x4807, 0x4807, 0x4807, 0x4807,
+    0x4807, 0x4807, 0x4807, 0x4807, 0x4807, 0x4807, 0x4807, 0x4807, 0x4807, 0x4807, 0x4807, 0x4807,
+    0x4807, 0x4807, 0x4807, 0x4807, 0x4807, 0x4807, 0x4807, 0x4807,
+];
+
+pub static WHITE_L2: [u16; 32] = [
+    0xB400, 0xB400, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000,
+    0x0000, 0x0000, 0x0000, 0x0000, 0xBC1C, 0xBC1C, 0xCC1F, 0xCC20, 0xCC21, 0xCC22, 0xCC23, 0xCC24,
+    0xBC1D, 0xBC1D, 0xBC1E, 0xBC1E, 0xCC25, 0xCC26, 0xCC27, 0xCC28,
+];
+
+pub static BLACK_L1: [u16; 256] = [
+    0x0000, 0x0000, 0x0000, 0x0000, 0x880D, 0x0000, 0x0000, 0x880E, 0x780A, 0x780A, 0x780B, 0x780B,
+    0x0000, 0x0000, 0x780C, 0x780C, 0x6809, 0x6809, 0x6809, 0x6809, 0x6808, 0x6808, 0x6808, 0x6808,
+    0x5807, 0x5807, 0x5807, 0x5807, 0x5807, 0x5807, 0x5807, 0x5807, 0x4806, 0x4806, 0x4806, 0x4806,
+    0x4806, 0x4806, 0x4806, 0x4806, 0x4806, 0x4806, 0x4806, 0x4806, 0x4806, 0x4806, 0x4806, 0x4806,
+    0x4805, 0x4805, 0x4805, 0x4805, 0x4805, 0x4805, 0x4805, 0x4805, 0x4805, 0x4805, 0x4805, 0x4805,
+    0x4805, 0x4805, 0x4805, 0x4805, 0x3801, 0x3801, 0x3801, 0x3801, 0x3801, 0x3801, 0x3801, 0x3801,
+    0x3801, 0x3801, 0x3801, 0x3801, 0x3801, 0x3801, 0x3801, 0x3801, 0x3801, 0x3801, 0x3801, 0x3801,
+    0x3801, 0x3801, 0x3801, 0x3801, 0x3801, 0x3801, 0x3801, 0x3801, 0x3801, 0x3801, 0x3801, 0x3801,
+    0x3804, 0x3804, 0x3804, 0x3804, 0x3804, 0x3804, 0x3804, 0x3804, 0x3804, 0x3804, 0x3804, 0x3804,
+    0x3804, 0x3804, 0x3804, 0x3804, 0x3804, 0x3804, 0x3804, 0x3804, 0x3804, 0x3804, 0x3804, 0x3804,
+    0x3804, 0x3804, 0x3804, 0x3804, 0x3804, 0x3804, 0x3804, 0x3804, 0x2803, 0x2803, 0x2803, 0x2803,
+    0x2803, 0x2803, 0x2803, 0x2803, 0x2803, 0x2803, 0x2803, 0x2803, 0x2803, 0x2803, 0x2803, 0x2803,
+    0x2803, 0x2803, 0x2803, 0x2803, 0x2803, 0x2803, 0x2803, 0x2803, 0x2803, 0x2803, 0x2803, 0x2803,
+    0x2803, 0x2803, 0x2803, 0x2803, 0x2803, 0x2803, 0x2803, 0x2803, 0x2803, 0x2803, 0x2803, 0x2803,
+    0x2803, 0x2803, 0x2803, 0x2803, 0x2803, 0x2803, 0x2803, 0x2803, 0x2803, 0x2803, 0x2803, 0x2803,
+    0x2803, 0x2803, 0x2803, 0x2803, 0x2803, 0x2803, 0x2803, 0x2803, 0x2803, 0x2803, 0x2803, 0x2803,
+    0x2802, 0x2802, 0x2802, 0x2802, 0x2802, 0x2802, 0x2802, 0x2802, 0x2802, 0x2802, 0x2802, 0x2802,
+    0x2802, 0x2802, 0x2802, 0x2802, 0x2802, 0x2802, 0x2802, 0x2802, 0x2802, 0x2802, 0x2802, 0x2802,
+    0x2802, 0x2802, 0x2802, 0x2802, 0x2802, 0x2802, 0x2802, 0x2802, 0x2802, 0x2802, 0x2802, 0x2802,
+    0x2802, 0x2802, 0x2802, 0x2802, 0x2802, 0x2802, 0x2802, 0x2802, 0x2802, 0x2802, 0x2802, 0x2802,
+    0x2802, 0x2802, 0x2802, 0x2802, 0x2802, 0x2802, 0x2802, 0x2802, 0x2802, 0x2802, 0x2802, 0x2802,
+    0x2802, 0x2802, 0x2802, 0x2802,
+];
+
+pub static BLACK_L2: [u16; 512] = [
+    0xB400, 0xB400, 0xB400, 0xB400, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000,
+    0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000,
+    0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0xBC1C, 0xBC1C, 0xBC1C, 0xBC1C,
+    0xCC1F, 0xCC1F, 0xCC20, 0xCC20, 0xCC21, 0xCC21, 0xCC22, 0xCC22, 0xCC23, 0xCC23, 0xCC24, 0xCC24,
+    0xBC1D, 0xBC1D, 0xBC1D, 0xBC1D, 0xBC1E, 0xBC1E, 0xBC1E, 0xBC1E, 0xCC25, 0xCC25, 0xCC26, 0xCC26,
+    0xCC27, 0xCC27, 0xCC28, 0xCC28, 0xA812, 0xA812, 0xA812, 0xA812, 0xA812, 0xA812, 0xA812, 0xA812,
+    0xC834, 0xC834, 0xDC0A, 0xDC0B, 0xDC0C, 0xDC0D, 0xC837, 0xC837, 0xC838, 0xC838, 0xDC14, 0xDC15,
+    0xDC16, 0xDC17, 0xC83B, 0xC83B, 0xC83C, 0xC83C, 0xDC18, 0xDC19, 0xB818, 0xB818, 0xB818, 0xB818,
+    0xB819, 0xB819, 0xB819, 0xB819, 0xDC1A, 0xDC1B, 0xCC05, 0xCC05, 0xCC06, 0xCC06, 0xCC07, 0xCC07,
+    0xDC08, 0xDC09, 0xC835, 0xC835, 0xC836, 0xC836, 0xDC0E, 0xDC0F, 0xDC10, 0xDC11, 0xDC12, 0xDC13,
+    0xAC01, 0xAC01, 0xAC01, 0xAC01, 0xAC01, 0xAC01, 0xAC01, 0xAC01, 0x880D, 0x880D, 0x880D, 0x880D,
+    0x880D, 0x880D, 0x880D, 0x880D, 0x880D, 0x880D, 0x880D, 0x880D, 0x880D, 0x880D, 0x880D, 0x880D,
+    0x880D, 0x880D, 0x880D, 0x880D, 0x880D, 0x880D, 0x880D, 0x880D, 0x880D, 0x880D, 0x880D, 0x880D,
+    0x880D, 0x880D, 0x880D, 0x880D, 0xB817, 0xB817, 0xB817, 0xB817, 0xC832, 0xC832, 0xC833, 0xC833,
+    0xC82C, 0xC82C, 0xC82D, 0xC82D, 0xC82E, 0xC82E, 0xC82F, 0xC82F, 0xC839, 0xC839, 0xC83A, 0xC83A,
+    0xC83D, 0xC83D, 0xCC04, 0xCC04, 0xA810, 0xA810, 0xA810, 0xA810, 0xA810, 0xA810, 0xA810, 0xA810,
+    0xA811, 0xA811, 0xA811, 0xA811, 0xA811, 0xA811, 0xA811, 0xA811, 0xC830, 0xC830, 0xC831, 0xC831,
+    0xC83E, 0xC83E, 0xC83F, 0xC83F, 0xC81E, 0xC81E, 0xC81F, 0xC81F, 0xC820, 0xC820, 0xC821, 0xC821,
+    0xC828, 0xC828, 0xC829, 0xC829, 0xB816, 0xB816, 0xB816, 0xB816, 0x880E, 0x880E, 0x880E, 0x880E,
+    0x880E, 0x880E, 0x880E, 0x880E, 0x880E, 0x880E, 0x880E, 0x880E, 0x880E, 0x880E, 0x880E, 0x880E,
+    0x880E, 0x880E, 0x880E, 0x880E, 0x880E, 0x880E, 0x880E, 0x880E, 0x880E, 0x880E, 0x880E, 0x880E,
+    0x880E, 0x880E, 0x880E, 0x880E, 0x780A, 0x780A, 0x780A, 0x780A, 0x780A, 0x780A, 0x780A, 0x780A,
+    0x780A, 0x780A, 0x780A, 0x780A, 0x780A, 0x780A, 0x780A, 0x780A, 0x780A, 0x780A, 0x780A, 0x780A,
+    0x780A, 0x780A, 0x780A, 0x780A, 0x780A, 0x780A, 0x780A, 0x780A, 0x780A, 0x780A, 0x780A, 0x780A,
+    0x780A, 0x780A, 0x780A, 0x780A, 0x780A, 0x780A, 0x780A, 0x780A, 0x780A, 0x780A, 0x780A, 0x780A,
+    0x780A, 0x780A, 0x780A, 0x780A, 0x780A, 0x780A, 0x780A, 0x780A, 0x780A, 0x780A, 0x780A, 0x780A,
+    0x780A, 0x780A, 0x780A, 0x780A, 0x780A, 0x780A, 0x780A, 0x780A, 0x780B, 0x780B, 0x780B, 0x780B,
+    0x780B, 0x780B, 0x780B, 0x780B, 0x780B, 0x780B, 0x780B, 0x780B, 0x780B, 0x780B, 0x780B, 0x780B,
+    0x780B, 0x780B, 0x780B, 0x780B, 0x780B, 0x780B, 0x780B, 0x780B, 0x780B, 0x780B, 0x780B, 0x780B,
+    0x780B, 0x780B, 0x780B, 0x780B, 0x780B, 0x780B, 0x780B, 0x780B, 0x780B, 0x780B, 0x780B, 0x780B,
+    0x780B, 0x780B, 0x780B, 0x780B, 0x780B, 0x780B, 0x780B, 0x780B, 0x780B, 0x780B, 0x780B, 0x780B,
+    0x780B, 0x780B, 0x780B, 0x780B, 0x780B, 0x780B, 0x780B, 0x780B, 0x780B, 0x780B, 0x780B, 0x780B,
+    0x980F, 0x980F, 0x980F, 0x980F, 0x980F, 0x980F, 0x980F, 0x980F, 0x980F, 0x980F, 0x980F, 0x980F,
+    0x980F, 0x980F, 0x980F, 0x980F, 0xCC02, 0xCC02, 0xCC03, 0xCC03, 0xC81A, 0xC81A, 0xC81B, 0xC81B,
+    0xC81C, 0xC81C, 0xC81D, 0xC81D, 0xB813, 0xB813, 0xB813, 0xB813, 0xB814, 0xB814, 0xB814, 0xB814,
+    0xC822, 0xC822, 0xC823, 0xC823, 0xC824, 0xC824, 0xC825, 0xC825, 0xC826, 0xC826, 0xC827, 0xC827,
+    0xB815, 0xB815, 0xB815, 0xB815, 0xC82A, 0xC82A, 0xC82B, 0xC82B, 0xA800, 0xA800, 0xA800, 0xA800,
+    0xA800, 0xA800, 0xA800, 0xA800, 0x780C, 0x780C, 0x780C, 0x780C, 0x780C, 0x780C, 0x780C, 0x780C,
+    0x780C, 0x780C, 0x780C, 0x780C, 0x780C, 0x780C, 0x780C, 0x780C, 0x780C, 0x780C, 0x780C, 0x780C,
+    0x780C, 0x780C, 0x780C, 0x780C, 0x780C, 0x780C, 0x780C, 0x780C, 0x780C, 0x780C, 0x780C, 0x780C,
+    0x780C, 0x780C, 0x780C, 0x780C, 0x780C, 0x780C, 0x780C, 0x780C, 0x780C, 0x780C, 0x780C, 0x780C,
+    0x780C, 0x780C, 0x780C, 0x780C, 0x780C, 0x780C, 0x780C, 0x780C, 0x780C, 0x780C, 0x780C, 0x780C,
+    0x780C, 0x780C, 0x780C, 0x780C, 0x780C, 0x780C, 0x780C, 0x780C,
+];
+
+pub static MODE_2D_LUT: [u8; 128] = [
+    0x60, 0x60, 0x79, 0x78, 0x67, 0x67, 0x66, 0x66, 0x41, 0x41, 0x41, 0x41, 0x41, 0x41, 0x41, 0x41,
+    0x32, 0x32, 0x32, 0x32, 0x32, 0x32, 0x32, 0x32, 0x32, 0x32, 0x32, 0x32, 0x32, 0x32, 0x32, 0x32,
+    0x35, 0x35, 0x35, 0x35, 0x35, 0x35, 0x35, 0x35, 0x35, 0x35, 0x35, 0x35, 0x35, 0x35, 0x35, 0x35,
+    0x34, 0x34, 0x34, 0x34, 0x34, 0x34, 0x34, 0x34, 0x34, 0x34, 0x34, 0x34, 0x34, 0x34, 0x34, 0x34,
+    0x13, 0x13, 0x13, 0x13, 0x13, 0x13, 0x13, 0x13, 0x13, 0x13, 0x13, 0x13, 0x13, 0x13, 0x13, 0x13,
+    0x13, 0x13, 0x13, 0x13, 0x13, 0x13, 0x13, 0x13, 0x13, 0x13, 0x13, 0x13, 0x13, 0x13, 0x13, 0x13,
+    0x13, 0x13, 0x13, 0x13, 0x13, 0x13, 0x13, 0x13, 0x13, 0x13, 0x13, 0x13, 0x13, 0x13, 0x13, 0x13,
+    0x13, 0x13, 0x13, 0x13, 0x13, 0x13, 0x13, 0x13, 0x13, 0x13, 0x13, 0x13, 0x13, 0x13, 0x13, 0x13,
+];
+
+const VALUE_EMPTY: i16 = -1;
+const VALUE_EOL_PREFIX: i16 = -2;
+
+struct HuffTrie {
+    left: vec.Vec<i16>,
+    right: vec.Vec<i16>,
+    value: vec.Vec<i16>,
+    fast_val: vec.Vec<i16>,
+    fast_len: vec.Vec<u8>,
+}
+
+impl HuffTrie {
+    fn new() -> HuffTrie {
+        let mut left = vec.Vec::<i16>.new();
+        let mut right = vec.Vec::<i16>.new();
+        let mut value = vec.Vec::<i16>.new();
+        let fast_val = vec.Vec::<i16>.new();
+        let fast_len = vec.Vec::<u8>.new();
+        left.push(-1);
+        right.push(-1);
+        value.push(VALUE_EMPTY);
+        return HuffTrie.{ left: left, right: right, value: value, fast_val: fast_val, fast_len: fast_len };
+    }
+
+    fn alloc_node(&mut self) -> i16 {
+        let id = self.value.len() as% i16;
+        self.left.push(-1);
+        self.right.push(-1);
+        self.value.push(VALUE_EMPTY);
+        return id;
+    }
+
+    fn insert(&mut self, code: u16, len: u8, val: i16) -> bool {
+        let mut node: usize = 0;
+        let n = len as usize;
+        for i in 0..n {
+            if self.value[node] != VALUE_EMPTY {
+                return false;
+            }
+            let shift = (n - 1 - i) as% u16;
+            let bit = (code >> shift) & 1;
+            if bit == 0 {
+                if self.left[node] < 0 {
+                    let child = self.alloc_node();
+                    self.left[node] = child;
+                }
+                node = self.left[node] as% usize;
+            } else {
+                if self.right[node] < 0 {
+                    let child = self.alloc_node();
+                    self.right[node] = child;
+                }
+                node = self.right[node] as% usize;
+            }
+        }
+        if self.value[node] != VALUE_EMPTY || self.left[node] >= 0 || self.right[node] >= 0 {
+            return false;
+        }
+        self.value[node] = val;
+        return true;
+    }
+}
+
+fn build_trie_checked(
+    term: &[CodeEntry],
+    makeup: &[CodeEntry],
+    ext: &[CodeEntry],
+) -> (HuffTrie, bool) {
+    let mut trie = HuffTrie.new();
+    let mut ok = true;
+    for e in term {
+        if !trie.insert(e.code, e.len, e.run as% i16) {
+            ok = false;
+        }
+    }
+    for e in makeup {
+        if !trie.insert(e.code, e.len, e.run as% i16) {
+            ok = false;
+        }
+    }
+    for e in ext {
+        if !trie.insert(e.code, e.len, e.run as% i16) {
+            ok = false;
+        }
+    }
+    // 11-zero EOL prefix (00000000000) must also be prefix-free against all codes.
+    if !trie.insert(0, 11, VALUE_EOL_PREFIX) {
+        ok = false;
+    }
+    // Build 9-bit fast peek table (512 entries) for codes of length 1..=9.
+    for prefix in 0..512usize {
+        let mut node: usize = 0;
+        let mut found_val: i16 = 0;
+        let mut found_len: u8 = 0;
+        for step in 0..9usize {
+            let bit = (prefix >> (8 - step)) & 1;
+            let next = if bit == 0 then trie.left[node] else trie.right[node];
+            if next < 0 {
+                break;
+            }
+            node = next as% usize;
+            let val = trie.value[node];
+            if val >= 0 {
+                found_val = val;
+                found_len = (step + 1) as% u8;
+                break;
+            }
+        }
+        trie.fast_val.push(found_val);
+        trie.fast_len.push(found_len);
+    }
+    return (trie, ok);
+}
+
+fn build_white_trie() -> HuffTrie {
+    let (trie, _) = build_trie_checked(&WHITE_TERM, &WHITE_MAKEUP, &EXT_MAKEUP);
+    return trie;
+}
+
+fn build_black_trie() -> HuffTrie {
+    let (trie, _) = build_trie_checked(&BLACK_TERM, &BLACK_MAKEUP, &EXT_MAKEUP);
+    return trie;
+}
+
+pub fn white_term_code(run: u16) -> CodeEntry
+    requires(run < 64) {
+    return WHITE_TERM[run as usize];
+}
+
+pub fn black_term_code(run: u16) -> CodeEntry
+    requires(run < 64) {
+    return BLACK_TERM[run as usize];
+}
+
+pub fn ext_makeup_code(run: u16) -> CodeEntry
+    requires(run >= 1792) {
+    let idx = ((run - 1792) / 64) as usize;
+    if idx < EXT_MAKEUP.len() {
+        return EXT_MAKEUP[idx];
+    }
+    return EXT_MAKEUP[EXT_MAKEUP.len() - 1];
+}
+
+pub fn white_makeup_code(run: u16) -> CodeEntry
+    requires(run >= 64) {
+    if run >= 1792 {
+        return ext_makeup_code(run);
+    }
+    let idx = ((run / 64) - 1) as usize;
+    return WHITE_MAKEUP[idx];
+}
+
+pub fn black_makeup_code(run: u16) -> CodeEntry
+    requires(run >= 64) {
+    if run >= 1792 {
+        return ext_makeup_code(run);
+    }
+    let idx = ((run / 64) - 1) as usize;
+    return BLACK_MAKEUP[idx];
+}
+
+test fn huffman_tables_prefix_free_and_canonical() {
+    let (_wt, w_ok) = build_trie_checked(&WHITE_TERM, &WHITE_MAKEUP, &EXT_MAKEUP);
+    debug.assert(w_ok, "white Huffman table + EOL prefix must be strictly prefix-free");
+
+    let (_bt, b_ok) = build_trie_checked(&BLACK_TERM, &BLACK_MAKEUP, &EXT_MAKEUP);
+    debug.assert(b_ok, "black Huffman table + EOL prefix must be strictly prefix-free");
+
+    // Spot-check ITU-T T.4 canonical code entries.
+    let w0 = white_term_code(0);
+    debug.assert(w0.code == 0x35 && w0.len == 8, "white 0");
+    let w2 = white_term_code(2);
+    debug.assert(w2.code == 0x07 && w2.len == 4, "white 2");
+    let w64 = white_makeup_code(64);
+    debug.assert(w64.code == 0x1B && w64.len == 5, "white 64");
+
+    let b0 = black_term_code(0);
+    debug.assert(b0.code == 0x37 && b0.len == 10, "black 0");
+    let b2 = black_term_code(2);
+    debug.assert(b2.code == 0x03 && b2.len == 2, "black 2");
+    let b3 = black_term_code(3);
+    debug.assert(b3.code == 0x02 && b3.len == 2, "black 3");
+    let b64 = black_makeup_code(64);
+    debug.assert(b64.code == 0x0F && b64.len == 10, "black 64");
+
+    let e1792 = white_makeup_code(1792);
+    debug.assert(e1792.code == 0x08 && e1792.len == 11, "ext 1792");
+    let e2560 = black_makeup_code(2560);
+    debug.assert(e2560.code == 0x1F && e2560.len == 12, "ext 2560");
+}
+
+fn check_fast_table(trie: &HuffTrie) {
+    debug.assert(trie.fast_val.len() == 512, "fast_val length must be 512");
+    debug.assert(trie.fast_len.len() == 512, "fast_len length must be 512");
+    for prefix in 0..512usize {
+        let mut node: usize = 0;
+        let mut exp_val: i16 = 0;
+        let mut exp_len: u8 = 0;
+        for step in 0..9usize {
+            let bit = (prefix >> (8 - step)) & 1;
+            let next = if bit == 0 then trie.left[node] else trie.right[node];
+            if next < 0 {
+                break;
+            }
+            node = next as% usize;
+            let val = trie.value[node];
+            if val >= 0 {
+                exp_val = val;
+                exp_len = (step + 1) as% u8;
+                break;
+            }
+        }
+        debug.assert(trie.fast_len[prefix] == exp_len, "fast_len mismatch");
+        if exp_len != 0 {
+            debug.assert(trie.fast_val[prefix] == exp_val, "fast_val mismatch");
+        }
+    }
+}
+
+test fn fast_peek_tables_match_tries() {
+    let wt = build_white_trie();
+    let bt = build_black_trie();
+    check_fast_table(&wt);
+    check_fast_table(&bt);
+    // Spot check white 2 (0111, len 4 -> prefixes 0111_00000..0111_11111 = 0x0E0..0x0FF)
+    debug.assert(wt.fast_len[0x0E0] == 4 && wt.fast_val[0x0E0] == 2, "white 2 fast peek");
+    // Spot check black 2 (11, len 2 -> prefixes 11_0000000.. = 0x180..0x1FF)
+    debug.assert(bt.fast_len[0x180] == 2 && bt.fast_val[0x180] == 2, "black 2 fast peek");
+    // Spot check black 0 (0000110111, len 10 -> prefix 000011011 = 0x01B must fall back)
+    debug.assert(bt.fast_len[0x01B] == 0, "black 0 (10-bit) falls back");
+    // Spot check EOL prefix (000000000 -> 0x000 must fall back)
+    debug.assert(wt.fast_len[0] == 0 && bt.fast_len[0] == 0, "EOL prefix falls back");
+}
+
+fn verify_trie_match_packed(trie: &HuffTrie, prefix_bits: usize, prefix_val: usize, packed: u16) {
+    let clen = (packed >> 12) as usize;
+    let kind = (packed >> 10) & 3;
+    let val = packed & 0x03FF;
+    let mut node: usize = 0;
+    let mut matched = false;
+    for step in 0..prefix_bits {
+        let bit = (prefix_val >> (prefix_bits - 1 - step)) & 1;
+        let next = if bit == 0 then trie.left[node] else trie.right[node];
+        if next < 0 {
+            debug.assert(packed == 0, "invalid trie path must be invalid LUT entry");
+            matched = true;
+            break;
+        }
+        node = next as% usize;
+        let tv = trie.value[node];
+        if tv == VALUE_EOL_PREFIX {
+            debug.assert(kind == LUT_KIND_EOL && clen == step + 1, "EOL LUT entry matches trie");
+            matched = true;
+            break;
+        }
+        if tv >= 0 {
+            let tv_u = tv as% u16;
+            if tv_u < 64 {
+                debug.assert(kind == LUT_KIND_TERM && val == tv_u && clen == step + 1, "term LUT entry matches trie");
+            } else {
+                debug.assert(kind == LUT_KIND_MAKEUP && (val << 6) == tv_u && clen == step + 1, "makeup LUT entry matches trie");
+            }
+            matched = true;
+            break;
+        }
+    }
+    debug.assert(matched, "prefix length must resolve or reject in trie");
+}
+
+test fn static_luts_match_canonical_tables() {
+    let wt = build_white_trie();
+    let bt = build_black_trie();
+
+    for p9 in 4..512usize {
+        verify_trie_match_packed(&wt, 9, p9, WHITE_L1[p9]);
+    }
+    for p5 in 0..32usize {
+        verify_trie_match_packed(&wt, 12, p5, WHITE_L2[p5]);
+    }
+    for p8 in 16..256usize {
+        verify_trie_match_packed(&bt, 8, p8, BLACK_L1[p8]);
+    }
+    for p9 in 0..512usize {
+        verify_trie_match_packed(&bt, 13, p9, BLACK_L2[p9]);
+    }
+    // Check MODE_2D_LUT against all 128 prefixes
+    for p7 in 0..128usize {
+        let e = MODE_2D_LUT[p7];
+        let clen = (e >> 4) as usize;
+        let cid = e & 0x0F;
+        if p7 >= 64 {
+            debug.assert(clen == 1 && cid == 3, "V(0)");
+        } else if p7 >= 48 {
+            debug.assert(clen == 3 && cid == 4, "V(+1)");
+        } else if p7 >= 32 {
+            debug.assert(clen == 3 && cid == 5, "V(-1)");
+        } else if p7 >= 16 {
+            debug.assert(clen == 3 && cid == 2, "Horiz");
+        } else if p7 >= 8 {
+            debug.assert(clen == 4 && cid == 1, "Pass");
+        } else if p7 >= 6 {
+            debug.assert(clen == 6 && cid == 6, "V(+2)");
+        } else if p7 >= 4 {
+            debug.assert(clen == 6 && cid == 7, "V(-2)");
+        } else if p7 == 3 {
+            debug.assert(clen == 7 && cid == 8, "V(+3)");
+        } else if p7 == 2 {
+            debug.assert(clen == 7 && cid == 9, "V(-3)");
+        } else {
+            debug.assert(clen == 6 && cid == 0, "EOL prefix");
+        }
+    }
+}

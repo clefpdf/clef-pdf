@@ -1,0 +1,807 @@
+// PDF 1.7 (§12.8) Digital signature dictionary inspection & ByteRange SHA-256 verification.
+// Pure module: ZERO OS/IO syscalls.
+
+import chars;
+import cos.doc;
+import cos.lexer;
+import cos.types;
+import cos.writer;
+import crypto.sha256;
+import doc.ops;
+import error;
+import std.debug;
+import std.idx;
+import std.map;
+import std.mem;
+import std.string;
+import std.vec;
+
+pub struct PdfSignatureInfo {
+    pub field_name: string.String,
+    pub signer_name: string.String,
+    pub reason: string.String,
+    pub location: string.String,
+    pub signing_time: string.String,
+    pub sub_filter: string.String,
+    pub byte_range: [u64; 4],
+    pub byte_range_valid: bool,
+    pub covers_whole_doc: bool,
+    pub contents_len: usize,
+    pub sha256_hex: string.String,
+}
+
+fn join_field_name(prefix: &str, local: &str) -> string.String {
+    if prefix.len() == 0 {
+        return string.String.from_str(local);
+    }
+    if local.len() == 0 {
+        return string.String.from_str(prefix);
+    }
+    return f"{prefix}.{local}";
+}
+
+fn read_name_or_text_field(
+    d: &mut doc.PdfDocument,
+    dict_id: idx.Id<types.ObjSlot>,
+    key: &str,
+) -> Result<string.String, error.PdfError> {
+    match d.store.dict_get(dict_id, key) {
+        Option.Some(raw_id) => {
+            let resolved = d.resolve_obj_id(raw_id)?;
+            match d.store.get(resolved) {
+                types.CosObj.Name(nm) => {
+                    return Result.Ok(string.String.from_str(nm.as_str()));
+                }
+                types.CosObj.Str(bytes) => {
+                    return Result.Ok(ops.decode_pdf_text_string(bytes.as_slice()));
+                }
+                _ => {}
+            }
+        }
+        Option.None => {}
+    }
+    return Result.Ok(string.String.new());
+}
+
+fn read_byte_range(
+    d: &mut doc.PdfDocument,
+    v_id: idx.Id<types.ObjSlot>,
+) -> Result<Option<[u64; 4]>, error.PdfError> {
+    let Option.Some(br_raw) = d.store.dict_get(v_id, "ByteRange") else {
+        return Result.Ok(Option.None);
+    };
+    let br_id = d.resolve_obj_id(br_raw)?;
+    let mut elems = vec.Vec::<idx.Id<types.ObjSlot>>.new();
+    match d.store.get(br_id) {
+        types.CosObj.Array(arr) => {
+            elems.extend_from_slice(arr.as_slice());
+        }
+        _ => { return Result.Ok(Option.None); }
+    }
+    if elems.len() < 4 {
+        return Result.Ok(Option.None);
+    }
+    let mut vals: [u64; 4] = [0; 4];
+    for i in 0..4usize {
+        let eid = d.resolve_obj_id(elems[i])?;
+        match d.store.get(eid) {
+            types.CosObj.Int(n) => {
+                if *n < 0 {
+                    return Result.Ok(Option.None);
+                }
+                vals[i] = *n as% u64;
+            }
+            _ => { return Result.Ok(Option.None); }
+        }
+    }
+    return Result.Ok(Option.Some(vals));
+}
+
+fn digest_to_hex_lower(digest: &[u8; 32]) -> string.String {
+    let mut buf = vec.Vec::<u8>.with_capacity(64);
+    for i in 0..32usize {
+        let b = digest[i];
+        let hi = b >> 4;
+        let lo = b & 0x0F;
+        buf.push(if hi < 10 then (chars.ZERO + hi) else (chars.LOWER_A + (hi - 10)));
+        buf.push(if lo < 10 then (chars.ZERO + lo) else (chars.LOWER_A + (lo - 10)));
+    }
+    return match string.String.from_utf8(buf) {
+        Result.Ok(s) => s,
+        Result.Err(_) => string.String.new(),
+    };
+}
+
+fn parse_sig_value_dict(
+    d: &mut doc.PdfDocument,
+    field_name: &str,
+    v_id: idx.Id<types.ObjSlot>,
+) -> Result<Option<PdfSignatureInfo>, error.PdfError> {
+    if !d.store.is_dict(v_id) {
+        return Result.Ok(Option.None);
+    }
+
+    let has_br = d.store.dict_get(v_id, "ByteRange").is_some();
+    let mut is_type_sig = false;
+    match d.store.dict_get(v_id, "Type") {
+        Option.Some(t_raw) => {
+            let t_id = d.resolve_obj_id(t_raw)?;
+            match d.store.get(t_id) {
+                types.CosObj.Name(nm) => {
+                    is_type_sig = nm.as_str().eq("Sig");
+                }
+                _ => {}
+            }
+        }
+        Option.None => {}
+    }
+    if !has_br && !is_type_sig {
+        return Result.Ok(Option.None);
+    }
+
+    let signer_name = ops.read_text_field(d, v_id, "Name")?;
+    let reason = ops.read_text_field(d, v_id, "Reason")?;
+    let location = ops.read_text_field(d, v_id, "Location")?;
+    let signing_time = ops.read_text_field(d, v_id, "M")?;
+    let sub_filter = read_name_or_text_field(d, v_id, "SubFilter")?;
+
+    let mut contents_len: usize = 0;
+    match d.store.dict_get(v_id, "Contents") {
+        Option.Some(c_raw) => {
+            let c_id = d.resolve_obj_id(c_raw)?;
+            match d.store.get(c_id) {
+                types.CosObj.Str(bs) => { contents_len = bs.len(); }
+                _ => {}
+            }
+        }
+        Option.None => {}
+    }
+
+    let mut byte_range: [u64; 4] = [0; 4];
+    let mut has_br_vals = false;
+    match read_byte_range(d, v_id)? {
+        Option.Some(br) => {
+            byte_range = br;
+            has_br_vals = true;
+        }
+        Option.None => {}
+    }
+
+    let pdf_bytes = d.src_bytes();
+    let doc_len = pdf_bytes.len() as u64;
+    let off1 = byte_range[0];
+    let len1 = byte_range[1];
+    let off2 = byte_range[2];
+    let len2 = byte_range[3];
+    let byte_range_valid = has_br_vals
+        && len1 > 0
+        && len2 > 0
+        && off1 <= off2
+        && len1 <= (off2 - off1)
+        && off2 <= doc_len
+        && len2 <= (doc_len - off2);
+    let covers_whole_doc = byte_range_valid && off1 == 0 && (off2 + len2) == doc_len;
+
+    let mut sha256_hex = string.String.new();
+    if byte_range_valid {
+        let s1 = off1 as usize;
+        let e1 = (off1 + len1) as usize;
+        let s2 = off2 as usize;
+        let e2 = (off2 + len2) as usize;
+        let mut hasher = sha256.Sha256.new();
+        hasher.update(&pdf_bytes[s1..e1]);
+        hasher.update(&pdf_bytes[s2..e2]);
+        let digest = hasher.finalize();
+        sha256_hex = digest_to_hex_lower(&digest);
+    }
+
+    return Result.Ok(
+        Option.Some(
+            PdfSignatureInfo.{
+                field_name: string.String.from_str(field_name),
+                signer_name: signer_name,
+                reason: reason,
+                location: location,
+                signing_time: signing_time,
+                sub_filter: sub_filter,
+                byte_range: byte_range,
+                byte_range_valid: byte_range_valid,
+                covers_whole_doc: covers_whole_doc,
+                contents_len: contents_len,
+                sha256_hex: sha256_hex,
+            },
+        ),
+    );
+}
+
+fn try_collect_sig_from_dict(
+    d: &mut doc.PdfDocument,
+    dict_id: idx.Id<types.ObjSlot>,
+    field_obj_num: Option<u32>,
+    field_name: &str,
+    ft_name: &str,
+    seen_fields: &mut map.HashMap<u32, bool>,
+    seen_vs: &mut map.HashMap<u32, bool>,
+    out: &mut vec.Vec<PdfSignatureInfo>,
+) -> Result<(), error.PdfError> {
+    match field_obj_num {
+        Option.Some(fnum) => {
+            if seen_fields.contains_key(&fnum) {
+                return Result.Ok(());
+            }
+            let _ = seen_fields.insert(fnum, true);
+        }
+        Option.None => {}
+    }
+
+    if !ft_name.eq("Sig") {
+        return Result.Ok(());
+    }
+
+    let Option.Some(v_raw) = d.store.dict_get(dict_id, "V") else {
+        return Result.Ok(());
+    };
+
+    let mut v_obj_num: Option<u32> = Option.None;
+    match d.store.get(v_raw) {
+        types.CosObj.Ref(vr) => {
+            if seen_vs.contains_key(&vr.num) {
+                return Result.Ok(());
+            }
+            v_obj_num = Option.Some(vr.num);
+        }
+        _ => {}
+    }
+
+    let v_id = d.resolve_obj_id(v_raw)?;
+    match parse_sig_value_dict(d, field_name, v_id)? {
+        Option.Some(info) => {
+            match v_obj_num {
+                Option.Some(vn) => {
+                    let _ = seen_vs.insert(vn, true);
+                }
+                Option.None => {}
+            }
+            out.push(info);
+        }
+        Option.None => {}
+    }
+    return Result.Ok(());
+}
+
+rec fn walk_acroform_field(
+    d: &mut doc.PdfDocument,
+    raw_id: idx.Id<types.ObjSlot>,
+    prefix: &str,
+    inh_ft: &str,
+    visited_nodes: &mut map.HashMap<u32, bool>,
+    seen_fields: &mut map.HashMap<u32, bool>,
+    seen_vs: &mut map.HashMap<u32, bool>,
+    out: &mut vec.Vec<PdfSignatureInfo>,
+    depth: u32,
+) -> Result<(), error.PdfError> {
+    if depth > 128 {
+        return Result.Err(error.PdfError.RecursionLimit);
+    }
+
+    let mut self_obj_num: Option<u32> = Option.None;
+    match d.store.get(raw_id) {
+        types.CosObj.Ref(r) => {
+            if visited_nodes.contains_key(&r.num) {
+                return Result.Ok(());
+            }
+            let _ = visited_nodes.insert(r.num, true);
+            self_obj_num = Option.Some(r.num);
+        }
+        _ => {}
+    }
+
+    let node_id = d.resolve_obj_id(raw_id)?;
+    if !d.store.is_dict(node_id) {
+        return Result.Ok(());
+    }
+
+    let local_t = ops.read_text_field(d, node_id, "T")?;
+    let qual_name = join_field_name(prefix, local_t.as_str());
+
+    let mut cur_ft = string.String.from_str(inh_ft);
+    let ft_val = read_name_or_text_field(d, node_id, "FT")?;
+    if !ft_val.is_empty() {
+        cur_ft = ft_val;
+    }
+
+    try_collect_sig_from_dict(
+        d,
+        node_id,
+        self_obj_num,
+        qual_name.as_str(),
+        cur_ft.as_str(),
+        seen_fields,
+        seen_vs,
+        out,
+    )?;
+
+    let mut kid_ids = vec.Vec::<idx.Id<types.ObjSlot>>.new();
+    match d.store.dict_get(node_id, "Kids") {
+        Option.Some(kids_raw) => {
+            let kids_id = d.resolve_obj_id(kids_raw)?;
+            match d.store.get(kids_id) {
+                types.CosObj.Array(arr) => {
+                    kid_ids.extend_from_slice(arr.as_slice());
+                }
+                _ => {}
+            }
+        }
+        Option.None => {}
+    }
+
+    for kid_id in &kid_ids {
+        walk_acroform_field(
+            d,
+            *kid_id,
+            qual_name.as_str(),
+            cur_ft.as_str(),
+            visited_nodes,
+            seen_fields,
+            seen_vs,
+            out,
+            depth + 1,
+        )?;
+    }
+
+    return Result.Ok(());
+}
+
+rec fn resolve_parent_ft_and_name(
+    d: &mut doc.PdfDocument,
+    dict_id: idx.Id<types.ObjSlot>,
+    depth: u32,
+) -> Result<(string.String, string.String), error.PdfError> {
+    if depth > 16 {
+        return Result.Ok((string.String.new(), string.String.new()));
+    }
+    let local_t = ops.read_text_field(d, dict_id, "T")?;
+    let local_ft = read_name_or_text_field(d, dict_id, "FT")?;
+
+    let mut parent_ft = string.String.new();
+    let mut parent_name = string.String.new();
+    match d.store.dict_get(dict_id, "Parent") {
+        Option.Some(p_raw) => {
+            let p_id = d.resolve_obj_id(p_raw)?;
+            let (p_ft, p_nm) = resolve_parent_ft_and_name(d, p_id, depth + 1)?;
+            parent_ft = p_ft;
+            parent_name = p_nm;
+        }
+        Option.None => {}
+    }
+
+    let eff_ft = if !local_ft.is_empty() then local_ft else parent_ft;
+    let eff_name = join_field_name(parent_name.as_str(), local_t.as_str());
+    return Result.Ok((eff_ft, eff_name));
+}
+
+fn can_skip_uncached_sig_annot(d: &doc.PdfDocument, rnum: u32) -> bool {
+    let Option.Some(offset) = d.uncompressed_offset_if_uncached(rnum) else {
+        return false;
+    };
+    let src = d.src_bytes();
+    let mut lex = lexer.at(src, offset);
+    let Option.Some(n) = lex.scan_uint() else {
+        return false;
+    };
+    if n != (rnum as u64) {
+        return false;
+    }
+    let Option.Some(g) = lex.scan_uint() else {
+        return false;
+    };
+    if (g as? u16).is_none() {
+        return false;
+    }
+    if !lex.read_word_bytes().eq(mem.str_bytes("obj")) {
+        return false;
+    }
+    lex.skip_ws_and_comments();
+    let n = src.len();
+    if lex.pos + 2 > n || src[lex.pos] != chars.LT || src[lex.pos + 1] != chars.LT {
+        return false;
+    }
+    lex.pos = lex.pos + 2;
+
+    let mut is_link = false;
+    loop {
+        lex.skip_ws_and_comments();
+        if lex.pos + 1 < n && src[lex.pos] == chars.GT && src[lex.pos + 1] == chars.GT {
+            lex.pos = lex.pos + 2;
+            break;
+        }
+        let Option.Some(kb) = lex.read_name_raw() else {
+            return false;
+        };
+        let key_end = lex.pos;
+        let key_start = key_end - kb.len();
+        let key_sl = &src[key_start..key_end];
+        if key_sl.eq(mem.str_bytes("Subtype")) {
+            let Option.Some(sb) = lex.read_name_raw() else {
+                return false;
+            };
+            let sub_end = lex.pos;
+            let sub_start = sub_end - sb.len();
+            if (&src[sub_start..sub_end]).eq(mem.str_bytes("Link")) {
+                is_link = true;
+            } else {
+                return false;
+            }
+        } else if key_sl.eq(mem.str_bytes("FT"))
+            || key_sl.eq(mem.str_bytes("V"))
+            || key_sl.eq(mem.str_bytes("Parent"))
+            || key_sl.eq(mem.str_bytes("Kids")) {
+            return false;
+        } else {
+            if !lex.skip_value(0) {
+                return false;
+            }
+        }
+    }
+
+    if !lex.read_word_bytes().eq(mem.str_bytes("endobj")) {
+        return false;
+    }
+    return is_link;
+}
+
+fn inspect_sig_annot_id(
+    d: &mut doc.PdfDocument,
+    annot_id: idx.Id<types.ObjSlot>,
+    fnum: Option<u32>,
+    seen_fields: &mut map.HashMap<u32, bool>,
+    seen_vs: &mut map.HashMap<u32, bool>,
+    out: &mut vec.Vec<PdfSignatureInfo>,
+) -> Result<(), error.PdfError> {
+    let mut is_dict = false;
+    let mut can_skip_cached = false;
+    match d.store.get(annot_id) {
+        types.CosObj.Dict(es) => {
+            is_dict = true;
+            let es_sl = es.as_slice();
+            let is_widget = match types.entries_get(es_sl, "Subtype") {
+                Option.Some(sid) => match d.store.get(sid) {
+                    types.CosObj.Name(sn) => sn.as_str().eq("Widget"),
+                    _ => false,
+                },
+                Option.None => false,
+            };
+            if !is_widget
+                && types.entries_get(es_sl, "FT").is_none()
+                && types.entries_get(es_sl, "V").is_none()
+                && types.entries_get(es_sl, "Parent").is_none() {
+                can_skip_cached = true;
+            }
+        }
+        _ => {}
+    }
+    if !is_dict || can_skip_cached {
+        return Result.Ok(());
+    }
+    let (eff_ft, eff_name) = resolve_parent_ft_and_name(d, annot_id, 0)?;
+    try_collect_sig_from_dict(
+        d,
+        annot_id,
+        fnum,
+        eff_name.as_str(),
+        eff_ft.as_str(),
+        seen_fields,
+        seen_vs,
+        out,
+    )?;
+    return Result.Ok(());
+}
+
+pub fn read_signatures_from_doc(
+    d: &mut doc.PdfDocument,
+) -> Result<vec.Vec<PdfSignatureInfo>, error.PdfError> {
+    let mut out = vec.Vec::<PdfSignatureInfo>.new();
+    let mut visited_nodes = map.HashMap::<u32, bool>.new();
+    let mut seen_fields = map.HashMap::<u32, bool>.new();
+    let mut seen_vs = map.HashMap::<u32, bool>.new();
+
+    let Option.Some(root_ref) = d.trailer_ref("Root") else {
+        return Result.Ok(out);
+    };
+    let cat_id = d.get_object(root_ref.num)?;
+
+    // 1. Inspect /Root /AcroForm /Fields recursively
+    match d.store.dict_get(cat_id, "AcroForm") {
+        Option.Some(af_raw) => {
+            let af_id = d.resolve_obj_id(af_raw)?;
+            match d.store.dict_get(af_id, "Fields") {
+                Option.Some(fields_raw) => {
+                    let fields_id = d.resolve_obj_id(fields_raw)?;
+                    let mut root_fields = vec.Vec::<idx.Id<types.ObjSlot>>.new();
+                    match d.store.get(fields_id) {
+                        types.CosObj.Array(arr) => {
+                            root_fields.extend_from_slice(arr.as_slice());
+                        }
+                        _ => {}
+                    }
+                    for rf in &root_fields {
+                        walk_acroform_field(
+                            d,
+                            *rf,
+                            "",
+                            "",
+                            &mut visited_nodes,
+                            &mut seen_fields,
+                            &mut seen_vs,
+                            &mut out,
+                            0,
+                        )?;
+                    }
+                }
+                Option.None => {}
+            }
+        }
+        Option.None => {}
+    }
+
+    // 2. Also inspect page /Annots (deduplicating by field obj num and /V obj num)
+    let page_refs = d.page_refs()?;
+    let mut fast_refs = vec.Vec::<u32>.new();
+    for pr in &page_refs {
+        if d.try_scan_page_annots_refs_uncompressed(pr.num, &mut fast_refs) {
+            for anum_ref in &fast_refs {
+                let anum = *anum_ref;
+                if seen_fields.contains_key(&anum) || d.is_known_non_sig_annot(anum) {
+                    continue;
+                }
+                if can_skip_uncached_sig_annot(d, anum) {
+                    d.mark_known_non_sig_annot(anum);
+                    continue;
+                }
+                let annot_id = d.get_object(anum)?;
+                inspect_sig_annot_id(d, annot_id, Option.Some(anum), &mut seen_fields, &mut seen_vs, &mut out)?;
+            }
+            continue;
+        }
+        let page_id = d.get_object(pr.num)?;
+        let mut raw_annots = idx.Id::<types.ObjSlot>.none();
+        let mut has_annots = false;
+        match d.store.dict_get(page_id, "Annots") {
+            Option.Some(id) => {
+                raw_annots = id;
+                has_annots = true;
+            }
+            Option.None => {}
+        }
+        if !has_annots {
+            continue;
+        }
+        let annots_id = d.resolve_obj_id(raw_annots)?;
+        let mut elems = vec.Vec::<idx.Id<types.ObjSlot>>.new();
+        match d.store.get(annots_id) {
+            types.CosObj.Array(arr) => {
+                elems.extend_from_slice(arr.as_slice());
+            }
+            _ => {}
+        }
+        for elem in &elems {
+            let mut fnum: Option<u32> = Option.None;
+            let mut skip_elem = false;
+            let mut mark_non_sig: Option<u32> = Option.None;
+            match d.store.get(*elem) {
+                types.CosObj.Ref(r) => {
+                    if seen_fields.contains_key(&r.num) || d.is_known_non_sig_annot(r.num) {
+                        skip_elem = true;
+                    } else if can_skip_uncached_sig_annot(d, r.num) {
+                        skip_elem = true;
+                        mark_non_sig = Option.Some(r.num);
+                    } else {
+                        fnum = Option.Some(r.num);
+                    }
+                }
+                _ => {}
+            }
+            if skip_elem {
+                match mark_non_sig {
+                    Option.Some(anum) => { d.mark_known_non_sig_annot(anum); }
+                    Option.None => {}
+                }
+                continue;
+            }
+            let annot_id = d.resolve_obj_id(*elem)?;
+            inspect_sig_annot_id(d, annot_id, fnum, &mut seen_fields, &mut seen_vs, &mut out)?;
+        }
+    }
+
+    return Result.Ok(out);
+}
+
+pub fn read_signatures_maybe_pw(
+    pdf_bytes: &[u8],
+    pw_opt: Option<&[u8]>,
+) -> Result<vec.Vec<PdfSignatureInfo>, error.PdfError> {
+    let mut d = doc.open_maybe_with_password(vec.Vec.from_slice(pdf_bytes), pw_opt)?;
+    return read_signatures_from_doc(&mut d);
+}
+
+pub fn read_signatures(pdf_bytes: &[u8]) -> Result<vec.Vec<PdfSignatureInfo>, error.PdfError> {
+    return read_signatures_maybe_pw(pdf_bytes, Option.None);
+}
+
+// ============================================================================
+// Unit tests
+// ============================================================================
+
+fn push_ascii_u64_padded_space(out: &mut vec.Vec<u8>, v: u64, width: usize) {
+    let mut digits = vec.Vec::<u8>.new();
+    let mut n = v;
+    if n == 0 {
+        digits.push(chars.ZERO);
+    } else {
+        while n > 0 {
+            digits.push(chars.ZERO + ((n % 10) as% u8));
+            n = n / 10;
+        }
+    }
+    let dlen = digits.len();
+    for i in 0..dlen {
+        out.push(digits[dlen - 1 - i]);
+    }
+    if dlen < width {
+        for _ in 0..(width - dlen) {
+            out.push(chars.SPACE);
+        }
+    }
+}
+
+fn build_synthetic_signed_pdf(invalid_br: bool) -> (vec.Vec<u8>, string.String) {
+    let mut s = types.CosStore.new();
+    let r_cat = types.ObjRef.{ num: 1, gen: 0 };
+    let r_pages = types.ObjRef.{ num: 2, gen: 0 };
+    let r_p0 = types.ObjRef.{ num: 3, gen: 0 };
+    let r_parent = types.ObjRef.{ num: 4, gen: 0 };
+    let r_sig_widget = types.ObjRef.{ num: 5, gen: 0 };
+    let r_sig_val = types.ObjRef.{ num: 6, gen: 0 };
+
+    let mut af_fields = vec.Vec::<idx.Id<types.ObjSlot>>.new();
+    af_fields.push(s.add_ref(r_parent));
+    let mut d_af = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut d_af, "Fields", s.add_array(af_fields));
+    types.entries_set(&mut d_af, "SigFlags", s.add_int(3));
+
+    let mut d_cat = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut d_cat, "Type", s.add_name("Catalog"));
+    types.entries_set(&mut d_cat, "Pages", s.add_ref(r_pages));
+    types.entries_set(&mut d_cat, "AcroForm", s.add_dict(d_af));
+
+    let mut kids = vec.Vec::<idx.Id<types.ObjSlot>>.new();
+    kids.push(s.add_ref(r_p0));
+    let mut d_pages = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut d_pages, "Type", s.add_name("Pages"));
+    types.entries_set(&mut d_pages, "Kids", s.add_array(kids));
+    types.entries_set(&mut d_pages, "Count", s.add_int(1));
+
+    let mut p_annots = vec.Vec::<idx.Id<types.ObjSlot>>.new();
+    p_annots.push(s.add_ref(r_sig_widget));
+    let mut d_p0 = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut d_p0, "Type", s.add_name("Page"));
+    types.entries_set(&mut d_p0, "Parent", s.add_ref(r_pages));
+    types.entries_set(&mut d_p0, "Annots", s.add_array(p_annots));
+
+    let mut parent_kids = vec.Vec::<idx.Id<types.ObjSlot>>.new();
+    parent_kids.push(s.add_ref(r_sig_widget));
+    let mut d_parent = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut d_parent, "T", s.add_str(mem.str_bytes("Doc")));
+    types.entries_set(&mut d_parent, "Kids", s.add_array(parent_kids));
+
+    let rect_arr = vec.Vec.from_slice(&[s.add_int(50), s.add_int(50), s.add_int(250), s.add_int(100)]);
+
+    let mut d_widget = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut d_widget, "Type", s.add_name("Annot"));
+    types.entries_set(&mut d_widget, "Subtype", s.add_name("Widget"));
+    types.entries_set(&mut d_widget, "FT", s.add_name("Sig"));
+    types.entries_set(&mut d_widget, "T", s.add_str(mem.str_bytes("Sig1")));
+    types.entries_set(&mut d_widget, "Parent", s.add_ref(r_parent));
+    types.entries_set(&mut d_widget, "Rect", s.add_array(rect_arr));
+    types.entries_set(&mut d_widget, "V", s.add_ref(r_sig_val));
+
+    // Placeholder /ByteRange and /Contents token with fixed length so we can patch in-place
+    let br_ph = vec.Vec.from_slice(&[
+        s.add_int(1111111111),
+        s.add_int(2222222222),
+        s.add_int(3333333333),
+        s.add_int(4444444444),
+    ]);
+
+    let contents_marker = "CLEFSIGPAYLOAD16"; // 16 ASCII bytes -> literal string (CLEFSIGPAYLOAD16)
+    let mut d_sig = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut d_sig, "Type", s.add_name("Sig"));
+    types.entries_set(&mut d_sig, "Filter", s.add_name("Adobe.PPKLite"));
+    types.entries_set(&mut d_sig, "SubFilter", s.add_name("adbe.pkcs7.detached"));
+    types.entries_set(&mut d_sig, "Name", s.add_str(mem.str_bytes("Alice Signer")));
+    types.entries_set(&mut d_sig, "Reason", s.add_str(mem.str_bytes("Contract Approval")));
+    types.entries_set(&mut d_sig, "Location", s.add_str(mem.str_bytes("Zurich")));
+    types.entries_set(&mut d_sig, "M", s.add_str(mem.str_bytes("D:20261211120000Z")));
+    types.entries_set(&mut d_sig, "ByteRange", s.add_array(br_ph));
+    types.entries_set(&mut d_sig, "Contents", s.add_str(mem.str_bytes(contents_marker)));
+
+    let objs: [writer.IndirectObj; 6] = [
+        writer.IndirectObj.{ obj_ref: r_cat, id: s.add_dict(d_cat) },
+        writer.IndirectObj.{ obj_ref: r_pages, id: s.add_dict(d_pages) },
+        writer.IndirectObj.{ obj_ref: r_p0, id: s.add_dict(d_p0) },
+        writer.IndirectObj.{ obj_ref: r_parent, id: s.add_dict(d_parent) },
+        writer.IndirectObj.{ obj_ref: r_sig_widget, id: s.add_dict(d_widget) },
+        writer.IndirectObj.{ obj_ref: r_sig_val, id: s.add_dict(d_sig) },
+    ];
+    let mut pdf = writer.write_pdf(&s, &objs, r_cat, Option.None);
+
+    let c_needle = mem.str_bytes("(CLEFSIGPAYLOAD16)");
+    let c_start = pdf.as_slice().find_slice(c_needle).unwrap();
+    let c_end = c_start + c_needle.len();
+
+    let br_needle = mem.str_bytes("[1111111111 2222222222 3333333333 4444444444]");
+    let br_start = pdf.as_slice().find_slice(br_needle).unwrap();
+
+    let off1 = 0u64;
+    let len1 = if invalid_br then ((c_end + 4) as u64) else (c_start as u64);
+    let off2 = c_end as u64;
+    let len2 = (pdf.len() - c_end) as u64;
+
+    let mut br_patch = vec.Vec::<u8>.with_capacity(br_needle.len());
+    br_patch.push(0x5B);
+    push_ascii_u64_padded_space(&mut br_patch, off1, 10);
+    br_patch.push(chars.SPACE);
+    push_ascii_u64_padded_space(&mut br_patch, len1, 10);
+    br_patch.push(chars.SPACE);
+    push_ascii_u64_padded_space(&mut br_patch, off2, 10);
+    br_patch.push(chars.SPACE);
+    push_ascii_u64_padded_space(&mut br_patch, len2, 10);
+    br_patch.push(0x5D);
+    debug.assert(br_patch.len() == br_needle.len(), "patch length matches ByteRange placeholder");
+
+    for k in 0..br_patch.len() {
+        pdf[br_start + k] = br_patch[k];
+    }
+
+    let mut signed_buf = vec.Vec::<u8>.new();
+    signed_buf.extend_from_slice(&pdf.as_slice()[0..c_start]);
+    signed_buf.extend_from_slice(&pdf.as_slice()[c_end..pdf.len()]);
+    let expected_digest = sha256.sha256(signed_buf.as_slice());
+    let expected_hex = digest_to_hex_lower(&expected_digest);
+
+    return (pdf, expected_hex);
+}
+
+test fn sig_read_signatures_valid_and_tampered() {
+    let (signed_pdf, expected_hex) = build_synthetic_signed_pdf(false);
+    let sigs = read_signatures(signed_pdf.as_slice()).unwrap();
+    debug.assert(sigs.len() == 1, "deduplicated 1 signature across AcroForm + Annots");
+    let sig = &sigs[0];
+    debug.assert(sig.field_name.as_str().eq("Doc.Sig1"), "dotted field_name Doc.Sig1");
+    debug.assert(sig.signer_name.as_str().eq("Alice Signer"), "signer_name");
+    debug.assert(sig.reason.as_str().eq("Contract Approval"), "reason");
+    debug.assert(sig.location.as_str().eq("Zurich"), "location");
+    debug.assert(sig.signing_time.as_str().eq("D:20261211120000Z"), "signing_time");
+    debug.assert(sig.sub_filter.as_str().eq("adbe.pkcs7.detached"), "sub_filter");
+    debug.assert(sig.byte_range_valid, "valid ByteRange");
+    debug.assert(sig.covers_whole_doc, "covers whole doc");
+    debug.assert(sig.contents_len == 16, "contents_len 16");
+    debug.assert(sig.sha256_hex.as_str().eq(expected_hex.as_str()), "sha256_hex matches signed bytes");
+
+    // Append trailing bytes -> byte_range_valid stays true, sha256_hex unchanged, covers_whole_doc == false
+    let mut with_trailing = vec.Vec.from_slice(signed_pdf.as_slice());
+    with_trailing.extend_from_slice(mem.str_bytes("\n%trailing\n"));
+    let sigs_trail = read_signatures(with_trailing.as_slice()).unwrap();
+    debug.assert(sigs_trail.len() == 1, "1 sig with trailing bytes");
+    debug.assert(sigs_trail[0].byte_range_valid, "byte_range still valid");
+    debug.assert(!sigs_trail[0].covers_whole_doc, "covers_whole_doc false when trailing bytes appended");
+    debug.assert(sigs_trail[0].sha256_hex.as_str().eq(expected_hex.as_str()), "sha256_hex unchanged");
+
+    // Overlapping invalid ByteRange -> byte_range_valid == false, covers_whole_doc == false, empty sha256_hex
+    let (bad_pdf, _) = build_synthetic_signed_pdf(true);
+    let sigs_bad = read_signatures(bad_pdf.as_slice()).unwrap();
+    debug.assert(sigs_bad.len() == 1, "1 sig with invalid ByteRange");
+    debug.assert(!sigs_bad[0].byte_range_valid, "invalid overlapping ByteRange");
+    debug.assert(!sigs_bad[0].covers_whole_doc, "covers_whole_doc false on invalid ByteRange");
+    debug.assert(sigs_bad[0].sha256_hex.is_empty(), "empty sha256_hex on invalid ByteRange");
+}

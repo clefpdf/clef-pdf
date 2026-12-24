@@ -1,0 +1,1177 @@
+// PDF 1.7 (§7.8.2) content stream parser, builder, and text extractor.
+
+import chars;
+import cos.lexer;
+import cos.parser;
+import cos.types;
+import cos.writer;
+import error;
+import std.debug;
+import std.fmt;
+import std.idx;
+import std.map;
+import std.mem;
+import std.string;
+import std.vec;
+import text.tounicode;
+
+pub struct ContentOp {
+    pub operator: string.String,
+    pub operands: vec.Vec<idx.Id<types.ObjSlot>>,
+}
+
+pub struct PackedOp {
+    pub tag: u32,
+    pub op_start: u32,
+    pub op_len: u32,
+}
+
+impl Copy for PackedOp {}
+
+pub struct PackedContentStream {
+    pub ops: vec.Vec<PackedOp>,
+    pub operands: vec.Vec<idx.Id<types.ObjSlot>>,
+}
+
+pub const OP_q: u32 = 0x01710000;
+pub const OP_Q: u32 = 0x01510000;
+pub const OP_cm: u32 = 0x02636D00;
+pub const OP_w: u32 = 0x01770000;
+pub const OP_J: u32 = 0x014A0000;
+pub const OP_j: u32 = 0x016A0000;
+pub const OP_M: u32 = 0x014D0000;
+pub const OP_d: u32 = 0x01640000;
+pub const OP_gs: u32 = 0x02677300;
+pub const OP_g: u32 = 0x01670000;
+pub const OP_G: u32 = 0x01470000;
+pub const OP_rg: u32 = 0x02726700;
+pub const OP_RG: u32 = 0x02524700;
+pub const OP_k: u32 = 0x016B0000;
+pub const OP_K: u32 = 0x014B0000;
+pub const OP_cs: u32 = 0x02637300;
+pub const OP_CS: u32 = 0x02435300;
+pub const OP_sc: u32 = 0x02736300;
+pub const OP_scn: u32 = 0x0373636E;
+pub const OP_SC: u32 = 0x02534300;
+pub const OP_SCN: u32 = 0x0353434E;
+pub const OP_m: u32 = 0x016D0000;
+pub const OP_l: u32 = 0x016C0000;
+pub const OP_c: u32 = 0x01630000;
+pub const OP_v: u32 = 0x01760000;
+pub const OP_y: u32 = 0x01790000;
+pub const OP_h: u32 = 0x01680000;
+pub const OP_re: u32 = 0x02726500;
+pub const OP_BMC: u32 = 0x03424D43;
+pub const OP_BDC: u32 = 0x03424443;
+pub const OP_EMC: u32 = 0x03454D43;
+pub const OP_W: u32 = 0x01570000;
+pub const OP_W_STAR: u32 = 0x02572A00;
+pub const OP_S: u32 = 0x01530000;
+pub const OP_s: u32 = 0x01730000;
+pub const OP_f: u32 = 0x01660000;
+pub const OP_F: u32 = 0x01460000;
+pub const OP_f_STAR: u32 = 0x02662A00;
+pub const OP_B: u32 = 0x01420000;
+pub const OP_B_STAR: u32 = 0x02422A00;
+pub const OP_b: u32 = 0x01620000;
+pub const OP_b_STAR: u32 = 0x02622A00;
+pub const OP_n: u32 = 0x016E0000;
+pub const OP_BT: u32 = 0x02425400;
+pub const OP_ET: u32 = 0x02455400;
+pub const OP_Tc: u32 = 0x02546300;
+pub const OP_Tw: u32 = 0x02547700;
+pub const OP_Tz: u32 = 0x02547A00;
+pub const OP_TL: u32 = 0x02544C00;
+pub const OP_Ts: u32 = 0x02547300;
+pub const OP_Tr: u32 = 0x02547200;
+pub const OP_Tf: u32 = 0x02546600;
+pub const OP_Td: u32 = 0x02546400;
+pub const OP_TD: u32 = 0x02544400;
+pub const OP_Tm: u32 = 0x02546D00;
+pub const OP_T_STAR: u32 = 0x02542A00;
+pub const OP_d0: u32 = 0x02643000;
+pub const OP_d1: u32 = 0x02643100;
+pub const OP_Tj: u32 = 0x02546A00;
+pub const OP_SQ: u32 = 0x01270000;
+pub const OP_DQ: u32 = 0x01220000;
+pub const OP_TJ: u32 = 0x02544A00;
+pub const OP_sh: u32 = 0x02736800;
+pub const OP_BI: u32 = 0x02424900;
+pub const OP_Do: u32 = 0x02446F00;
+
+pub fn pack_op_tag(word: &[u8]) -> u32 {
+    return match word.len() {
+        1 => (1 << 24) | ((word[0] as u32) << 16),
+        2 => (2 << 24) | ((word[0] as u32) << 16) | ((word[1] as u32) << 8),
+        3 => (3 << 24) | ((word[0] as u32) << 16) | ((word[1] as u32) << 8) | (word[2] as u32),
+        _ => 0,
+    };
+}
+
+fn expand_inline_key(k: &str) -> &str from k {
+    return match k {
+        "BPC" => "BitsPerComponent",
+        "CS" => "ColorSpace",
+        "D" => "Decode",
+        "DP" => "DecodeParms",
+        "F" => "Filter",
+        "H" => "Height",
+        "IM" => "ImageMask",
+        "I" => "Interpolate",
+        "W" => "Width",
+        _ => k,
+    };
+}
+
+fn expand_inline_cs_name(name: &str) -> Option<&str> {
+    return match name {
+        "G" => Option.Some("DeviceGray"),
+        "RGB" => Option.Some("DeviceRGB"),
+        "CMYK" => Option.Some("DeviceCMYK"),
+        "I" => Option.Some("Indexed"),
+        _ => Option.None,
+    };
+}
+
+fn expand_inline_filter_name(name: &str) -> Option<&str> {
+    return match name {
+        "AHx" => Option.Some("ASCIIHexDecode"),
+        "A85" => Option.Some("ASCII85Decode"),
+        "LZW" => Option.Some("LZWDecode"),
+        "Fl" => Option.Some("FlateDecode"),
+        "RL" => Option.Some("RunLengthDecode"),
+        "CCF" => Option.Some("CCITTFaxDecode"),
+        "DCT" => Option.Some("DCTDecode"),
+        _ => Option.None,
+    };
+}
+
+fn expand_name_obj(id: idx.Id<types.ObjSlot>, is_cs: bool, store: &mut types.CosStore) {
+    let mut expanded: Option<string.String> = Option.None;
+    match store.get(id) {
+        types.CosObj.Name(nm) => {
+            let opt = if is_cs
+                then expand_inline_cs_name(nm.as_str())
+                else expand_inline_filter_name(nm.as_str());
+            match opt {
+                Option.Some(full) => {
+                    expanded = Option.Some(string.String.from_str(full));
+                }
+                Option.None => {}
+            }
+        }
+        _ => {}
+    }
+    let Option.Some(s) = expanded else {
+        return;
+    };
+    *store.get_mut(id) = types.CosObj.Name(s);
+}
+
+fn expand_inline_value(key: &str, val_id: idx.Id<types.ObjSlot>, store: &mut types.CosStore) {
+    let is_cs = key.eq("ColorSpace");
+    let is_f = key.eq("Filter");
+    if !is_cs && !is_f {
+        return;
+    }
+    let mut item_ids = vec.Vec::<idx.Id<types.ObjSlot>>.new();
+    let mut is_arr = false;
+    match store.get(val_id) {
+        types.CosObj.Array(arr) => {
+            is_arr = true;
+            item_ids.extend_from_slice(arr.as_slice());
+        }
+        _ => {}
+    }
+    if is_arr {
+        for item_id in &item_ids {
+            expand_name_obj(*item_id, is_cs, store);
+        }
+    } else {
+        expand_name_obj(val_id, is_cs, store);
+    }
+}
+
+fn parse_inline_image(
+    lex: &mut lexer.Lexer,
+    store: &mut types.CosStore,
+) -> Result<idx.Id<types.ObjSlot>, error.PdfError> {
+    let mut dict_entries = vec.Vec::<types.DictEntry>.new();
+    loop {
+        let ktok = lex.next_token()?;
+        match ktok {
+            lexer.Token.Keyword(kw) => {
+                if kw.as_str().eq("ID") {
+                    break;
+                }
+                return Result.Err(error.PdfError.InvalidSyntax);
+            }
+            lexer.Token.Name(raw_key) => {
+                let key = expand_inline_key(raw_key.as_str());
+                let val_id = parser.parse_object(lex, store, 0)?;
+                expand_inline_value(key, val_id, store);
+                types.entries_set(&mut dict_entries, key, val_id);
+            }
+            lexer.Token.Eof => {
+                return Result.Err(error.PdfError.UnexpectedEof);
+            }
+            _ => {
+                return Result.Err(error.PdfError.InvalidSyntax);
+            }
+        }
+    }
+
+    let src = lex.src();
+    let n = src.len();
+    let mut data_start = lex.pos;
+    if data_start < n {
+        if src[data_start] == chars.CR && data_start + 1 < n && src[data_start + 1] == chars.LF {
+            data_start = data_start + 2;
+        } else if chars.is_whitespace(src[data_start]) {
+            data_start = data_start + 1;
+        }
+    }
+
+    let mut ei_cand: Option<usize> = Option.None;
+    let mut i = data_start;
+    while i + 1 < n {
+        if src[i] == 0x45 && src[i + 1] == 0x49 {
+            let before_ok = i > 0 && chars.is_whitespace(src[i - 1]);
+            let after_ok = (i + 2 == n) || chars.is_whitespace(src[i + 2]) || chars.is_delimiter(src[i + 2]);
+            if before_ok && after_ok {
+                ei_cand = Option.Some(i);
+                break;
+            }
+        }
+        i = i + 1;
+    }
+
+    let cand = ei_cand.ok_or(error.PdfError.UnexpectedEof)?;
+
+    let mut d_end = cand;
+    if d_end >= data_start + 2 && src[d_end - 2] == chars.CR && src[d_end - 1] == chars.LF {
+        d_end = d_end - 2;
+    } else if d_end >= data_start + 1 && chars.is_whitespace(src[d_end - 1]) {
+        d_end = d_end - 1;
+    }
+
+    let raw_bytes = vec.Vec::<u8>.from_slice(&src[data_start..d_end]);
+    lex.pos = cand + 2;
+
+    return Result.Ok(store.add_stream(dict_entries, raw_bytes));
+}
+
+pub fn parse_content_stream(
+    data: &[u8],
+    store: &mut types.CosStore,
+) -> Result<vec.Vec<ContentOp>, error.PdfError> {
+    let mut lex = lexer.new(data);
+    let mut ops = vec.Vec::<ContentOp>.new();
+    let mut operands = vec.Vec::<idx.Id<types.ObjSlot>>.new();
+
+    loop {
+        let tok = lex.next_token()?;
+        match tok {
+            lexer.Token.Eof => {
+                if !operands.is_empty() {
+                    return Result.Err(error.PdfError.InvalidSyntax);
+                }
+                break;
+            }
+            lexer.Token.Keyword(op) => {
+                if op.as_str().eq("BI") {
+                    if !operands.is_empty() {
+                        return Result.Err(error.PdfError.InvalidSyntax);
+                    }
+                    let stream_id = parse_inline_image(&mut lex, store)?;
+                    let mut bi_ops = vec.Vec::<idx.Id<types.ObjSlot>>.new();
+                    bi_ops.push(stream_id);
+                    ops.push(ContentOp.{ operator: op, operands: bi_ops });
+                } else {
+                    ops.push(ContentOp.{ operator: op, operands: operands });
+                    operands = vec.Vec::<idx.Id<types.ObjSlot>>.new();
+                }
+            }
+            _ => {
+                let obj = parser.parse_object_from_token(tok, &mut lex, store, 0, false)?;
+                operands.push(obj);
+            }
+        }
+    }
+
+    return Result.Ok(ops);
+}
+
+pub fn parse_content_stream_packed(
+    data: &[u8],
+    store: &mut types.CosStore,
+) -> Result<PackedContentStream, error.PdfError> {
+    return parse_packed_impl(data, store, false);
+}
+
+const MAX_LENIENT_SYNTAX_ERRORS: u32 = 16;
+
+// For rendering: a syntax error drops the operator it breaks and parsing resumes after the bad
+// token (up to `MAX_LENIENT_SYNTAX_ERRORS`); dangling operands at the end are dropped.
+pub fn parse_content_stream_packed_lenient(data: &[u8], store: &mut types.CosStore) -> PackedContentStream {
+    return match parse_packed_impl(data, store, true) {
+        Result.Ok(p) => p,
+        Result.Err(_) => PackedContentStream.{
+            ops: vec.Vec::<PackedOp>.new(),
+            operands: vec.Vec::<idx.Id<types.ObjSlot>>.new(),
+        },
+    };
+}
+
+fn parse_packed_impl(
+    data: &[u8],
+    store: &mut types.CosStore,
+    lenient: bool,
+) -> Result<PackedContentStream, error.PdfError> {
+    let mut lex = lexer.new(data);
+    let mut ops = vec.Vec::<PackedOp>.with_capacity(data.len() / 16);
+    let mut operands = vec.Vec::<idx.Id<types.ObjSlot>>.with_capacity(data.len() / 8);
+    let mut cur_start: usize = 0;
+    let n = data.len();
+    let mut syntax_errors: u32 = 0;
+
+    loop {
+        lex.skip_ws_and_comments();
+        if lex.pos >= n {
+            if operands.len() > cur_start {
+                if !lenient {
+                    return Result.Err(error.PdfError.InvalidSyntax);
+                }
+                operands.truncate(cur_start);
+            }
+            break;
+        }
+        let tok_start = lex.pos;
+        let mut err: Option<error.PdfError> = Option.None;
+        let b = data[lex.pos];
+        if !chars.is_delimiter(b)
+            && b != chars.PLUS
+            && b != chars.MINUS
+            && b != chars.DOT
+            && !chars.is_digit(b) {
+            let mut is_null = false;
+            let mut is_true = false;
+            let mut is_false = false;
+            let mut tag: u32 = 0;
+            {
+                let word = lex.read_word_bytes();
+                is_null = word.eq(mem.str_bytes("null"));
+                is_true = word.eq(mem.str_bytes("true"));
+                is_false = word.eq(mem.str_bytes("false"));
+                tag = pack_op_tag(word);
+            }
+            if is_null {
+                operands.push(store.add_null());
+            } else if is_true {
+                operands.push(store.add_bool(true));
+            } else if is_false {
+                operands.push(store.add_bool(false));
+            } else if tag == OP_BI {
+                if operands.len() > cur_start {
+                    err = Option.Some(error.PdfError.InvalidSyntax);
+                } else {
+                    match parse_inline_image(&mut lex, store) {
+                        Result.Ok(stream_id) => {
+                            let bi_start = operands.len();
+                            operands.push(stream_id);
+                            ops.push(PackedOp.{ tag: tag, op_start: bi_start as% u32, op_len: 1 });
+                            cur_start = operands.len();
+                        }
+                        Result.Err(e) => {
+                            err = Option.Some(e);
+                        }
+                    }
+                }
+            } else {
+                ops.push(PackedOp.{
+                    tag: tag,
+                    op_start: cur_start as% u32,
+                    op_len: (operands.len() - cur_start) as% u32,
+                });
+                cur_start = operands.len();
+            }
+        } else {
+            let parsed = match lex.next_token() {
+                Result.Ok(tok) => parser.parse_object_from_token(tok, &mut lex, store, 0, false),
+                Result.Err(e) => Result.Err(e),
+            };
+            match parsed {
+                Result.Ok(obj) => { operands.push(obj); }
+                Result.Err(e) => {
+                    err = Option.Some(e);
+                }
+            }
+        }
+
+        // Lenient mode (like MuPDF): drop the operands gathered for the broken operator, skip
+        // the bad token and go on; give up after too many errors (likely not content at all).
+        match err {
+            Option.Some(e) => {
+                if !lenient {
+                    return Result.Err(e);
+                }
+                operands.truncate(cur_start);
+                syntax_errors = syntax_errors + 1;
+                if syntax_errors > MAX_LENIENT_SYNTAX_ERRORS {
+                    break;
+                }
+                if lex.pos <= tok_start {
+                    lex.pos = tok_start + 1;
+                }
+            }
+            Option.None => {}
+        }
+    }
+    return Result.Ok(PackedContentStream.{ ops: ops, operands: operands });
+}
+
+fn write_name(name: &str, out: &mut vec.Vec<u8>) {
+    out.push(chars.SLASH);
+    let bytes = mem.str_bytes(name);
+    for bp in bytes {
+        let b = *bp;
+        if b < chars.BANG || b > chars.TILDE || chars.is_delimiter(b) || b == chars.HASH {
+            out.extend_from_slice(&[chars.HASH, chars.hex_upper(b >> 4), chars.hex_upper(b & 0x0F)]);
+        } else {
+            out.push(b);
+        }
+    }
+}
+
+fn write_literal_str(bytes: &[u8], out: &mut vec.Vec<u8>) {
+    out.push(chars.LPAREN);
+    for bp in bytes {
+        let b = *bp;
+        if b == chars.BACKSLASH {
+            writer.push_bytes(out, "\\\\");
+        } else if b == chars.LPAREN {
+            writer.push_bytes(out, "\\(");
+        } else if b == chars.RPAREN {
+            writer.push_bytes(out, "\\)");
+        } else if b == chars.CR {
+            writer.push_bytes(out, "\\r");
+        } else if b == chars.LF {
+            writer.push_bytes(out, "\\n");
+        } else if b == chars.TAB {
+            writer.push_bytes(out, "\\t");
+        } else if b == chars.BS {
+            writer.push_bytes(out, "\\b");
+        } else if b == chars.FF {
+            writer.push_bytes(out, "\\f");
+        } else if b < chars.SPACE || b == 0x7F {
+            out.extend_from_slice(&[
+                chars.BACKSLASH,
+                chars.ZERO + ((b >> 6) & 0x07),
+                chars.ZERO + ((b >> 3) & 0x07),
+                chars.ZERO + (b & 0x07),
+            ]);
+        } else {
+            out.push(b);
+        }
+    }
+    out.push(chars.RPAREN);
+}
+
+pub struct ContentBuilder {
+    buf: vec.Vec<u8>,
+}
+
+impl ContentBuilder {
+    pub fn new() -> ContentBuilder {
+        return ContentBuilder.{ buf: vec.Vec::<u8>.new() };
+    }
+
+    pub fn save_state(&mut self) {
+        writer.push_bytes(&mut self.buf, "q\n");
+    }
+
+    pub fn restore_state(&mut self) {
+        writer.push_bytes(&mut self.buf, "Q\n");
+    }
+
+    fn push_xy_op(&mut self, x: f64, y: f64, op: &str) {
+        writer.write_pdf_real(x, &mut self.buf);
+        self.buf.push(chars.SPACE);
+        writer.write_pdf_real(y, &mut self.buf);
+        self.buf.push(chars.SPACE);
+        writer.push_bytes(&mut self.buf, op);
+        self.buf.push(chars.LF);
+    }
+
+    fn push_rgb_op(&mut self, r: f64, g: f64, b: f64, op: &str) {
+        writer.write_pdf_real(r, &mut self.buf);
+        self.buf.push(chars.SPACE);
+        writer.write_pdf_real(g, &mut self.buf);
+        self.buf.push(chars.SPACE);
+        writer.write_pdf_real(b, &mut self.buf);
+        self.buf.push(chars.SPACE);
+        writer.push_bytes(&mut self.buf, op);
+        self.buf.push(chars.LF);
+    }
+
+    pub fn set_fill_rgb(&mut self, r: f64, g: f64, b: f64) {
+        self.push_rgb_op(r, g, b, "rg");
+    }
+
+    pub fn set_stroke_rgb(&mut self, r: f64, g: f64, b: f64) {
+        self.push_rgb_op(r, g, b, "RG");
+    }
+
+    pub fn set_line_width(&mut self, w: f64) {
+        writer.write_pdf_real(w, &mut self.buf);
+        writer.push_bytes(&mut self.buf, " w\n");
+    }
+
+    pub fn move_to(&mut self, x: f64, y: f64) {
+        self.push_xy_op(x, y, "m");
+    }
+
+    pub fn line_to(&mut self, x: f64, y: f64) {
+        self.push_xy_op(x, y, "l");
+    }
+
+    pub fn rect(&mut self, x: f64, y: f64, w: f64, h: f64) {
+        writer.write_pdf_real(x, &mut self.buf);
+        self.buf.push(chars.SPACE);
+        writer.write_pdf_real(y, &mut self.buf);
+        self.buf.push(chars.SPACE);
+        writer.write_pdf_real(w, &mut self.buf);
+        self.buf.push(chars.SPACE);
+        writer.write_pdf_real(h, &mut self.buf);
+        writer.push_bytes(&mut self.buf, " re\n");
+    }
+
+    pub fn stroke(&mut self) {
+        writer.push_bytes(&mut self.buf, "S\n");
+    }
+
+    pub fn fill(&mut self) {
+        writer.push_bytes(&mut self.buf, "f\n");
+    }
+
+    pub fn begin_text(&mut self) {
+        writer.push_bytes(&mut self.buf, "BT\n");
+    }
+
+    pub fn end_text(&mut self) {
+        writer.push_bytes(&mut self.buf, "ET\n");
+    }
+
+    pub fn set_font(&mut self, name: &str, size: f64) {
+        write_name(name, &mut self.buf);
+        self.buf.push(chars.SPACE);
+        writer.write_pdf_real(size, &mut self.buf);
+        writer.push_bytes(&mut self.buf, " Tf\n");
+    }
+
+    pub fn text_move(&mut self, tx: f64, ty: f64) {
+        self.push_xy_op(tx, ty, "Td");
+    }
+
+    pub fn show_text(&mut self, text: &str) {
+        write_literal_str(mem.str_bytes(text), &mut self.buf);
+        writer.push_bytes(&mut self.buf, " Tj\n");
+    }
+
+    pub fn show_hex_bytes(&mut self, raw: &[u8]) {
+        self.buf.push(chars.LT);
+        for bp in raw {
+            let b = *bp;
+            self.buf.push(chars.hex_upper(b >> 4));
+            self.buf.push(chars.hex_upper(b & 0x0F));
+        }
+        self.buf.push(chars.GT);
+        writer.push_bytes(&mut self.buf, " Tj\n");
+    }
+
+    pub fn draw_xobject(&mut self, name: &str) {
+        write_name(name, &mut self.buf);
+        writer.push_bytes(&mut self.buf, " Do\n");
+    }
+
+    pub fn begin_marked_content_oc(&mut self, prop_name: &str) {
+        writer.push_bytes(&mut self.buf, "/OC ");
+        write_name(prop_name, &mut self.buf);
+        writer.push_bytes(&mut self.buf, " BDC\n");
+    }
+
+    pub fn begin_marked_content_mcid(&mut self, tag: &str, mcid: u32) {
+        write_name(tag, &mut self.buf);
+        writer.push_bytes(&mut self.buf, " <</MCID ");
+        writer.push_bytes(&mut self.buf, f"{mcid}");
+        writer.push_bytes(&mut self.buf, ">> BDC\n");
+    }
+
+    pub fn end_marked_content(&mut self) {
+        writer.push_bytes(&mut self.buf, "EMC\n");
+    }
+
+    pub fn finish(self) -> vec.Vec<u8> {
+        let ContentBuilder.{ buf } = self;
+        return buf;
+    }
+}
+
+fn append_pdf_bytes(out: &mut vec.Vec<u8>, bytes: &[u8]) {
+    if bytes.len() == 0 {
+        return;
+    }
+    if string.valid_utf8(bytes) {
+        out.extend_from_slice(bytes);
+        return;
+    }
+    for bp in bytes {
+        let b = *bp;
+        if b < 0x80 {
+            out.push(b);
+        } else {
+            out.push(0xC0 | (b >> 6));
+            out.push(0x80 | (b & 0x3F));
+        }
+    }
+}
+
+fn append_str_obj_with_font(
+    out: &mut vec.Vec<u8>,
+    store: &types.CosStore,
+    id: idx.Id<types.ObjSlot>,
+    current_font: &Option<string.String>,
+    font_cmaps: Option<&map.HashMap<string.String, tounicode.ToUnicodeMap>>,
+) {
+    match store.get(id) {
+        types.CosObj.Str(bytes) => {
+            match (current_font, font_cmaps) {
+                (Option.Some(fname), Option.Some(cmaps)) => {
+                    match cmaps.get(fname) {
+                        Option.Some(cmap) => {
+                            let decoded = cmap.decode_bytes(bytes.as_slice());
+                            out.extend_from_slice(decoded.as_bytes());
+                            return;
+                        }
+                        Option.None => {}
+                    }
+                }
+                _ => {}
+            }
+            append_pdf_bytes(out, bytes.as_slice());
+        }
+        _ => {}
+    }
+}
+
+fn push_newline_if_nonempty(out: &mut vec.Vec<u8>) {
+    if !out.is_empty() {
+        out.push(chars.LF);
+    }
+}
+
+fn extract_text_inner(
+    ops: &[ContentOp],
+    store: &types.CosStore,
+    font_cmaps: Option<&map.HashMap<string.String, tounicode.ToUnicodeMap>>,
+) -> string.String {
+    let mut out = vec.Vec::<u8>.new();
+    let mut current_font: Option<string.String> = Option.None;
+
+    for op in ops {
+        let name = op.operator.as_str();
+
+        match name {
+            "Tf" => {
+                if op.operands.len() >= 1 {
+                    match store.get(op.operands[0]) {
+                        types.CosObj.Name(fname) => {
+                            current_font = Option.Some(string.String.from_str(fname.as_str()));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            "Tj" => {
+                if op.operands.len() >= 1 {
+                    append_str_obj_with_font(&mut out, store, op.operands[0], &current_font, font_cmaps);
+                }
+            }
+            "TJ" => {
+                if op.operands.len() >= 1 {
+                    match store.get(op.operands[0]) {
+                        types.CosObj.Array(items) => {
+                            for item_id_ref in items {
+                                let item_id = *item_id_ref;
+                                match store.get(item_id) {
+                                    types.CosObj.Str(_) => {
+                                        append_str_obj_with_font(&mut out, store, item_id, &current_font, font_cmaps);
+                                    }
+                                    _ => {
+                                        match store.obj_as_f64(item_id) {
+                                            Option.Some(kern) => {
+                                                if kern < -120.0 && !out.is_empty() {
+                                                    let last = out[out.len() - 1];
+                                                    if last != chars.SPACE && last != chars.LF {
+                                                        out.push(chars.SPACE);
+                                                    }
+                                                }
+                                            }
+                                            Option.None => {}
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            "'" => {
+                push_newline_if_nonempty(&mut out);
+                if op.operands.len() >= 1 {
+                    append_str_obj_with_font(&mut out, store, op.operands[0], &current_font, font_cmaps);
+                }
+            }
+            "\"" => {
+                push_newline_if_nonempty(&mut out);
+                if op.operands.len() >= 3 {
+                    append_str_obj_with_font(&mut out, store, op.operands[2], &current_font, font_cmaps);
+                }
+            }
+            "T*" => {
+                push_newline_if_nonempty(&mut out);
+            }
+            "Td" | "TD" => {
+                if op.operands.len() >= 2 && !out.is_empty() && out[out.len() - 1] != chars.LF {
+                    match store.obj_as_f64(op.operands[1]) {
+                        Option.Some(ty) => {
+                            if ty != 0.0 {
+                                out.push(chars.LF);
+                            }
+                        }
+                        Option.None => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    return match string.String.from_utf8(out) {
+        Result.Ok(s) => s,
+        Result.Err(_) => string.String.new(),
+    };
+}
+
+pub fn extract_text(ops: &[ContentOp], store: &types.CosStore) -> string.String {
+    return extract_text_inner(ops, store, Option.None);
+}
+
+fn append_str_obj_with_cmap_id(
+    out: &mut vec.Vec<u8>,
+    store: &types.CosStore,
+    id: idx.Id<types.ObjSlot>,
+    cmap_id_opt: Option<u32>,
+    cmap_cache: &map.HashMap<u32, tounicode.ToUnicodeMap>,
+) {
+    match store.get(id) {
+        types.CosObj.Str(bytes) => {
+            match cmap_id_opt {
+                Option.Some(cmap_id) => {
+                    match cmap_cache.get(&cmap_id) {
+                        Option.Some(cmap) => {
+                            let decoded = cmap.decode_bytes(bytes.as_slice());
+                            out.extend_from_slice(decoded.as_bytes());
+                            return;
+                        }
+                        Option.None => {}
+                    }
+                }
+                Option.None => {}
+            }
+            append_pdf_bytes(out, bytes.as_slice());
+        }
+        _ => {}
+    }
+}
+
+pub fn extract_text_packed_with_cmap_cache(
+    packed: &PackedContentStream,
+    store: &types.CosStore,
+    font_cmap_ids: &map.HashMap<string.String, u32>,
+    cmap_cache: &map.HashMap<u32, tounicode.ToUnicodeMap>,
+) -> string.String {
+    let mut out = vec.Vec::<u8>.new();
+    let mut current_cmap_id: Option<u32> = Option.None;
+    let ops = packed.ops.as_slice();
+    let operands = packed.operands.as_slice();
+
+    for op in ops {
+        let s = op.op_start as usize;
+        let len = op.op_len as usize;
+        let tag = op.tag;
+        if tag == OP_Tf {
+            current_cmap_id = Option.None;
+            if len >= 1 {
+                match store.get(operands[s]) {
+                    types.CosObj.Name(fname) => {
+                        match font_cmap_ids.get(fname) {
+                            Option.Some(cid) => {
+                                current_cmap_id = Option.Some(*cid);
+                            }
+                            Option.None => {}
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        } else if tag == OP_Tj {
+            if len >= 1 {
+                append_str_obj_with_cmap_id(&mut out, store, operands[s], current_cmap_id, cmap_cache);
+            }
+        } else if tag == OP_TJ {
+            if len >= 1 {
+                match store.get(operands[s]) {
+                    types.CosObj.Array(items) => {
+                        for item_id_ref in items {
+                            let item_id = *item_id_ref;
+                            match store.get(item_id) {
+                                types.CosObj.Str(_) => {
+                                    append_str_obj_with_cmap_id(&mut out, store, item_id, current_cmap_id, cmap_cache);
+                                }
+                                _ => {
+                                    match store.obj_as_f64(item_id) {
+                                        Option.Some(kern) => {
+                                            if kern < -120.0 && !out.is_empty() {
+                                                let last = out[out.len() - 1];
+                                                if last != chars.SPACE && last != chars.LF {
+                                                    out.push(chars.SPACE);
+                                                }
+                                            }
+                                        }
+                                        Option.None => {}
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        } else if tag == OP_SQ {
+            push_newline_if_nonempty(&mut out);
+            if len >= 1 {
+                append_str_obj_with_cmap_id(&mut out, store, operands[s], current_cmap_id, cmap_cache);
+            }
+        } else if tag == OP_DQ {
+            push_newline_if_nonempty(&mut out);
+            if len >= 3 {
+                append_str_obj_with_cmap_id(&mut out, store, operands[s + 2], current_cmap_id, cmap_cache);
+            }
+        } else if tag == OP_T_STAR {
+            push_newline_if_nonempty(&mut out);
+        } else if tag == OP_Td || tag == OP_TD {
+            if len >= 2 && !out.is_empty() && out[out.len() - 1] != chars.LF {
+                match store.obj_as_f64(operands[s + 1]) {
+                    Option.Some(ty) => {
+                        if ty != 0.0 {
+                            out.push(chars.LF);
+                        }
+                    }
+                    Option.None => {}
+                }
+            }
+        }
+    }
+
+    return match string.String.from_utf8(out) {
+        Result.Ok(s) => s,
+        Result.Err(_) => string.String.new(),
+    };
+}
+
+pub fn extract_text_with_cmaps(
+    ops: &[ContentOp],
+    store: &types.CosStore,
+    font_cmaps: &map.HashMap<string.String, tounicode.ToUnicodeMap>,
+) -> string.String {
+    return extract_text_inner(ops, store, Option.Some(font_cmaps));
+}
+
+test fn builder_parse_and_extract_text() {
+    let mut b = ContentBuilder.new();
+    b.save_state();
+    b.set_fill_rgb(0.2, 0.4, 0.6);
+    b.set_stroke_rgb(0.0, 0.0, 0.0);
+    b.set_line_width(1.5);
+    b.move_to(10.0, 20.0);
+    b.line_to(100.0, 20.0);
+    b.stroke();
+    b.rect(10.0, 30.0, 50.0, 25.0);
+    b.fill();
+    b.begin_text();
+    b.set_font("F1", 12.0);
+    b.text_move(72.0, 720.0);
+    b.show_text("Hello (PDF)\\\r\n\t!");
+    b.end_text();
+    b.draw_xobject("Im0");
+    b.restore_state();
+
+    let stream_bytes = b.finish();
+    let mut store = types.CosStore.new();
+    let ops = parse_content_stream(stream_bytes.as_slice(), &mut store).unwrap();
+    debug.assert(ops.len() == 16, "expected 16 content ops");
+    debug.assert(ops[0].operator.as_str().eq("q"), "q");
+    debug.assert(ops[1].operator.as_str().eq("rg"), "rg");
+    debug.assert(ops[1].operands.len() == 3, "rg operands");
+    debug.assert(ops[6].operator.as_str().eq("S"), "S");
+    debug.assert(ops[7].operator.as_str().eq("re"), "re");
+    debug.assert(ops[7].operands.len() == 4, "re operands");
+    debug.assert(ops[14].operator.as_str().eq("Do"), "Do");
+    debug.assert(ops[15].operator.as_str().eq("Q"), "Q");
+
+    let text = extract_text(ops.as_slice(), &store);
+    debug.assert(
+        text.as_str().eq("Hello (PDF)\\\r\n\t!"),
+        "roundtrip escaped text",
+    );
+}
+
+test fn extract_tj_kerning_array() {
+    let data = mem.str_bytes("BT /F1 12 Tf [(Hello) -250 (World) -10 (s)] TJ ET");
+    let mut store = types.CosStore.new();
+    let ops = parse_content_stream(data, &mut store).unwrap();
+    debug.assert(ops.len() == 4, "expected 4 ops");
+    let text = extract_text(ops.as_slice(), &store);
+    debug.assert(text.as_str().eq("Hello Worlds"), "TJ kerning");
+}
+
+test fn extract_multiline_td_tstar_and_quotes() {
+    let data = mem.str_bytes(
+        "BT /F1 12 Tf 72 720 Td (Line1) Tj 10 0 Td ( Same) Tj 0 -14 Td (Line2) Tj T* (Line3) Tj (Line4)' 0 1 (Line5)\" ET",
+    );
+    let mut store = types.CosStore.new();
+    let ops = parse_content_stream(data, &mut store).unwrap();
+    let text = extract_text(ops.as_slice(), &store);
+    debug.assert(
+        text.as_str().eq("Line1 Same\nLine2\nLine3\nLine4\nLine5"),
+        "multiline extraction",
+    );
+}
+
+test fn extract_latin1_and_empty_stream() {
+    let mut store = types.CosStore.new();
+    let empty_ops = parse_content_stream(mem.str_bytes("  % comment only\n"), &mut store).unwrap();
+    debug.assert(empty_ops.is_empty(), "empty stream");
+    debug.assert(extract_text(empty_ops.as_slice(), &store).is_empty(), "empty text");
+
+    // Latin-1 string <436166E9> ("Café")
+    let latin1 = mem.str_bytes("BT <436166E9> Tj ET");
+    let ops = parse_content_stream(latin1, &mut store).unwrap();
+    let text = extract_text(ops.as_slice(), &store);
+    debug.assert(text.as_str().eq("Caf\u{00E9}"), "latin1 to utf8");
+}
+
+test fn parse_dangling_operands_error() {
+    let mut store = types.CosStore.new();
+    let res = parse_content_stream(mem.str_bytes("10 20"), &mut store);
+    match res {
+        Result.Err(e) => {
+            match e {
+                error.PdfError.InvalidSyntax => {}
+                _ => {
+                    debug.assert(false, "expected InvalidSyntax");
+                }
+            }
+        }
+        Result.Ok(_) => {
+            debug.assert(false, "expected dangling operand error");
+        }
+    }
+}
+
+test fn builder_extreme_floats_no_scientific_notation() {
+    let mut b = ContentBuilder.new();
+    b.set_line_width(0.0000001);
+    b.move_to(1000000000000000000.0, -0.0000015);
+    let bytes = b.finish();
+    for cp in &bytes {
+        let c = *cp;
+        debug.assert(c != 0x65 && c != 0x45, "no scientific notation in content stream");
+    }
+    let mut store = types.CosStore.new();
+    let ops = parse_content_stream(bytes.as_slice(), &mut store).unwrap();
+    debug.assert(ops.len() == 2, "expected 2 ops");
+}
+
+test fn builder_show_hex_bytes_roundtrip() {
+    let mut b = ContentBuilder.new();
+    b.begin_text();
+    b.set_font("EF1", 12.0);
+    let raw: [u8; 4] = [0x00, 0x01, 0x0A, 0xFF];
+    b.show_hex_bytes(&raw);
+    b.end_text();
+    let bytes = b.finish();
+
+    let mut store = types.CosStore.new();
+    let ops = parse_content_stream(bytes.as_slice(), &mut store).unwrap();
+    debug.assert(ops.len() == 4, "BT Tf Tj ET");
+    debug.assert(ops[2].operator.as_str().eq("Tj"), "Tj operator");
+    match store.get(ops[2].operands[0]) {
+        types.CosObj.Str(s) => {
+            debug.assert(s.as_slice().eq(&raw), "hex string bytes roundtrip");
+        }
+        _ => {
+            debug.assert(false, "expected Str operand");
+        }
+    }
+}
+
+test fn builder_marked_content_bdc_emc_and_text_extraction() {
+    let mut b = ContentBuilder.new();
+    b.begin_marked_content_oc("OC1");
+    b.begin_marked_content_mcid("H1", 0);
+    b.begin_text();
+    b.set_font("F1", 14.0);
+    b.text_move(72.0, 700.0);
+    b.show_text("Tagged Title");
+    b.end_text();
+    b.end_marked_content();
+    b.end_marked_content();
+    let bytes = b.finish();
+
+    let mut store = types.CosStore.new();
+    let ops = parse_content_stream(bytes.as_slice(), &mut store).unwrap();
+    debug.assert(ops.len() == 9, "2 BDC + BT Tf Td Tj ET + 2 EMC");
+    debug.assert(ops[0].operator.as_str().eq("BDC"), "first BDC");
+    debug.assert(ops[1].operator.as_str().eq("BDC"), "second BDC");
+    debug.assert(ops[7].operator.as_str().eq("EMC"), "first EMC");
+    debug.assert(ops[8].operator.as_str().eq("EMC"), "second EMC");
+
+    let text = extract_text(ops.as_slice(), &store);
+    debug.assert(text.as_str().eq("Tagged Title"), "text inside BDC/EMC extracted");
+}
+
+test fn parse_inline_image_abbreviations_and_binary_payload() {
+    let mut raw = vec.Vec::<u8>.new();
+    raw.extend_from_slice(mem.str_bytes("q BI /W 2 /H 2 /BPC 8 /CS /RGB /F [/A85 /Fl] /DP << /Columns 2 >> /IM false /D [0 1 0 1 0 1] ID "));
+    // Start payload with TAB (0x09) and include CR, LF, SPACE, NUL, and 0xFF to verify exact 12-byte capture.
+    let pixels: [u8; 12] = [
+        0x09, 0x00, 0x20,
+        0x0A, 0x0D, 0xFF,
+        0x45, 0x49, 0x41, // "EIA" (not "EI" + ws/delim)
+        0x10, 0x20, 0x30,
+    ];
+    raw.extend_from_slice(&pixels);
+    raw.extend_from_slice(mem.str_bytes(" EI Q"));
+
+    let mut store = types.CosStore.new();
+    let ops = parse_content_stream(raw.as_slice(), &mut store).unwrap();
+    debug.assert(ops.len() == 3, "q, BI, Q");
+    debug.assert(ops[0].operator.as_str().eq("q"), "op 0 is q");
+    debug.assert(ops[1].operator.as_str().eq("BI"), "op 1 is BI");
+    debug.assert(ops[1].operands.len() == 1, "BI has 1 stream operand");
+    debug.assert(ops[2].operator.as_str().eq("Q"), "op 2 is Q");
+
+    let stm_id = ops[1].operands[0];
+    debug.assert(store.dict_get_int(stm_id, "Width").unwrap() == 2, "expanded /Width");
+    debug.assert(store.dict_get_int(stm_id, "Height").unwrap() == 2, "expanded /Height");
+    debug.assert(store.dict_get_int(stm_id, "BitsPerComponent").unwrap() == 8, "expanded /BitsPerComponent");
+    debug.assert(store.dict_get_name(stm_id, "ColorSpace").unwrap().eq("DeviceRGB"), "expanded /DeviceRGB");
+    debug.assert(!store.dict_get_bool(stm_id, "ImageMask").unwrap(), "expanded /ImageMask");
+    debug.assert(store.dict_get(stm_id, "Decode").is_some(), "expanded /Decode");
+    debug.assert(store.dict_get(stm_id, "DecodeParms").is_some(), "expanded /DecodeParms");
+
+    match store.dict_get(stm_id, "Filter") {
+        Option.Some(fid) => {
+            match store.get(fid) {
+                types.CosObj.Array(arr) => {
+                    debug.assert(arr.len() == 2, "Filter array len 2");
+                    match store.get(arr[0]) {
+                        types.CosObj.Name(s) => {
+                            debug.assert(s.as_str().eq("ASCII85Decode"), "expanded /A85");
+                        }
+                        _ => { debug.assert(false, "expected Name A85"); }
+                    }
+                    match store.get(arr[1]) {
+                        types.CosObj.Name(s) => {
+                            debug.assert(s.as_str().eq("FlateDecode"), "expanded /Fl");
+                        }
+                        _ => { debug.assert(false, "expected Name Fl"); }
+                    }
+                }
+                _ => { debug.assert(false, "expected Filter array"); }
+            }
+        }
+        Option.None => { debug.assert(false, "expected Filter"); }
+    }
+
+    match store.get(stm_id) {
+        types.CosObj.Stream(st) => {
+            debug.assert(st.data.len() == 12, "exact 12-byte inline image payload");
+            debug.assert(st.data.as_slice().eq(&pixels), "exact payload bytes match");
+        }
+        _ => { debug.assert(false, "expected Stream"); }
+    }
+}
+
+test fn parse_content_stream_packed_matches_unpacked() {
+    let mut raw = vec.Vec::<u8>.new();
+    raw.extend_from_slice(mem.str_bytes("q 0 0.5 1 rg BT (Hi)' 1 2 (Q) \" [(A) -20 (B)] TJ ET true false null BX BI /W 1 /H 1 /BPC 8 /CS /G ID "));
+    raw.push(0x80);
+    raw.extend_from_slice(mem.str_bytes(" EI Q"));
+
+    let mut store1 = types.CosStore.new();
+    let ops = parse_content_stream(raw.as_slice(), &mut store1).unwrap();
+    let mut store2 = types.CosStore.new();
+    let packed = parse_content_stream_packed(raw.as_slice(), &mut store2).unwrap();
+
+    debug.assert(packed.ops.len() == ops.len(), "op count matches");
+    for i in 0..ops.len() {
+        let p = packed.ops[i];
+        let expected_tag = pack_op_tag(ops[i].operator.as_bytes());
+        debug.assert(p.tag == expected_tag, "packed op tag matches");
+        debug.assert((p.op_len as usize) == ops[i].operands.len(), "packed op operand count matches");
+    }
+
+    // Verify true/false/null operands before BX
+    let bx_idx = ops.len() - 3;
+    let bx = packed.ops[bx_idx];
+    debug.assert(bx.op_len == 3, "BX received true, false, null");
+    let b0 = packed.operands[bx.op_start as usize];
+    let b1 = packed.operands[(bx.op_start as usize) + 1];
+    let b2 = packed.operands[(bx.op_start as usize) + 2];
+    match store2.get(b0) {
+        types.CosObj.Bool(v) => { debug.assert(*v, "true operand"); }
+        _ => { debug.assert(false, "expected true"); }
+    }
+    match store2.get(b1) {
+        types.CosObj.Bool(v) => { debug.assert(!(*v), "false operand"); }
+        _ => { debug.assert(false, "expected false"); }
+    }
+    match store2.get(b2) {
+        types.CosObj.Null => {}
+        _ => { debug.assert(false, "expected null"); }
+    }
+
+    // Verify BI payload byte
+    let bi = packed.ops[ops.len() - 2];
+    debug.assert(bi.tag == OP_BI && bi.op_len == 1, "packed BI tag and len");
+    match store2.get(packed.operands[bi.op_start as usize]) {
+        types.CosObj.Stream(st) => {
+            debug.assert(st.data.len() == 1 && st.data[0] == 0x80, "packed BI payload matches");
+        }
+        _ => { debug.assert(false, "expected BI stream"); }
+    }
+
+    // Verify dangling operands fail identically
+    let mut store3 = types.CosStore.new();
+    debug.assert(parse_content_stream_packed(mem.str_bytes("10 20"), &mut store3).is_err(), "dangling operands return Err");
+    let lenient = parse_content_stream_packed_lenient(mem.str_bytes("0 0 1 rg 1 2 3 4 re f 7 ) 10 20 m q"), &mut store3);
+    debug.assert(lenient.ops.len() == 5 && lenient.operands.len() == 9, "lenient skips the broken operator");
+    let flood = parse_content_stream_packed_lenient(mem.str_bytes("q ) ) ) ) ) ) ) ) ) ) ) ) ) ) ) ) ) ) Q"), &mut store3);
+    debug.assert(flood.ops.len() == 1, "lenient gives up after too many errors");
+    let dangling = parse_content_stream_packed_lenient(mem.str_bytes("q 1 0 0 1 5 5 cm Q 10 20"), &mut store3);
+    debug.assert(dangling.ops.len() == 3 && dangling.operands.len() == 6, "lenient drops dangling operands");
+}

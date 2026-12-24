@@ -1,0 +1,437 @@
+// Imports a page of another PDF as a form XObject, with everything it refers to. Equal objects are written once per
+// document, because a drawing that repeats on every page brings the same fonts and images each time.
+
+import file;
+import jpeg;
+import num;
+import pdf.cos.doc as cos;
+import pdf.cos.types;
+import pdf.cos.writer;
+import pdf.error;
+import std.idx;
+import std.map;
+import std.string;
+import std.vec;
+
+const MAX_DEPTH: u32 = 100;
+
+type Obj = idx.Id<types.ObjSlot>;
+
+// Rectangles and points of a form are in its upright box: origin at the bottom left, y up.
+pub struct Link {
+    pub rect: [f64; 4],
+    pub text: string.String,
+    pub uri: bool,
+}
+
+pub struct Dest {
+    pub x: f64,
+    pub y: f64,
+    pub name: string.String,
+}
+
+pub struct Form {
+    pub num: u32,
+    pub w: f64,
+    pub h: f64,
+    pub links: vec.Vec<Link>,
+    pub dests: vec.Vec<Dest>,
+}
+
+struct Copy {
+    src: cos.PdfDocument,
+    // Numbers in the new file by number in the old one; 0 while the object is being copied.
+    nums: map.HashMap<u32, u32>,
+    // The document is made for our own renderer, which must be able to decode each image.
+    raster: bool,
+}
+
+fn bad(_e: error.PdfError) -> file.Fail {
+    return file.fail(file.ERR_FORMAT, "the PDF cannot be read");
+}
+
+fn format(text: &str) -> file.Fail {
+    return file.fail(file.ERR_FORMAT, text);
+}
+
+rec fn copy_object(c: &mut Copy, f: &mut file.File, old: u32, depth: u32) -> Result<u32, file.Fail> {
+    match c.nums.get(&old) {
+        Option.Some(n) => {
+            if *n != 0 {
+                return Result.Ok(*n);
+            }
+            // A cycle: the object gets its number now and is written under it later.
+            let made = f.reserve();
+            let _ = c.nums.insert(old, made);
+            return Result.Ok(made);
+        }
+        Option.None => {}
+    }
+    let _ = c.nums.insert(old, 0);
+    let mut body = vec.Vec::<u8>.new();
+    match c.src.get_object(old) {
+        Result.Ok(id) => { copy_value(c, f, id, &mut body, depth + 1)?; }
+        // A reference to an object that does not exist means null.
+        Result.Err(_) => { num.push_str(&mut body, "null"); }
+    }
+    let given = match c.nums.get(&old) {
+        Option.Some(n) => *n,
+        Option.None => 0u32,
+    };
+    if given != 0 {
+        f.object(given, body.as_slice());
+        return Result.Ok(given);
+    }
+    let n = f.intern(body.as_slice());
+    let _ = c.nums.insert(old, n);
+    return Result.Ok(n);
+}
+
+rec fn copy_value(c: &mut Copy, f: &mut file.File, id: Obj, out: &mut vec.Vec<u8>, depth: u32) -> Result<(), file.Fail> {
+    if depth > MAX_DEPTH {
+        return Result.Err(format("the PDF is nested too deeply"));
+    }
+    let mut items = vec.Vec::<Obj>.new();
+    let mut entries = vec.Vec::<types.DictEntry>.new();
+    let mut kind: u8 = 0;
+    let mut target: u32 = 0;
+    match c.src.store.get(id) {
+        types.CosObj.Array(a) => {
+            kind = 1;
+            items.extend_from_slice(a.as_slice());
+        }
+        types.CosObj.Dict(d) => {
+            kind = 2;
+            entries = types.clone_dict_entries(d.as_slice());
+        }
+        types.CosObj.Stream(s) => {
+            kind = 3;
+            entries = types.clone_dict_entries(s.dict.as_slice());
+        }
+        types.CosObj.Ref(r) => {
+            kind = 4;
+            target = r.num;
+        }
+        _ => {}
+    }
+    if kind == 0 {
+        writer.write_obj(&c.src.store, id, out);
+    } else if kind == 1 {
+        out.push(91);
+        for i in 0..items.len() {
+            if i > 0 {
+                out.push(32);
+            }
+            copy_value(c, f, items[i], out, depth + 1)?;
+        }
+        out.push(93);
+    } else if kind == 4 {
+        let n = copy_object(c, f, target, depth + 1)?;
+        num.push_uint(out, n as u64);
+        num.push_str(out, " 0 R");
+    } else {
+        num.push_str(out, "<<");
+        copy_entries(c, f, entries.as_slice(), out, depth)?;
+        if kind == 3 {
+            if c.raster && !can_draw(c, id) {
+                return Result.Err(format("the PDF has an image that cannot be drawn"));
+            }
+            push_stream(c, id, out);
+        } else {
+            num.push_str(out, ">>");
+        }
+    }
+    return Result.Ok(());
+}
+
+rec fn copy_entries(c: &mut Copy, f: &mut file.File, entries: &[types.DictEntry], out: &mut vec.Vec<u8>, depth: u32) -> Result<(), file.Fail> {
+    for e in entries {
+        let key = e.key.as_str();
+        // ProcSet has had no meaning since PDF 1.4.
+        if key.eq("Length") || key.eq("ProcSet") {
+            continue;
+        }
+        writer.write_pdf_name(key, out);
+        out.push(32);
+        copy_value(c, f, e.val, out, depth + 1)?;
+    }
+    return Result.Ok(());
+}
+
+// The end of a stream's dictionary, and its data as they are.
+fn push_stream(c: &Copy, id: Obj, out: &mut vec.Vec<u8>) {
+    let data = c.src.stream_data_slice(id);
+    out.reserve(data.len() + 64);
+    num.push_str(out, "/Length ");
+    num.push_uint(out, data.len() as% u64);
+    num.push_str(out, ">>\nstream\n");
+    out.extend_from_slice(data);
+    num.push_str(out, "\nendstream");
+}
+
+fn can_draw(c: &mut Copy, id: Obj) -> bool {
+    let is_image = match c.src.store.dict_get_name(id, "Subtype") {
+        Option.Some(s) => s.eq("Image"),
+        Option.None => false,
+    };
+    if !is_image {
+        return true;
+    }
+    let w = c.src.store.dict_get_int(id, "Width").unwrap_or(0);
+    let h = c.src.store.dict_get_int(id, "Height").unwrap_or(0);
+    if w <= 0 || h <= 0 || w > (file.MAX_DRAWN_SIDE as i64) || h > (file.MAX_DRAWN_SIDE as i64) || w * h > (file.MAX_DRAWN_PIXELS as% i64) {
+        return false;
+    }
+    let is_jpeg = match c.src.store.dict_get_name(id, "Filter") {
+        Option.Some(s) => s.eq("DCTDecode"),
+        Option.None => false,
+    };
+    return !is_jpeg || jpeg.decode(c.src.stream_data_slice(id)).is_ok();
+}
+
+// A page attribute, looked up in the parents too.
+fn inherited(c: &mut Copy, page: Obj, key: &str) -> Result<Option<Obj>, file.Fail> {
+    let mut at = page;
+    for _ in 0..32u32 {
+        match c.src.store.dict_get(at, key) {
+            Option.Some(v) => { return Result.Ok(Option.Some(c.src.resolve_obj_id(v).map_err(bad)?)); }
+            Option.None => {}
+        }
+        let Option.Some(parent) = c.src.store.dict_get(at, "Parent") else {
+            break;
+        };
+        at = c.src.resolve_obj_id(parent).map_err(bad)?;
+    }
+    return Result.Ok(Option.None);
+}
+
+fn read_box(c: &mut Copy, page: Obj, key: &str) -> Result<Option<[f64; 4]>, file.Fail> {
+    let Option.Some(id) = inherited(c, page, key)? else {
+        return Result.Ok(Option.None);
+    };
+    let mut v = vec.Vec::<f64>.new();
+    let mut items = vec.Vec::<Obj>.new();
+    match c.src.store.get(id) {
+        types.CosObj.Array(a) => { items.extend_from_slice(a.as_slice()); }
+        _ => {}
+    }
+    for i in &items {
+        let r = c.src.resolve_obj_id(*i).map_err(bad)?;
+        match c.src.store.obj_as_f64(r) {
+            Option.Some(x) => { v.push(x); }
+            Option.None => {}
+        }
+    }
+    if v.len() != 4 {
+        return Result.Ok(Option.None);
+    }
+    return Result.Ok(Option.Some([v[0].min(v[2]), v[1].min(v[3]), v[0].max(v[2]), v[1].max(v[3])]));
+}
+
+fn apply(m: &[f64; 6], x: f64, y: f64) -> (f64, f64) {
+    return (x * m[0] + y * m[2] + m[4], x * m[1] + y * m[3] + m[5]);
+}
+
+// The bytes of a string or name.
+fn text_of(c: &mut Copy, dict: Obj, key: &str) -> Result<Option<string.String>, file.Fail> {
+    let Option.Some(raw) = c.src.store.dict_get(dict, key) else {
+        return Result.Ok(Option.None);
+    };
+    let id = c.src.resolve_obj_id(raw).map_err(bad)?;
+    return Result.Ok(match c.src.store.get(id) {
+        types.CosObj.Name(s) => Option.Some(string.String.from_str(s.as_str())),
+        types.CosObj.Str(b) => match string.String.from_utf8(vec.Vec.from_slice(b.as_slice())) {
+            Result.Ok(s) => Option.Some(s),
+            Result.Err(_) => Option.None,
+        },
+        _ => Option.None,
+    });
+}
+
+fn read_links(c: &mut Copy, page: Obj, m: &[f64; 6], links: &mut vec.Vec<Link>) -> Result<(), file.Fail> {
+    let Option.Some(raw) = c.src.store.dict_get(page, "Annots") else {
+        return Result.Ok(());
+    };
+    let id = c.src.resolve_obj_id(raw).map_err(bad)?;
+    let mut annots = vec.Vec::<Obj>.new();
+    match c.src.store.get(id) {
+        types.CosObj.Array(a) => { annots.extend_from_slice(a.as_slice()); }
+        _ => {}
+    }
+    for a in &annots {
+        let Result.Ok(annot) = c.src.resolve_obj_id(*a) else {
+            continue;
+        };
+        let is_link = match c.src.store.dict_get_name(annot, "Subtype") {
+            Option.Some(s) => s.eq("Link"),
+            Option.None => false,
+        };
+        let r = c.src.read_number_vec(annot, "Rect").map_err(bad)?;
+        if !is_link || r.len() != 4 {
+            continue;
+        }
+        let mut text = text_of(c, annot, "Dest")?;
+        let mut uri = false;
+        match c.src.store.dict_get(annot, "A") {
+            Option.Some(raw_action) => {
+                let action = c.src.resolve_obj_id(raw_action).map_err(bad)?;
+                if text.is_none() {
+                    text = text_of(c, action, "URI")?;
+                    uri = true;
+                }
+            }
+            Option.None => {}
+        }
+        match text {
+            Option.Some(t) => {
+                let (x0, y0) = apply(m, r[0] as f64, r[1] as f64);
+                let (x1, y1) = apply(m, r[2] as f64, r[3] as f64);
+                if !t.is_empty() {
+                    links.push(Link.{ rect: [x0.min(x1), y0.min(y1), x0.max(x1), y0.max(y1)], text: t, uri: uri });
+                }
+            }
+            Option.None => {}
+        }
+    }
+    return Result.Ok(());
+}
+
+// The named destinations in the catalog's /Dests that point to this page.
+fn read_dests(c: &mut Copy, page_num: u32, m: &[f64; 6], dests: &mut vec.Vec<Dest>) -> Result<(), file.Fail> {
+    let Option.Some(root) = c.src.trailer_ref("Root") else {
+        return Result.Ok(());
+    };
+    let catalog = c.src.get_object(root.num).map_err(bad)?;
+    let Option.Some(raw) = c.src.store.dict_get(catalog, "Dests") else {
+        return Result.Ok(());
+    };
+    let id = c.src.resolve_obj_id(raw).map_err(bad)?;
+    let mut entries = vec.Vec::<types.DictEntry>.new();
+    match c.src.store.get(id) {
+        types.CosObj.Dict(d) => { entries = types.clone_dict_entries(d.as_slice()); }
+        _ => {}
+    }
+    for e in &entries {
+        let target = c.src.resolve_obj_id(e.val).map_err(bad)?;
+        let mut at = vec.Vec::<Obj>.new();
+        match c.src.store.get(target) {
+            types.CosObj.Array(a) => { at.extend_from_slice(a.as_slice()); }
+            _ => {}
+        }
+        if at.len() < 4 || e.key.is_empty() {
+            continue;
+        }
+        let here = match c.src.store.get(at[0]) {
+            types.CosObj.Ref(r) => r.num == page_num,
+            _ => false,
+        };
+        let px = c.src.store.obj_as_f64(at[2]);
+        let py = c.src.store.obj_as_f64(at[3]);
+        if here && px.is_some() && py.is_some() {
+            let (x, y) = apply(m, px.unwrap_or(0.0), py.unwrap_or(0.0));
+            dests.push(Dest.{ x: x, y: y, name: string.String.from_str(e.key.as_str()) });
+        }
+    }
+    return Result.Ok(());
+}
+
+// Undone by the caller when it fails.
+pub fn import_page(f: &mut file.File, bytes: &[u8], index: u32, raster: bool) -> Result<Form, file.Fail> {
+    let src = cos.open(vec.Vec.from_slice(bytes)).map_err(bad)?;
+    let mut c = Copy.{ src: src, nums: map.HashMap::<u32, u32>.new(), raster: raster };
+    let pages = c.src.page_refs().map_err(bad)?;
+    if (index as usize) >= pages.len() {
+        return Result.Err(file.fail(file.ERR_ARGUMENT, "the PDF has no such page"));
+    }
+    let page_num = pages[index as usize].num;
+    let page = c.src.get_object(page_num).map_err(bad)?;
+
+    let media = read_box(&mut c, page, "MediaBox")?;
+    let crop = read_box(&mut c, page, "CropBox")?;
+    let Option.Some(b) = (if crop.is_some() then crop else media) else {
+        return Result.Err(format("the page has no size"));
+    };
+    let bw = b[2] - b[0];
+    let bh = b[3] - b[1];
+    if !(bw > 0.0 && bh > 0.0) || !bw.is_finite() || !bh.is_finite() {
+        return Result.Err(format("the page has no size"));
+    }
+    let turn = match inherited(&mut c, page, "Rotate")? {
+        Option.Some(r) => c.src.store.obj_as_i32(r).unwrap_or(0),
+        Option.None => 0i32,
+    };
+    let quarter = (((turn / 90) % 4) + 4) % 4;
+    let m: [f64; 6] = if quarter == 1 then [0.0, -1.0, 1.0, 0.0, -b[1], b[2]]
+        else if quarter == 2 then [-1.0, 0.0, 0.0, -1.0, b[2], b[3]]
+        else if quarter == 3 then [0.0, 1.0, -1.0, 0.0, b[3], -b[0]]
+        else [1.0, 0.0, 0.0, 1.0, -b[0], -b[1]];
+
+    let mut links = vec.Vec::<Link>.new();
+    let mut dests = vec.Vec::<Dest>.new();
+    read_links(&mut c, page, &m, &mut links)?;
+    read_dests(&mut c, page_num, &m, &mut dests)?;
+
+    let mut body = vec.Vec::<u8>.new();
+    num.push_str(&mut body, "<</Type/XObject/Subtype/Form/BBox[");
+    num.push_nums(&mut body, &b, 5, "]");
+    if quarter != 0 || b[0] != 0.0 || b[1] != 0.0 {
+        num.push_str(&mut body, "/Matrix[");
+        num.push_nums(&mut body, &m, 5, "]");
+    }
+    num.push_str(&mut body, "/Resources ");
+    match inherited(&mut c, page, "Resources")? {
+        Option.Some(r) => { copy_value(&mut c, f, r, &mut body, 1)?; }
+        Option.None => { num.push_str(&mut body, "<<>>"); }
+    }
+    match c.src.store.dict_get(page, "Group") {
+        Option.Some(g) => {
+            num.push_str(&mut body, "/Group ");
+            copy_value(&mut c, f, g, &mut body, 1)?;
+        }
+        Option.None => {}
+    }
+
+    let mut parts = vec.Vec::<Obj>.new();
+    match c.src.store.dict_get(page, "Contents") {
+        Option.Some(raw) => {
+            let id = c.src.resolve_obj_id(raw).map_err(bad)?;
+            match c.src.store.get(id) {
+                types.CosObj.Array(a) => { parts.extend_from_slice(a.as_slice()); }
+                types.CosObj.Stream(_) => { parts.push(id); }
+                _ => {}
+            }
+        }
+        Option.None => {}
+    }
+    if parts.len() == 1 {
+        let id = c.src.resolve_obj_id(parts[0]).map_err(bad)?;
+        let types.CosObj.Stream(s) = c.src.store.get(id) else {
+            return Result.Err(format("the page has no content"));
+        };
+        let entries = types.clone_dict_entries(s.dict.as_slice());
+        copy_entries(&mut c, f, entries.as_slice(), &mut body, 1)?;
+        push_stream(&c, id, &mut body);
+    } else {
+        // Several streams are one stream whose pieces may end between any two tokens.
+        let mut content = vec.Vec::<u8>.new();
+        for p in &parts {
+            let id = c.src.resolve_obj_id(*p).map_err(bad)?;
+            content.extend_from_slice(c.src.decode_stream(id).map_err(bad)?.as_slice());
+            content.push(10);
+        }
+        num.push_str(&mut body, "/Length ");
+        num.push_uint(&mut body, content.len() as% u64);
+        num.push_str(&mut body, ">>\nstream\n");
+        body.extend_from_slice(content.as_slice());
+        num.push_str(&mut body, "\nendstream");
+    }
+
+    let turned = quarter == 1 || quarter == 3;
+    return Result.Ok(Form.{
+        num: f.intern(body.as_slice()),
+        w: if turned then bh else bw,
+        h: if turned then bw else bh,
+        links: links,
+        dests: dests,
+    });
+}

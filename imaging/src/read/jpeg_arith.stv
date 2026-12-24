@@ -1,0 +1,309 @@
+// Arithmetic coding of JPEG (T.81, annexes D, F and G), as libjpeg-turbo decodes it: behind a marker the data reads as zero bits,
+// and after an impossible value the scan gets nothing more until the next restart.
+
+import read.jpeg_bits as coded;
+import std.vec;
+
+// Table D.3. Probability << 16 | next state after the likely symbol << 8 | does the likely symbol change << 7 | next state after the
+// other one. The last state stays as it is, for symbols that are equally likely.
+static STATES: [u32; 114] = [
+    0x5A1D0181, 0x2586020E, 0x11140310, 0x080B0412, 0x03D80514, 0x01DA0617, 0x00E50719, 0x006F081C, 0x0036091E, 0x001A0A21,
+    0x000D0B23, 0x00060C09, 0x00030D0A, 0x00010D0C, 0x5A7F0F8F, 0x3F251024, 0x2CF21126, 0x207C1227, 0x17B91328, 0x1182142A,
+    0x0CEF152B, 0x09A1162D, 0x072F172E, 0x055C1830, 0x04061931, 0x03031A33, 0x02401B34, 0x01B11C36, 0x01441D38, 0x00F51E39,
+    0x00B71F3B, 0x008A203C, 0x0068213E, 0x004E223F, 0x003B2320, 0x002C0921, 0x5AE125A5, 0x484C2640, 0x3A0D2741, 0x2EF12843,
+    0x261F2944, 0x1F332A45, 0x19A82B46, 0x15182C48, 0x11772D49, 0x0E742E4A, 0x0BFB2F4B, 0x09F8304D, 0x0861314E, 0x0706324F,
+    0x05CD3330, 0x04DE3432, 0x040F3532, 0x03633633, 0x02D43734, 0x025C3835, 0x01F83936, 0x01A43A37, 0x01603B38, 0x01253C39,
+    0x00F63D3A, 0x00CB3E3B, 0x00AB3F3D, 0x008F203D, 0x5B1241C1, 0x4D044250, 0x412C4351, 0x37D84452, 0x2FE84553, 0x293C4654,
+    0x23794756, 0x1EDF4857, 0x1AA94957, 0x174E4A48, 0x14244B48, 0x119C4C4A, 0x0F6B4D4A, 0x0D514E4B, 0x0BB64F4D, 0x0A40304D,
+    0x583251D0, 0x4D1C5258, 0x438E5359, 0x3BDD545A, 0x34EE555B, 0x2EAE565C, 0x299A575D, 0x25164756, 0x557059D8, 0x4CA95A5F,
+    0x44D95B60, 0x3E225C61, 0x38245D63, 0x32B45E63, 0x2E17565D, 0x56A860DF, 0x4F466165, 0x47E56266, 0x41CF6367, 0x3C3D6468,
+    0x375E5D63, 0x52316669, 0x4C0F676A, 0x4639686B, 0x415E6367, 0x56276AE9, 0x50E76B6C, 0x4B85676D, 0x55976D6E, 0x504F6B6F,
+    0x5A106FEE, 0x55226D70, 0x59EB6FF0, 0x5A1D7171,
+];
+
+const EVEN: u8 = 113;
+// Contexts of one DC and one AC table, and of both for each of the 16 numbers.
+const DC_SIZE: usize = 64;
+const AC_SIZE: usize = 256;
+const SIZE: usize = 320;
+// Where the contexts for large values start: DC, and AC for the lower and the higher coefficients.
+const LARGE_DC: usize = 20;
+const LARGE_LOW: usize = 189;
+const LARGE_HIGH: usize = 217;
+
+// The settings of the DAC marker for each table.
+pub struct Conditions {
+    lower: [u32; 16],
+    upper: [u32; 16],
+    split: [usize; 16],
+}
+
+impl Copy for Conditions {}
+
+impl Conditions {
+    pub fn new() -> Conditions {
+        return Conditions.{ lower: [0; 16], upper: [1; 16], split: [5; 16] };
+    }
+
+    pub fn set(&mut self, b: &[u8]) -> bool {
+        for i in 0..b.len() / 2 {
+            let t = b[i * 2] as usize;
+            let v = b[i * 2 + 1] as u32;
+            if t > 31 || (t < 16 && (v & 15) > (v >> 4)) {
+                return false;
+            }
+            if t < 16 {
+                self.lower[t] = v & 15;
+                self.upper[t] = v >> 4;
+            } else {
+                self.split[t - 16] = v as usize;
+            }
+        }
+        return b.len() % 2 == 0;
+    }
+}
+
+pub struct Decoder {
+    conditions: Conditions,
+    contexts: vec.Vec<u8>,
+    // The registers of the standard, and how many bits of `code` are not used yet. -16 at the start.
+    code: u64,
+    range: u32,
+    count: i32,
+    last_dc: [i32; 4],
+    previous: [usize; 4],
+    // The data makes no sense.
+    pub failed: bool,
+}
+
+impl Decoder {
+    pub fn new(conditions: Conditions) -> Decoder {
+        return Decoder.{
+            conditions: conditions,
+            contexts: vec.Vec::<u8>.zeroed(16 * SIZE),
+            code: 0,
+            range: 0,
+            count: -16,
+            last_dc: [0; 4],
+            previous: [0; 4],
+            failed: false,
+        };
+    }
+
+    // At a restart marker everything starts again.
+    pub fn restart(&mut self) {
+        self.contexts.as_mut_slice().fill(0);
+        self.code = 0;
+        self.range = 0;
+        self.count = -16;
+        self.last_dc = [0; 4];
+        self.previous = [0; 4];
+        self.failed = false;
+    }
+
+    fn next_byte(&mut self, b: &mut coded.Bits, file: &[u8]) -> u64 {
+        if b.marker != 0 {
+            return 0;
+        }
+        if b.at >= file.len() {
+            b.cut = true;
+            return 0;
+        }
+        let v = file[b.at];
+        b.at += 1;
+        if v != 0xFF {
+            return v as u64;
+        }
+        while b.at < file.len() && file[b.at] == 0xFF {
+            b.at += 1;
+        }
+        if b.at >= file.len() {
+            b.cut = true;
+            return 0;
+        }
+        b.at += 1;
+        if file[b.at - 1] == 0 {
+            return 255;
+        }
+        b.marker = file[b.at - 1];
+        return 0;
+    }
+
+    // Reads and updates one context.
+    fn step(&mut self, b: &mut coded.Bits, file: &[u8], state: u8) -> (bool, u8) {
+        while self.range < 0x8000 {
+            self.count -= 1;
+            if self.count < 0 {
+                self.code = (self.code << 8) | self.next_byte(b, file);
+                self.count += 8;
+                if self.count < 0 {
+                    self.count += 1;
+                    if self.count == 0 {
+                        self.range = 0x8000;
+                    }
+                }
+            }
+            self.range = self.range << 1;
+        }
+        let entry = STATES[((state & 127) as usize).min(113)];
+        let likely = state & 128;
+        let share = entry >> 16;
+        let after_likely = likely ^ (((entry >> 8) & 127) as% u8);
+        let after_other = likely ^ ((entry & 255) as% u8);
+        self.range -= share;
+        let limit = (self.range as u64) <<% (self.count as% u64);
+        if self.code >= limit {
+            self.code -= limit;
+            let exchanged = self.range < share;
+            self.range = share;
+            return if exchanged then (likely != 0, after_likely) else (likely == 0, after_other);
+        }
+        if self.range < 0x8000 {
+            return if self.range < share then (likely == 0, after_other) else (likely != 0, after_likely);
+        }
+        return (likely != 0, state);
+    }
+
+    fn bit(&mut self, b: &mut coded.Bits, file: &[u8], context: usize) -> bool {
+        let (v, state) = self.step(b, file, self.contexts[context]);
+        self.contexts[context] = state;
+        return v;
+    }
+
+    fn even_bit(&mut self, b: &mut coded.Bits, file: &[u8]) -> bool {
+        let (v, _) = self.step(b, file, EVEN);
+        return v;
+    }
+
+    // The power of two below a value, whose contexts start at `context`; then those for its bits. None: too large.
+    fn power(&mut self, b: &mut coded.Bits, file: &[u8], start: i32, context: usize) -> Option<(i32, usize)> {
+        let mut m = start;
+        let mut at = context;
+        while self.bit(b, file, at) {
+            m = m << 1;
+            if m == 0x8000 {
+                self.failed = true;
+                return Option.None;
+            }
+            at += 1;
+        }
+        return Option.Some((m, at));
+    }
+
+    fn value(&mut self, b: &mut coded.Bits, file: &[u8], power: i32, context: usize, negative: bool) -> i32 {
+        let mut v = power;
+        let mut m = power >> 1;
+        while m != 0 {
+            if self.bit(b, file, context + 14) {
+                v = v | m;
+            }
+            m = m >> 1;
+        }
+        return if negative then -v - 1 else v + 1;
+    }
+
+    // The DC value of a block of component `i`. None: the data makes no sense.
+    pub fn dc(&mut self, b: &mut coded.Bits, file: &[u8], i: usize, table: usize) -> Option<i32> {
+        let base = table * SIZE;
+        let mut at = base + self.previous[i];
+        if !self.bit(b, file, at) {
+            self.previous[i] = 0;
+            return Option.Some(self.last_dc[i]);
+        }
+        let negative = self.bit(b, file, at + 1);
+        at += if negative then 3 else 2;
+        let mut m: i32 = 0;
+        if self.bit(b, file, at) {
+            let (power, context) = self.power(b, file, 1, base + LARGE_DC)?;
+            m = power;
+            at = context;
+        }
+        let sign: usize = if negative then 4 else 0;
+        self.previous[i] = if m < ((1i32 <<% (self.conditions.lower[table] as% i32)) >> 1) then 0
+            else if m > ((1i32 <<% (self.conditions.upper[table] as% i32)) >> 1) then 12 + sign
+            else 4 + sign;
+        self.last_dc[i] = (self.last_dc[i] + self.value(b, file, m, at, negative)) & 0xFFFF;
+        return Option.Some(self.last_dc[i]);
+    }
+
+    // The coefficients of a block in the first scan that has them.
+    pub fn ac(&mut self, b: &mut coded.Bits, file: &[u8], table: usize, band: coded.Band, out: &mut [i16]) {
+        let base = table * SIZE + DC_SIZE;
+        let mut k = band.first;
+        while k <= band.last {
+            let mut at = base + 3 * (k - 1);
+            if self.bit(b, file, at) {
+                return;
+            }
+            while !self.bit(b, file, at + 1) {
+                at += 3;
+                k += 1;
+                if k > band.last {
+                    self.failed = true;
+                    return;
+                }
+            }
+            let negative = self.even_bit(b, file);
+            at += 2;
+            let mut m: i32 = 0;
+            if self.bit(b, file, at) {
+                m = 1;
+                if self.bit(b, file, at) {
+                    let large = base + (if k <= self.conditions.split[table] then LARGE_LOW else LARGE_HIGH);
+                    let Option.Some((power, context)) = self.power(b, file, 2, large) else {
+                        return;
+                    };
+                    m = power;
+                    at = context;
+                }
+            }
+            let v = self.value(b, file, m, at, negative);
+            out[coded.ZIGZAG[k] as usize] = (v <<% (band.low as% i32)) as% i16;
+            k += 1;
+        }
+    }
+
+    pub fn next_dc(&mut self, b: &mut coded.Bits, file: &[u8], low: u32, out: &mut [i16]) {
+        if self.even_bit(b, file) {
+            out[0] = out[0] | (1i16 <<% (low as% i16));
+        }
+    }
+
+    // One more bit of each coefficient.
+    pub fn next_ac(&mut self, b: &mut coded.Bits, file: &[u8], table: usize, band: coded.Band, out: &mut [i16]) {
+        let base = table * SIZE + DC_SIZE;
+        let one = 1i16 <<% (band.low as% i16);
+        // The last coefficient that is not 0 yet.
+        let mut end = band.last;
+        while end > 0 && out[coded.ZIGZAG[end] as usize] == 0 {
+            end -= 1;
+        }
+        let mut k = band.first;
+        while k <= band.last {
+            let mut at = base + 3 * (k - 1);
+            if k > end && self.bit(b, file, at) {
+                return;
+            }
+            loop {
+                let c = coded.ZIGZAG[k] as usize;
+                if out[c] != 0 {
+                    if self.bit(b, file, at + 2) {
+                        out[c] = if out[c] < 0 then out[c] -% one else out[c] +% one;
+                    }
+                    break;
+                }
+                if self.bit(b, file, at + 1) {
+                    out[c] = if self.even_bit(b, file) then -one else one;
+                    break;
+                }
+                at += 3;
+                k += 1;
+                if k > band.last {
+                    self.failed = true;
+                    return;
+                }
+            }
+            k += 1;
+        }
+    }
+}

@@ -1,0 +1,671 @@
+// PDF 1.7 (§12.4.2, §7.9.7) Page Labels (/Root -> /PageLabels number tree).
+
+import chars;
+import cos.doc;
+import cos.encrypt;
+import cos.types;
+import cos.writer;
+import doc.ops;
+import error;
+import std.debug;
+import std.idx;
+import std.map;
+import std.mem;
+import std.slice;
+import std.string;
+import std.vec;
+
+pub enum PageLabelStyle {
+    None,
+    Decimal,
+    UpperRoman,
+    LowerRoman,
+    UpperAlpha,
+    LowerAlpha,
+}
+
+impl Copy for PageLabelStyle {}
+
+pub struct PageLabelRange {
+    pub start_page: usize,
+    pub style: PageLabelStyle,
+    pub prefix: string.String,
+    pub start_num: u32,
+}
+
+pub fn style_code(style: PageLabelStyle) -> u32 {
+    return match style {
+        PageLabelStyle.None => 0,
+        PageLabelStyle.Decimal => 1,
+        PageLabelStyle.UpperRoman => 2,
+        PageLabelStyle.LowerRoman => 3,
+        PageLabelStyle.UpperAlpha => 4,
+        PageLabelStyle.LowerAlpha => 5,
+    };
+}
+
+pub fn style_from_code(code: u32) -> Option<PageLabelStyle> {
+    if code == 0 { return Option.Some(PageLabelStyle.None); }
+    if code == 1 { return Option.Some(PageLabelStyle.Decimal); }
+    if code == 2 { return Option.Some(PageLabelStyle.UpperRoman); }
+    if code == 3 { return Option.Some(PageLabelStyle.LowerRoman); }
+    if code == 4 { return Option.Some(PageLabelStyle.UpperAlpha); }
+    if code == 5 { return Option.Some(PageLabelStyle.LowerAlpha); }
+    return Option.None;
+}
+
+pub fn style_name(style: PageLabelStyle) -> &str {
+    return match style {
+        PageLabelStyle.None => "None",
+        PageLabelStyle.Decimal => "Decimal",
+        PageLabelStyle.UpperRoman => "UpperRoman",
+        PageLabelStyle.LowerRoman => "LowerRoman",
+        PageLabelStyle.UpperAlpha => "UpperAlpha",
+        PageLabelStyle.LowerAlpha => "LowerAlpha",
+    };
+}
+
+fn style_pdf_name(style: PageLabelStyle) -> &str {
+    return match style {
+        PageLabelStyle.None => "",
+        PageLabelStyle.Decimal => "D",
+        PageLabelStyle.UpperRoman => "R",
+        PageLabelStyle.LowerRoman => "r",
+        PageLabelStyle.UpperAlpha => "A",
+        PageLabelStyle.LowerAlpha => "a",
+    };
+}
+
+fn parse_label_dict(
+    d: &mut doc.PdfDocument,
+    val_raw: idx.Id<types.ObjSlot>,
+) -> Result<Option<(PageLabelStyle, string.String, u32)>, error.PdfError> {
+    let val_id = d.resolve_obj_id(val_raw)?;
+    match d.store.get(val_id) {
+        types.CosObj.Dict(_) => {}
+        _ => { return Result.Ok(Option.None); }
+    }
+
+    let mut style = PageLabelStyle.None;
+    match d.store.dict_get(val_id, "S") {
+        Option.Some(s_raw) => {
+            let s_id = d.resolve_obj_id(s_raw)?;
+            match d.store.get(s_id) {
+                types.CosObj.Name(nm) => {
+                    style = match nm.as_str() {
+                        "D" => PageLabelStyle.Decimal,
+                        "R" => PageLabelStyle.UpperRoman,
+                        "r" => PageLabelStyle.LowerRoman,
+                        "A" => PageLabelStyle.UpperAlpha,
+                        "a" => PageLabelStyle.LowerAlpha,
+                        _ => PageLabelStyle.None,
+                    };
+                }
+                _ => {}
+            }
+        }
+        Option.None => {}
+    }
+
+    let mut prefix = string.String.new();
+    match d.store.dict_get(val_id, "P") {
+        Option.Some(p_raw) => {
+            let p_id = d.resolve_obj_id(p_raw)?;
+            match d.store.get(p_id) {
+                types.CosObj.Str(bs) => {
+                    prefix = ops.decode_pdf_text_string(bs.as_slice());
+                }
+                _ => {}
+            }
+        }
+        Option.None => {}
+    }
+
+    let mut start_num: u32 = 1;
+    match d.store.dict_get(val_id, "St") {
+        Option.Some(st_raw) => {
+            let st_id = d.resolve_obj_id(st_raw)?;
+            match d.store.get(st_id) {
+                types.CosObj.Int(n) => {
+                    if *n >= 1 {
+                        start_num = if *n > 0xFFFF_FFFF then 0xFFFF_FFFF else (*n as% u32);
+                    }
+                }
+                _ => {}
+            }
+        }
+        Option.None => {}
+    }
+
+    return Result.Ok(Option.Some((style, prefix, start_num)));
+}
+
+fn read_label_ranges(
+    d: &mut doc.PdfDocument,
+    pl_raw: idx.Id<types.ObjSlot>,
+    out: &mut vec.Vec<PageLabelRange>,
+) -> Result<(), error.PdfError> {
+    let mut pairs = vec.Vec::<(idx.Id<types.ObjSlot>, idx.Id<types.ObjSlot>)>.new();
+    let mut visited = map.HashMap::<u32, bool>.new();
+    ops.collect_tree_pairs(d, pl_raw, "Nums", &mut visited, &mut pairs, 0)?;
+    for pair in &pairs {
+        let key_id = d.resolve_obj_id(pair.0)?;
+        let mut start_opt: Option<usize> = Option.None;
+        match d.store.get(key_id) {
+            types.CosObj.Int(n) => {
+                if *n >= 0 && *n <= 0xFFFF_FFFF {
+                    start_opt = Option.Some(*n as% usize);
+                }
+            }
+            _ => {}
+        }
+        match start_opt {
+            Option.Some(sp) => {
+                match parse_label_dict(d, pair.1)? {
+                    Option.Some((style, prefix, start_num)) => {
+                        out.push(
+                            PageLabelRange.{
+                                start_page: sp,
+                                style: style,
+                                prefix: prefix,
+                                start_num: start_num,
+                            },
+                        );
+                    }
+                    Option.None => {}
+                }
+            }
+            Option.None => {}
+        }
+    }
+    return Result.Ok(());
+}
+
+fn normalize_ranges(ranges: &[PageLabelRange]) -> vec.Vec<PageLabelRange> {
+    let mut deduped = vec.Vec::<PageLabelRange>.new();
+    for r in ranges {
+        let eff_st = if r.start_num >= 1 then r.start_num else 1;
+        let item = PageLabelRange.{
+            start_page: r.start_page,
+            style: r.style,
+            prefix: string.String.from_str(r.prefix.as_str()),
+            start_num: eff_st,
+        };
+        let mut found_idx: Option<usize> = Option.None;
+        for j in 0..deduped.len() {
+            if deduped[j].start_page == item.start_page {
+                found_idx = Option.Some(j);
+                break;
+            }
+        }
+        match found_idx {
+            Option.Some(j) => { deduped[j] = item; }
+            Option.None => { deduped.push(item); }
+        }
+    }
+
+    slice.sort_by(
+        deduped.as_mut_slice(),
+        fn(a: &PageLabelRange, b: &PageLabelRange) -> bool { return a.start_page < b.start_page; },
+    );
+
+    return deduped;
+}
+
+pub fn read_page_labels_from_doc(
+    d: &mut doc.PdfDocument,
+) -> Result<vec.Vec<PageLabelRange>, error.PdfError> {
+    let mut raw = vec.Vec::<PageLabelRange>.new();
+
+    let Option.Some(root_ref) = d.trailer_ref("Root") else {
+        return Result.Ok(raw);
+    };
+    let cat_id = d.get_object(root_ref.num)?;
+
+    let Option.Some(pl_raw) = d.store.dict_get(cat_id, "PageLabels") else {
+        return Result.Ok(raw);
+    };
+
+    read_label_ranges(d, pl_raw, &mut raw)?;
+    return Result.Ok(normalize_ranges(raw.as_slice()));
+}
+
+pub fn read_page_labels_maybe_pw(
+    bytes: &[u8],
+    pw_opt: Option<&[u8]>,
+) -> Result<vec.Vec<PageLabelRange>, error.PdfError> {
+    let mut d = doc.open_maybe_with_password(vec.Vec.from_slice(bytes), pw_opt)?;
+    return read_page_labels_from_doc(&mut d);
+}
+
+pub fn read_page_labels(bytes: &[u8]) -> Result<vec.Vec<PageLabelRange>, error.PdfError> {
+    return read_page_labels_maybe_pw(bytes, Option.None);
+}
+
+fn push_decimal_u64(out: &mut string.String, n: u64) {
+    out.push_str(f"{n}");
+}
+
+static ROMAN_VALS: [u64; 13] = [1000, 900, 500, 400, 100, 90, 50, 40, 10, 9, 5, 4, 1];
+static ROMAN_UPPER_SYMS: [&str; 13] = ["M", "CM", "D", "CD", "C", "XC", "L", "XL", "X", "IX", "V", "IV", "I"];
+static ROMAN_LOWER_SYMS: [&str; 13] = ["m", "cm", "d", "cd", "c", "xc", "l", "xl", "x", "ix", "v", "iv", "i"];
+
+fn push_roman_u64(out: &mut string.String, n: u64, upper: bool) {
+    if n < 1 || n > 3999 {
+        push_decimal_u64(out, n);
+        return;
+    }
+    let mut rem = n;
+    for i in 0..13usize {
+        while rem >= ROMAN_VALS[i] {
+            out.push_str(if upper then ROMAN_UPPER_SYMS[i] else ROMAN_LOWER_SYMS[i]);
+            rem = rem - ROMAN_VALS[i];
+        }
+    }
+}
+
+fn push_alpha_u64(out: &mut string.String, n: u64, upper: bool) {
+    if n < 1 {
+        push_decimal_u64(out, n);
+        return;
+    }
+    let z = n - 1;
+    let letter_idx = (z % 26) as% u8;
+    let repeat = ((z / 26) + 1) as usize;
+    let base: u8 = if upper then 0x41 else 0x61;
+    let ch_byte = base + letter_idx;
+    let buf = vec.Vec.filled(repeat, ch_byte);
+    match string.String.from_utf8(buf) {
+        Result.Ok(s) => { out.push_str(s.as_str()); }
+        Result.Err(_) => {}
+    }
+}
+
+pub fn resolve_page_labels(ranges: &[PageLabelRange], page_count: usize) -> vec.Vec<string.String> {
+    let sorted = normalize_ranges(ranges);
+    let mut out = vec.Vec::<string.String>.with_capacity(page_count);
+    let mut active_idx: Option<usize> = Option.None;
+
+    for p in 0..page_count {
+        loop {
+            let next_i = match active_idx {
+                Option.Some(cur) => cur + 1,
+                Option.None => 0,
+            };
+            if next_i < sorted.len() && sorted[next_i].start_page <= p {
+                active_idx = Option.Some(next_i);
+            } else {
+                break;
+            }
+        }
+
+        let mut label = string.String.new();
+        match active_idx {
+            Option.None => {
+                push_decimal_u64(&mut label, (p as u64) + 1);
+            }
+            Option.Some(ri) => {
+                let r = &sorted[ri];
+                label.push_str(r.prefix.as_str());
+                let offset = (p - r.start_page) as u64;
+                let st = if r.start_num >= 1 then (r.start_num as u64) else 1;
+                let num = st + offset;
+                match r.style {
+                    PageLabelStyle.None => {}
+                    PageLabelStyle.Decimal => { push_decimal_u64(&mut label, num); }
+                    PageLabelStyle.UpperRoman => { push_roman_u64(&mut label, num, true); }
+                    PageLabelStyle.LowerRoman => { push_roman_u64(&mut label, num, false); }
+                    PageLabelStyle.UpperAlpha => { push_alpha_u64(&mut label, num, true); }
+                    PageLabelStyle.LowerAlpha => { push_alpha_u64(&mut label, num, false); }
+                }
+            }
+        }
+        out.push(label);
+    }
+
+    return out;
+}
+
+static EXTRA_CATALOG_KEYS: [&str; 8] = [
+    "OCProperties",
+    "Names",
+    "StructTreeRoot",
+    "MarkInfo",
+    "PageLayout",
+    "PageMode",
+    "ViewerPreferences",
+    "Lang",
+];
+
+fn preserve_extra_catalog_entries(
+    pdf_bytes: &[u8],
+    pw_opt: Option<&[u8]>,
+    copied: &mut ops.CopiedPdf,
+    cat_id: idx.Id<types.ObjSlot>,
+) -> Result<(), error.PdfError> {
+    let mut src_doc = doc.open_maybe_with_password(vec.Vec.from_slice(pdf_bytes), pw_opt)?;
+    let src_pages = ops.collect_doc_pages(&mut src_doc)?;
+    let mut obj_map = map.HashMap::<u32, u32>.new();
+    let limit = if src_pages.len() < copied.page_refs.len() then src_pages.len() else copied.page_refs.len();
+    for i in 0..limit {
+        let _ = obj_map.insert(src_pages[i].page_num, copied.page_refs[i].num);
+    }
+
+    let mut extra = vec.Vec::<(string.String, idx.Id<types.ObjSlot>)>.new();
+    match src_doc.trailer_ref("Root") {
+        Option.Some(src_root_ref) => {
+            let _ = obj_map.insert(src_root_ref.num, copied.cat_ref.num);
+            let src_cat_id = src_doc.get_object(src_root_ref.num)?;
+            for key_ref in &EXTRA_CATALOG_KEYS {
+                let key = *key_ref;
+                match src_doc.store.dict_get(src_cat_id, key) {
+                    Option.Some(raw_val) => {
+                        let copied_val = ops.copy_obj_tree(
+                            &mut src_doc,
+                            raw_val,
+                            &mut copied.store,
+                            &mut copied.objs,
+                            &mut obj_map,
+                            &mut copied.next_obj_num,
+                            0,
+                        )?;
+                        extra.push((string.String.from_str(key), copied_val));
+                    }
+                    Option.None => {}
+                }
+            }
+        }
+        Option.None => {}
+    }
+
+    if !extra.is_empty() {
+        match copied.store.get_mut(cat_id) {
+            types.CosObj.Dict(es) => {
+                for e in &extra {
+                    types.entries_set(es, e.0.as_str(), e.1);
+                }
+            }
+            _ => {}
+        }
+    }
+    return Result.Ok(());
+}
+
+fn build_page_labels_dict(store: &mut types.CosStore, sorted: &[PageLabelRange]) -> idx.Id<types.ObjSlot> {
+    let mut nums_arr = vec.Vec::<idx.Id<types.ObjSlot>>.with_capacity(sorted.len() * 2);
+    for r in sorted {
+        nums_arr.push(store.add_int(r.start_page as% i64));
+
+        let mut ldict = vec.Vec::<types.DictEntry>.new();
+        let sname = style_pdf_name(r.style);
+        if sname.len() > 0 {
+            types.entries_set(&mut ldict, "S", store.add_name(sname));
+        }
+        if !r.prefix.is_empty() {
+            let enc_p = ops.encode_pdf_text_string(r.prefix.as_str());
+            types.entries_set(&mut ldict, "P", store.add_str_vec(enc_p));
+        }
+        let st_val = if r.start_num >= 1 then r.start_num else 1;
+        if st_val != 1 {
+            types.entries_set(&mut ldict, "St", store.add_int(st_val as% i64));
+        }
+        nums_arr.push(store.add_dict(ldict));
+    }
+
+    let mut pl_dict = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut pl_dict, "Nums", store.add_array(nums_arr));
+    return store.add_dict(pl_dict);
+}
+
+pub fn try_set_page_labels_incremental(
+    d: &mut doc.PdfDocument,
+    ranges: &[PageLabelRange],
+) -> Result<Option<(vec.Vec<u8>, vec.Vec<(u32, u16, usize)>, u32)>, error.PdfError> {
+    let Option.Some(meta) = d.prepare_incremental() else {
+        return Result.Ok(Option.None);
+    };
+
+    let cat_id = d.get_object(meta.root_ref.num)?;
+    let mut next_num: u32 = meta.next_num;
+    let mut tmp_store = types.CosStore.new();
+    let mut updated_objs = vec.Vec::<writer.IndirectObj>.new();
+    let cloned_cat_id = doc.clone_cos_obj_shallow(&d.store, d.src_bytes(), &mut tmp_store, cat_id, 0);
+
+    let sorted = normalize_ranges(ranges);
+    if sorted.is_empty() {
+        match tmp_store.get_mut(cloned_cat_id) {
+            types.CosObj.Dict(es) => { types.entries_remove(es, "PageLabels"); }
+            _ => { return Result.Ok(Option.None); }
+        }
+    } else {
+        let pl_dict_id = build_page_labels_dict(&mut tmp_store, sorted.as_slice());
+        let pl_ref = types.ObjRef.{ num: next_num, gen: 0 };
+        next_num = next_num + 1;
+        updated_objs.push(writer.IndirectObj.{ obj_ref: pl_ref, id: pl_dict_id });
+        let pl_ref_id = tmp_store.add_ref(pl_ref);
+        match tmp_store.get_mut(cloned_cat_id) {
+            types.CosObj.Dict(es) => { types.entries_set(es, "PageLabels", pl_ref_id); }
+            _ => { return Result.Ok(Option.None); }
+        }
+    }
+
+    updated_objs.push(writer.IndirectObj.{ obj_ref: meta.root_ref, id: cloned_cat_id });
+    let res = d.finalize_incremental(meta, &mut tmp_store, updated_objs.as_slice(), next_num)?;
+    return Result.Ok(Option.Some(res));
+}
+
+pub fn set_page_labels_maybe_pw(
+    bytes: &[u8],
+    pw_opt: Option<&[u8]>,
+    ranges: &[PageLabelRange],
+) -> Result<vec.Vec<u8>, error.PdfError> {
+    let mut copied = ops.copy_all_pages_catalog_maybe_pw(bytes, pw_opt, ops.KEEP_CATALOG_LAYERS | ops.KEEP_CATALOG_VIEW | ops.KEEP_CATALOG_NAMES | ops.KEEP_CATALOG_STRUCT)?;
+    let cat_id = ops.find_dst_obj_id(copied.objs.as_slice(), copied.cat_ref.num).ok_or(error.PdfError.ObjectNotFound)?;
+
+    preserve_extra_catalog_entries(bytes, pw_opt, &mut copied, cat_id)?;
+
+    let sorted = normalize_ranges(ranges);
+    if !sorted.is_empty() {
+        let pl_dict_id = build_page_labels_dict(&mut copied.store, sorted.as_slice());
+        let pl_ref = types.ObjRef.{ num: copied.next_obj_num, gen: 0 };
+        copied.next_obj_num = copied.next_obj_num + 1;
+        copied.objs.push(writer.IndirectObj.{ obj_ref: pl_ref, id: pl_dict_id });
+
+        let pl_ref_id = copied.store.add_ref(pl_ref);
+        match copied.store.get_mut(cat_id) {
+            types.CosObj.Dict(es) => {
+                types.entries_set(es, "PageLabels", pl_ref_id);
+            }
+            _ => {}
+        }
+    }
+
+    return Result.Ok(writer.write_pdf(&copied.store, copied.objs.as_slice(), copied.cat_ref, copied.info_ref));
+}
+
+pub fn set_page_labels(bytes: &[u8], ranges: &[PageLabelRange]) -> Result<vec.Vec<u8>, error.PdfError> {
+    return set_page_labels_maybe_pw(bytes, Option.None, ranges);
+}
+
+// ============================================================================
+// Unit tests
+// ============================================================================
+
+fn build_n_page_test_pdf(n: usize) -> vec.Vec<u8> {
+    let mut store = types.CosStore.new();
+    let cat_ref = types.ObjRef.{ num: 1, gen: 0 };
+    let pages_ref = types.ObjRef.{ num: 2, gen: 0 };
+    let info_ref = types.ObjRef.{ num: 3, gen: 0 };
+
+    let mut kids = vec.Vec::<idx.Id<types.ObjSlot>>.with_capacity(n);
+    let mut objs = vec.Vec::<writer.IndirectObj>.new();
+
+    let mut cat = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut cat, "Type", store.add_name("Catalog"));
+    types.entries_set(&mut cat, "Pages", store.add_ref(pages_ref));
+
+    // Add /Outlines and /Names -> /EmbeddedFiles and /OCProperties to verify preservation
+    let ol_ref = types.ObjRef.{ num: 4, gen: 0 };
+    let ol_item_ref = types.ObjRef.{ num: 5, gen: 0 };
+    let p0_ref = types.ObjRef.{ num: 6, gen: 0 };
+
+    types.entries_set(&mut cat, "Outlines", store.add_ref(ol_ref));
+
+    let mut ocg_dict = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut ocg_dict, "Type", store.add_name("OCG"));
+    types.entries_set(&mut ocg_dict, "Name", store.add_str(mem.str_bytes("Layer1")));
+    let ocg_ref = types.ObjRef.{ num: (6 + n) as% u32, gen: 0 };
+    let mut ocg_arr = vec.Vec::<idx.Id<types.ObjSlot>>.new();
+    ocg_arr.push(store.add_ref(ocg_ref));
+    let mut oc_d = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut oc_d, "ON", store.add_array(vec.Vec::<idx.Id<types.ObjSlot>>.new()));
+    let mut oc_props = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut oc_props, "OCGs", store.add_array(ocg_arr));
+    types.entries_set(&mut oc_props, "D", store.add_dict(oc_d));
+    types.entries_set(&mut cat, "OCProperties", store.add_dict(oc_props));
+
+    let mut ef_stm_dict = vec.Vec::<types.DictEntry>.new();
+    let ef_data = mem.str_bytes("hello");
+    types.entries_set(&mut ef_stm_dict, "Type", store.add_name("EmbeddedFile"));
+    types.entries_set(&mut ef_stm_dict, "Length", store.add_int(ef_data.len() as% i64));
+    let ef_stm_ref = types.ObjRef.{ num: (7 + n) as% u32, gen: 0 };
+    let mut ef_map = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut ef_map, "F", store.add_ref(ef_stm_ref));
+    let mut fs_dict = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut fs_dict, "Type", store.add_name("Filespec"));
+    types.entries_set(&mut fs_dict, "F", store.add_str(mem.str_bytes("note.txt")));
+    types.entries_set(&mut fs_dict, "EF", store.add_dict(ef_map));
+    let mut ef_names = vec.Vec::<idx.Id<types.ObjSlot>>.new();
+    ef_names.push(store.add_str(mem.str_bytes("note.txt")));
+    ef_names.push(store.add_dict(fs_dict));
+    let mut ef_tree = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut ef_tree, "Names", store.add_array(ef_names));
+    let mut names_dict = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut names_dict, "EmbeddedFiles", store.add_dict(ef_tree));
+    types.entries_set(&mut cat, "Names", store.add_dict(names_dict));
+
+    objs.push(writer.IndirectObj.{ obj_ref: cat_ref, id: store.add_dict(cat) });
+    objs.push(writer.IndirectObj.{ obj_ref: pages_ref, id: store.add_null() });
+
+    let mut info_d = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut info_d, "Title", store.add_str(mem.str_bytes("LabelDoc")));
+    objs.push(writer.IndirectObj.{ obj_ref: info_ref, id: store.add_dict(info_d) });
+
+    let mut ol_d = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut ol_d, "Type", store.add_name("Outlines"));
+    types.entries_set(&mut ol_d, "First", store.add_ref(ol_item_ref));
+    types.entries_set(&mut ol_d, "Last", store.add_ref(ol_item_ref));
+    types.entries_set(&mut ol_d, "Count", store.add_int(1));
+    objs.push(writer.IndirectObj.{ obj_ref: ol_ref, id: store.add_dict(ol_d) });
+
+    let mut ol_dest = vec.Vec::<idx.Id<types.ObjSlot>>.new();
+    ol_dest.push(store.add_ref(p0_ref));
+    ol_dest.push(store.add_name("Fit"));
+    let mut ol_item = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut ol_item, "Title", store.add_str(mem.str_bytes("Intro")));
+    types.entries_set(&mut ol_item, "Parent", store.add_ref(ol_ref));
+    types.entries_set(&mut ol_item, "Dest", store.add_array(ol_dest));
+    objs.push(writer.IndirectObj.{ obj_ref: ol_item_ref, id: store.add_dict(ol_item) });
+
+    for i in 0..n {
+        let p_ref = types.ObjRef.{ num: (6 + i) as% u32, gen: 0 };
+        kids.push(store.add_ref(p_ref));
+        let mut p_d = vec.Vec::<types.DictEntry>.new();
+        types.entries_set(&mut p_d, "Type", store.add_name("Page"));
+        types.entries_set(&mut p_d, "Parent", store.add_ref(pages_ref));
+        objs.push(writer.IndirectObj.{ obj_ref: p_ref, id: store.add_dict(p_d) });
+    }
+
+    let mbox = vec.Vec.from_slice(&[store.add_int(0), store.add_int(0), store.add_int(612), store.add_int(792)]);
+    let mut pages_d = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut pages_d, "Type", store.add_name("Pages"));
+    types.entries_set(&mut pages_d, "Kids", store.add_array(kids));
+    types.entries_set(&mut pages_d, "Count", store.add_int(n as% i64));
+    types.entries_set(&mut pages_d, "MediaBox", store.add_array(mbox));
+    objs[1].id = store.add_dict(pages_d);
+
+    objs.push(writer.IndirectObj.{ obj_ref: ocg_ref, id: store.add_dict(ocg_dict) });
+    let mut ef_vec = vec.Vec::<u8>.new();
+    ef_vec.extend_from_slice(ef_data);
+    objs.push(writer.IndirectObj.{ obj_ref: ef_stm_ref, id: store.add_stream(ef_stm_dict, ef_vec) });
+
+    return writer.write_pdf(&store, objs.as_slice(), cat_ref, Option.Some(info_ref));
+}
+
+test fn labels_roundtrip_roman_alpha_decimal_clear_and_encrypted() {
+    let base = build_n_page_test_pdf(8);
+
+    // 1. No /PageLabels initially -> empty ranges, fallback "1".."8"
+    let init_ranges = read_page_labels(base.as_slice()).unwrap();
+    debug.assert(init_ranges.is_empty(), "no PageLabels initially");
+    let init_resolved = resolve_page_labels(init_ranges.as_slice(), 4);
+    debug.assert(
+        mem.str_bytes(init_resolved[0].as_str()).eq(mem.str_bytes("1"))
+            && mem.str_bytes(init_resolved[3].as_str()).eq(mem.str_bytes("4")),
+        "fallback decimal labels",
+    );
+
+    // 2. Unsorted + duplicate start_page ranges + Roman/Alpha/Decimal/None
+    let mut ranges = vec.Vec::<PageLabelRange>.new();
+    // Duplicate start_page=1: first entry should be overridden by later one
+    ranges.push(PageLabelRange.{ start_page: 1, style: PageLabelStyle.Decimal, prefix: string.String.from_str("OLD"), start_num: 99 });
+    ranges.push(PageLabelRange.{ start_page: 5, style: PageLabelStyle.UpperAlpha, prefix: string.String.from_str("App-"), start_num: 26 });
+    ranges.push(PageLabelRange.{ start_page: 0, style: PageLabelStyle.None, prefix: string.String.from_str("Cover"), start_num: 1 });
+    ranges.push(PageLabelRange.{ start_page: 1, style: PageLabelStyle.LowerRoman, prefix: string.String.new(), start_num: 1 });
+    ranges.push(PageLabelRange.{ start_page: 3, style: PageLabelStyle.Decimal, prefix: string.String.from_str("Sec "), start_num: 10 });
+
+    let pdf1 = set_page_labels(base.as_slice(), ranges.as_slice()).unwrap();
+    let got = read_page_labels(pdf1.as_slice()).unwrap();
+    debug.assert(got.len() == 4, "4 deduplicated sorted ranges");
+    debug.assert(got[0].start_page == 0 && style_code(got[0].style) == 0, "range 0 None");
+    debug.assert(mem.str_bytes(got[0].prefix.as_str()).eq(mem.str_bytes("Cover")), "range 0 prefix");
+    debug.assert(got[1].start_page == 1 && style_code(got[1].style) == 3, "range 1 LowerRoman kept latest");
+    debug.assert(got[2].start_page == 3 && got[2].start_num == 10, "range 2 Decimal start_num 10");
+    debug.assert(got[3].start_page == 5 && style_code(got[3].style) == 4 && got[3].start_num == 26, "range 3 UpperAlpha");
+
+    let resolved = resolve_page_labels(got.as_slice(), 8);
+    debug.assert(mem.str_bytes(resolved[0].as_str()).eq(mem.str_bytes("Cover")), "page 0 Cover");
+    debug.assert(mem.str_bytes(resolved[1].as_str()).eq(mem.str_bytes("i")), "page 1 i");
+    debug.assert(mem.str_bytes(resolved[2].as_str()).eq(mem.str_bytes("ii")), "page 2 ii");
+    debug.assert(mem.str_bytes(resolved[3].as_str()).eq(mem.str_bytes("Sec 10")), "page 3 Sec 10");
+    debug.assert(mem.str_bytes(resolved[4].as_str()).eq(mem.str_bytes("Sec 11")), "page 4 Sec 11");
+    debug.assert(mem.str_bytes(resolved[5].as_str()).eq(mem.str_bytes("App-Z")), "page 5 App-Z");
+    debug.assert(mem.str_bytes(resolved[6].as_str()).eq(mem.str_bytes("App-AA")), "page 6 App-AA");
+    debug.assert(mem.str_bytes(resolved[7].as_str()).eq(mem.str_bytes("App-BB")), "page 7 App-BB");
+
+    // 3. Direct resolve checks for UpperRoman, LowerAlpha, >3999 fallback, and pages before first range
+    let edge_ranges: [PageLabelRange; 3] = [
+        PageLabelRange.{ start_page: 2, style: PageLabelStyle.UpperRoman, prefix: string.String.new(), start_num: 3999 },
+        PageLabelRange.{ start_page: 4, style: PageLabelStyle.LowerAlpha, prefix: string.String.new(), start_num: 26 },
+        PageLabelRange.{ start_page: 6, style: PageLabelStyle.UpperRoman, prefix: string.String.new(), start_num: 4 },
+    ];
+    let edge_res = resolve_page_labels(&edge_ranges, 7);
+    debug.assert(mem.str_bytes(edge_res[0].as_str()).eq(mem.str_bytes("1")), "before first range -> 1");
+    debug.assert(mem.str_bytes(edge_res[1].as_str()).eq(mem.str_bytes("2")), "before first range -> 2");
+    debug.assert(mem.str_bytes(edge_res[2].as_str()).eq(mem.str_bytes("MMMCMXCIX")), "3999 -> MMMCMXCIX");
+    debug.assert(mem.str_bytes(edge_res[3].as_str()).eq(mem.str_bytes("4000")), "4000 fallback decimal");
+    debug.assert(mem.str_bytes(edge_res[4].as_str()).eq(mem.str_bytes("z")), "26 -> z");
+    debug.assert(mem.str_bytes(edge_res[5].as_str()).eq(mem.str_bytes("aa")), "27 -> aa");
+    debug.assert(mem.str_bytes(edge_res[6].as_str()).eq(mem.str_bytes("IV")), "4 -> IV");
+
+    // 4. Verify /Outlines, /OCProperties, /Names -> /EmbeddedFiles, and /Info preserved
+    let mut d_check = doc.open(vec.Vec.from_slice(pdf1.as_slice())).unwrap();
+    let r_cat = d_check.trailer_ref("Root").unwrap();
+    let cid = d_check.get_object(r_cat.num).unwrap();
+    debug.assert(d_check.store.dict_get(cid, "Outlines").is_some(), "Outlines preserved");
+    debug.assert(d_check.store.dict_get(cid, "OCProperties").is_some(), "OCProperties preserved");
+    debug.assert(d_check.store.dict_get(cid, "Names").is_some(), "Names preserved");
+    debug.assert(d_check.trailer_ref("Info").is_some(), "Info preserved");
+
+    // 5. Clear page labels
+    let empty: [PageLabelRange; 0] = [];
+    let cleared = set_page_labels(pdf1.as_slice(), &empty).unwrap();
+    debug.assert(read_page_labels(cleared.as_slice()).unwrap().is_empty(), "cleared PageLabels");
+
+    // 6. Encrypted PDF roundtrip
+    let pw = mem.str_bytes("lbl_pw");
+    let enc = encrypt.encrypt_pdf(base.as_slice(), pw, mem.str_bytes("own"), -4, true).unwrap();
+    let enc_set = set_page_labels_maybe_pw(enc.as_slice(), Option.Some(pw), ranges.as_slice()).unwrap();
+    let enc_got = read_page_labels_maybe_pw(enc_set.as_slice(), Option.Some(pw)).unwrap();
+    debug.assert(enc_got.len() == 4, "encrypted PageLabels roundtrip");
+}

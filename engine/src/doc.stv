@@ -1,0 +1,1435 @@
+// One PDF document: fonts, images, pages, and the objects that `finish` writes.
+
+import check;
+import file;
+import form;
+import gradient;
+import imaging;
+import imaging.image;
+import imaging.pixels;
+import imaging.read.jpeg as picture;
+import join;
+import jpeg;
+import num;
+import page;
+import part;
+import path;
+import pdf.cos.writer;
+import pdf.doc.ops;
+import pdf.render.display_list as dl;
+import pdf.render.eval;
+import pdf.render.raster;
+import pdfa;
+import png;
+import std.map;
+import std.math;
+import std.mem;
+import std.string;
+import std.vec;
+import type0;
+
+const CATALOG: u32 = 1;
+const PAGES: u32 = 2;
+
+const INFO_KEYS: [&str; 8] = [
+    "/Title", "/Author", "/Subject", "/Keywords", "/Creator", "/Producer", "/CreationDate", "/ModDate",
+];
+
+// The language of the text, after the keys of INFO_KEYS.
+const INFO_LANGUAGE: u32 = 8;
+
+struct Bookmark {
+    title: string.String,
+    dest: string.String,
+    level: u32,
+}
+
+struct Dest {
+    page: u32,
+    x: f64,
+    y: f64,
+}
+
+impl Copy for Dest {}
+
+pub struct Size {
+    pub id: u32,
+    pub w: u32,
+    pub h: u32,
+}
+
+impl Copy for Size {}
+
+// What `add_image` has made of a file. `referred`: its bytes stay with the caller, see `File.stream_refer`.
+pub struct Added {
+    pub size: Size,
+    pub orientation: u32,
+    pub referred: bool,
+}
+
+pub struct FormSize {
+    pub id: u32,
+    pub w: f64,
+    pub h: f64,
+}
+
+// What only the document knows of an image id.
+struct Held {
+    num: u32,
+    // Of an imported page.
+    links: vec.Vec<form.Link>,
+    dests: vec.Vec<form.Dest>,
+}
+
+// Bytes for each image in `image_facts`.
+const IMAGE_FACTS: usize = 20;
+
+const MAX_TEMPLATES: u32 = 8; // CLEFW_MAX_TEMPLATES
+
+// Of a page that blends: the color space for it.
+const GROUP: &str = "<</S/Transparency/CS/DeviceRGB>>";
+
+struct Template {
+    // Object number, 0 until something shows it or it is filled.
+    num: u32,
+    filled: bool,
+    // A page or a template names it.
+    shown: bool,
+    // It blends, or a template that it shows does.
+    blends: bool,
+    // It was filled after all that it shows, so `blends` stays as it is.
+    settled: bool,
+    // A page that shows it could not know whether it blends, see `late_group`.
+    asked: bool,
+    // The most templates inside each other: from this one down, itself included, and above it.
+    depth: u32,
+    above: u32,
+    // The most layers inside each other, in it and around it. Only counted in a raster document.
+    layers: u32,
+    around: u32,
+    holds: vec.Vec<join.Shown>,
+    // The same relation from the other side.
+    held_by: vec.Vec<join.Shown>,
+}
+
+pub struct Doc {
+    f: file.File,
+    // Differs between the documents of a process, so that a part of another document is noticed.
+    token: u32,
+    info: vec.Vec<Option<string.String>>,
+    // By id, as pages and as the document see them.
+    faces: vec.Vec<type0.Face>,
+    fonts: vec.Vec<type0.FontRes>,
+    images: vec.Vec<part.Image>,
+    held: vec.Vec<Held>,
+    templates: vec.Vec<Template>,
+    // The object that pages name as their group when they show templates that are not filled yet. `finish` writes it: GROUP, or null when none of those blends. 0: no page needs it.
+    late_group: u32,
+    // Gradients that `render` draws, only in a raster document.
+    marks: vec.Vec<gradient.Mark>,
+    // The document is only made to be drawn by `render`.
+    raster: bool,
+    pdfa: bool,
+    // CFF fonts are embedded as they are, although the C wrapper could make them smaller.
+    whole_cff: bool,
+    pages: vec.Vec<u32>,
+    dests: map.BTreeMap<string.String, Dest>,
+    language: string.String,
+    bookmarks: vec.Vec<Bookmark>,
+    finished: bool,
+    taken: bool,
+}
+
+fn no_memory(what: &str) -> file.Fail {
+    return file.fail(file.ERR_MEMORY, what);
+}
+
+fn is_out_of_memory(res: &Result<image.Pixels, image.Fail>) -> bool {
+    return match res {
+        Result.Err(image.Fail.Memory) => true,
+        _ => false,
+    };
+}
+
+fn push_f(f: &mut file.File, x: f64) {
+    num.push_num(&mut f.out, x, 5);
+}
+
+// Gives each fully transparent pixel the average color of its visible neighbours, as Skia does. Viewers scale colors and
+// mask separately, so the usual black of such pixels would show as a dark fringe.
+fn spread_colors(w: usize, h: usize, pixels: &mut [u8], alpha: &[u8]) {
+    if w == 0 || h == 0 || alpha.len() != w * h {
+        return;
+    }
+    let channels = pixels.len() / alpha.len();
+    for y in 0..h {
+        let y0 = if y == 0 then 0 else y - 1;
+        let y1 = (y + 2).min(h);
+        // Most transparent pixels are far from visible ones.
+        let mut visible = false;
+        let row = &alpha[y0 * w..y1 * w];
+        let mut k: usize = 0;
+        while k + 16 <= row.len() {
+            if u8x16.load(row, k).reduce_or() != 0 {
+                visible = true;
+                break;
+            }
+            k = k + 16;
+        }
+        if !visible {
+            while k < row.len() {
+                if row[k] != 0 {
+                    visible = true;
+                    break;
+                }
+                k = k + 1;
+            }
+        }
+        if !visible {
+            continue;
+        }
+        for x in 0..w {
+            if alpha[y * w + x] != 0 {
+                continue;
+            }
+            let x0 = if x == 0 then 0 else x - 1;
+            let x1 = (x + 2).min(w);
+            let mut sum: [u32; 4] = [0, 0, 0, 0];
+            let mut n: u32 = 0;
+            for v in y0..y1 {
+                for u in x0..x1 {
+                    if alpha[v * w + u] != 0 {
+                        n = n + 1;
+                        for k in 0..channels {
+                            sum[k] = sum[k] + (pixels[(v * w + u) * channels + k] as u32);
+                        }
+                    }
+                }
+            }
+            if n > 0 {
+                for k in 0..channels {
+                    pixels[(y * w + x) * channels + k] = (sum[k] / n) as% u8;
+                }
+            }
+        }
+    }
+}
+
+// In place of a gradient, a page shows an image of one row: these gray values and the index of the mark.
+const MARK_SIZE: usize = 12;
+const MARK_BYTES: [u8; 8] = [0xC1, 0xEF, 0x3A, 0x95, 0x0D, 0x77, 0xE2, 0x48];
+
+// The most memory that the pixels of gradients take while a page is drawn, in pixels. Beyond it, they get coarser.
+const MAX_MARK_PIXELS: f64 = 1.0e8;
+
+// Which gradient a small image stands for.
+fn mark_index(img: &dl.DecodedImage) -> Option<usize> {
+    if img.width != (MARK_SIZE as% u32) || img.height != 1 || img.rgba.len() != MARK_SIZE * 4 {
+        return Option.None;
+    }
+    for i in 0..MARK_BYTES.len() {
+        if img.rgba[i * 4] != MARK_BYTES[i] {
+            return Option.None;
+        }
+    }
+    let mut id: usize = 0;
+    for i in 0..4usize {
+        id = id | ((img.rgba[(MARK_BYTES.len() + i) * 4] as usize) <<% (8 * i));
+    }
+    return Option.Some(id);
+}
+
+// Images that repeat their pixels when they are enlarged must not lose some of them when they become smaller.
+fn smooth_shrinking(list: &mut dl.DisplayList, scale: f64) {
+    for i in 0..list.items.len() {
+        let it = list.items[i];
+        let repeats = match (it.kind, it.fill_rule) {
+            (dl.DrawOpKind.DrawImage, dl.FillRule.EvenOdd) => (it.image_idx as usize) < list.images.len(),
+            _ => false,
+        };
+        if !repeats {
+            continue;
+        }
+        let img = &list.images[it.image_idx as usize];
+        let across = math.hypot(it.transform.a as f64, it.transform.b as f64) * scale;
+        let down = math.hypot(it.transform.c as f64, it.transform.d as f64) * scale;
+        // A little less than the size of the image is still that size.
+        if across * 1.001 < (img.width as~ f64) || down * 1.001 < (img.height as~ f64) {
+            list.items[i].fill_rule = dl.FillRule.NonZero;
+        }
+    }
+}
+
+// Color planes and alpha of an image with 8 bits per channel. An alpha that is 255 everywhere is dropped.
+fn write_pixels(f: &mut file.File, w: u32, h: u32, space: &str, more: &str, pixels: &mut [u8], alpha: &[u8]) -> u32 {
+    let mut opaque = true;
+    let mut i: usize = 0;
+    while i + 16 <= alpha.len() {
+        if u8x16.load(alpha, i).reduce_and() != 255 {
+            opaque = false;
+            break;
+        }
+        i = i + 16;
+    }
+    if opaque {
+        while i < alpha.len() {
+            if alpha[i] != 255 {
+                opaque = false;
+                break;
+            }
+            i = i + 1;
+        }
+    }
+    let head = f"/Type/XObject/Subtype/Image/Width {w}/Height {h}/BitsPerComponent 8";
+    let mut mask = string.String.new();
+    if !opaque {
+        let m = f.reserve();
+        let d = f"{head}/ColorSpace/DeviceGray";
+        f.flate(m, d.as_str(), alpha);
+        mask = f"/SMask {m} 0 R";
+        spread_colors(w as usize, h as usize, pixels, alpha);
+    }
+    let n = f.reserve();
+    let d = f"{head}/ColorSpace/{space}{mask}{more}";
+    f.flate(n, d.as_str(), pixels);
+    return n;
+}
+
+// The writer of baseline JPEG files takes no longer side.
+const MAX_JPEG_SIDE: usize = 65500;
+
+// Of a JPEG file that has to be decoded, when the caller names no quality. Without loss it would become many times larger.
+const USUAL_QUALITY: u32 = 90;
+
+// Flags of `add_image`, as in clef_writer.h.
+pub const IMAGE_REPEAT: u32 = 1;
+pub const IMAGE_REENCODE: u32 = 2;
+pub const IMAGE_REFER: u32 = 4;
+
+fn image_fail(e: image.Fail) -> file.Fail {
+    return match e {
+        image.Fail.Memory => no_memory("no memory for the image"),
+        image.Fail.Limit => file.fail(file.ERR_FORMAT, "the image has more than 2^28 pixels"),
+        image.Fail.Format => file.fail(file.ERR_FORMAT, "the image file is damaged"),
+    };
+}
+
+fn unknown_format() -> file.Fail {
+    return file.fail(file.ERR_FORMAT, "not an image file of a known format");
+}
+
+fn is_opaque(rgba: &[u8]) -> bool {
+    let mut i: usize = 0;
+    while i + 16 <= rgba.len() {
+        if u8x16.load(rgba, i).bitcast::<u32x4>().reduce_and() < 0xFF00_0000 {
+            return false;
+        }
+        i = i + 16;
+    }
+    while i + 4 <= rgba.len() {
+        if rgba[i + 3] != 255 {
+            return false;
+        }
+        i = i + 4;
+    }
+    return true;
+}
+
+// The size of an image under the limits, in proportion. `most` 0: no limit.
+fn fit(w: usize, h: usize, most: usize, raster: bool) -> (usize, usize) {
+    if w == 0 || h == 0 {
+        return (0, 0);
+    }
+    let mut limit = if most == 0 then w * h else most;
+    let mut scale: f64 = 1.0;
+    if raster {
+        limit = limit.min(file.MAX_DRAWN_PIXELS as| usize);
+        scale = scale.min((file.MAX_DRAWN_SIDE as f64) / (w.max(h) as~ f64));
+    }
+    scale = scale.min(((limit as~ f64) / ((w * h) as~ f64)).sqrt());
+    if scale >= 1.0 {
+        return (w, h);
+    }
+    let nw = (((w as~ f64) * scale) as| usize).max(1);
+    let nh = (((h as~ f64) * scale) as| usize).max(1);
+    // One side was already as short as it can be.
+    return (nw.min((limit / nh).max(1)), nh.min((limit / nw).max(1)));
+}
+
+// `body` with the numbers in their places.
+fn resolve(b: &[u8], body: join.Body, numbers: &[u32]) -> vec.Vec<u8> {
+    let text = &b[body.text.at..body.text.at + body.text.len];
+    let mut out = vec.Vec::<u8>.with_capacity(text.len() + numbers.len() * 12);
+    let mut done: usize = 0;
+    for i in 0..numbers.len() {
+        let at = num.read_u32(b, body.refs.at + 8 * i) as usize;
+        out.extend_from_slice(&text[done..at]);
+        num.push_uint(&mut out, numbers[i] as u64);
+        num.push_str(&mut out, " 0 R");
+        done = at;
+    }
+    out.extend_from_slice(&text[done..text.len()]);
+    return out;
+}
+
+fn text_of(b: &[u8], s: part.Span) -> string.String {
+    return string.String.from_utf8(vec.Vec.from_slice(&b[s.at..s.at + s.len])).unwrap_or(string.String.new());
+}
+
+struct Link {
+    rect: path.Box,
+    text: string.String,
+    uri: bool,
+}
+
+struct NamedDest {
+    name: string.String,
+    x: f64,
+    y: f64,
+}
+
+impl Doc {
+    pub fn new(raster: bool, pdfa: bool, whole_cff: bool, token: u32) -> Doc {
+        let mut f = file.File.new();
+        f.plain = raster;
+        f.identified = pdfa;
+        let _ = f.reserve(); // CATALOG
+        let _ = f.reserve(); // PAGES
+        let mut info = vec.Vec::<Option<string.String>>.new();
+        for _ in 0..INFO_KEYS.len() {
+            info.push(Option.None);
+        }
+        return Doc.{
+            f: f,
+            token: token,
+            info: info,
+            faces: vec.Vec::<type0.Face>.new(),
+            fonts: vec.Vec::<type0.FontRes>.new(),
+            images: vec.Vec::<part.Image>.new(),
+            held: vec.Vec::<Held>.new(),
+            templates: vec.Vec::<Template>.new(),
+            late_group: 0,
+            marks: vec.Vec::<gradient.Mark>.new(),
+            raster: raster,
+            pdfa: pdfa,
+            whole_cff: whole_cff,
+            pages: vec.Vec::<u32>.new(),
+            dests: map.BTreeMap::<string.String, Dest>.new(),
+            language: string.String.new(),
+            bookmarks: vec.Vec::<Bookmark>.new(),
+            finished: false,
+            taken: false,
+        };
+    }
+
+    fn check_open(&self) -> Result<(), file.Fail> {
+        if self.finished {
+            return Result.Err(file.fail(file.ERR_STATE, "the document is already finished"));
+        }
+        return Result.Ok(());
+    }
+
+    pub fn set_info(&mut self, key: u32, value: &[u8]) -> Result<(), file.Fail> {
+        self.check_open()?;
+        if key == INFO_LANGUAGE {
+            // As in BCP 47; the check is not complete.
+            for c in value {
+                if !((*c | 32) >= 97 && (*c | 32) <= 122 || *c >= 48 && *c <= 57 || *c == 45) {
+                    return Result.Err(file.fail(file.ERR_ARGUMENT, "a language has only letters, digits and hyphens"));
+                }
+            }
+            self.language = string.String.from_utf8(vec.Vec.from_slice(value)).unwrap_or(string.String.new());
+            return Result.Ok(());
+        }
+        if (key as usize) >= INFO_KEYS.len() {
+            return Result.Err(file.fail(file.ERR_ARGUMENT, "unknown info key"));
+        }
+        let Result.Ok(s) = string.String.from_utf8(vec.Vec.from_slice(value)) else {
+            return Result.Err(file.fail(file.ERR_ARGUMENT, "info value is malformed UTF-8"));
+        };
+        self.info[key as usize] = Option.Some(s);
+        return Result.Ok(());
+    }
+
+    // An entry of the outline, after those that are there. It shows the named destination, which may come later or never.
+    pub fn add_bookmark(&mut self, title: &[u8], dest: &[u8], level: u32) -> Result<(), file.Fail> {
+        self.check_open()?;
+        let Result.Ok(t) = string.String.from_utf8(vec.Vec.from_slice(title)) else {
+            return Result.Err(file.fail(file.ERR_ARGUMENT, "the title is malformed UTF-8"));
+        };
+        let Result.Ok(d) = string.String.from_utf8(vec.Vec.from_slice(dest)) else {
+            return Result.Err(file.fail(file.ERR_ARGUMENT, "the name is malformed UTF-8"));
+        };
+        let most = if self.bookmarks.is_empty() then 0 else self.bookmarks[self.bookmarks.len() - 1].level + 1;
+        if level > most {
+            return Result.Err(file.fail(file.ERR_ARGUMENT, "the level is more than one below that of the bookmark before"));
+        }
+        self.bookmarks.push(Bookmark.{ title: t, dest: d, level: level });
+        return Result.Ok(());
+    }
+
+    // The outline, with its lower levels closed. Returns the number of its root.
+    fn write_bookmarks(&mut self) -> u32 {
+        let list = &self.bookmarks;
+        let f = &mut self.f;
+        let n = list.len();
+        let root = f.reserve();
+        let first = root + 1;
+        for _ in 0..n {
+            let _ = f.reserve();
+        }
+        // For each one: the one above it, and the next at its level under the same one. For each one and, at the end, for the root: its children.
+        let mut above = vec.Vec.filled(n, n);
+        let mut next = vec.Vec.filled(n, n);
+        let mut before = vec.Vec.filled(n, n);
+        let mut last = vec.Vec.filled(n + 1, n);
+        let mut count = vec.Vec.filled(n + 1, 0u32);
+        // The last one of each level so far that is still open.
+        let mut path = vec.Vec::<usize>.new();
+        for i in 0..n {
+            let level = list[i].level as usize;
+            if level < path.len() {
+                before[i] = path[level];
+                next[path[level]] = i;
+                path.truncate(level);
+            }
+            let parent = if level == 0 then n else path[level - 1];
+            above[i] = parent;
+            last[parent] = i;
+            count[parent] = count[parent] + 1;
+            path.push(i);
+        }
+        f.begin(root);
+        f.str("<</Type/Outlines/First ");
+        f.reference(first);
+        f.str("/Last ");
+        f.reference(first + (last[n] as% u32));
+        f.str("/Count ");
+        f.uint(count[n] as u64);
+        f.str(">>");
+        f.end();
+        for i in 0..n {
+            f.begin(first + (i as% u32));
+            f.str("<</Title");
+            writer.write_pdf_str(ops.encode_pdf_text_string(list[i].title.as_str()).as_slice(), &mut f.out);
+            f.str("/Dest");
+            writer.write_pdf_str(list[i].dest.as_bytes(), &mut f.out);
+            f.str("/Parent ");
+            f.reference(if above[i] == n then root else first + (above[i] as% u32));
+            if before[i] != n {
+                f.str("/Prev ");
+                f.reference(first + (before[i] as% u32));
+            }
+            if next[i] != n {
+                f.str("/Next ");
+                f.reference(first + (next[i] as% u32));
+            }
+            if count[i] != 0 {
+                f.str("/First ");
+                f.reference(first + (i as% u32) + 1);
+                f.str("/Last ");
+                f.reference(first + (last[i] as% u32));
+                f.str("/Count -");
+                f.uint(count[i] as u64);
+            }
+            f.str(">>");
+            f.end();
+        }
+        return root;
+    }
+
+    pub fn add_font(&mut self, bytes: &[u8], late: bool, color: bool) -> Result<u32, file.Fail> {
+        self.check_open()?;
+        let (face, res) = type0.load(bytes, late, color, self.raster)?;
+        self.faces.push(face);
+        self.fonts.push(res);
+        return Result.Ok(self.fonts.len() as% u32);
+    }
+
+    fn font_index(&self, id: u32) -> Result<usize, file.Fail> {
+        self.check_open()?;
+        if id == 0 || (id as usize) > self.fonts.len() {
+            return Result.Err(file.fail(file.ERR_ARGUMENT, "unknown font"));
+        }
+        return Result.Ok((id - 1) as usize);
+    }
+
+    pub fn font_glyphs(&self, id: u32) -> Result<vec.Vec<u32>, file.Fail> {
+        return Result.Ok(self.fonts[self.font_index(id)?].used_glyphs());
+    }
+
+    pub fn font_data(&mut self, id: u32, bytes: &[u8]) -> Result<(), file.Fail> {
+        let i = self.font_index(id)?;
+        return self.fonts[i].give(&self.faces[i], bytes);
+    }
+
+    // For `Worker.set_font`.
+    pub fn font_face(&self, id: u32) -> Result<vec.Vec<u8>, file.Fail> {
+        return Result.Ok(type0.write_face(&self.faces[self.font_index(id)?], self.raster));
+    }
+
+    // For `Worker.add_images`, without the first `skip` bytes.
+    pub fn image_facts(&self, skip: u32) -> vec.Vec<u8> {
+        let mut out = vec.Vec::<u8>.new();
+        for i in ((skip as usize) / IMAGE_FACTS).min(self.images.len())..self.images.len() {
+            let x = self.images[i];
+            part.put_u32(&mut out, (if x.is_form then 1u32 else 0u32) | (if x.linked then 2u32 else 0u32));
+            part.put_f64(&mut out, x.w);
+            part.put_f64(&mut out, x.h);
+        }
+        return out;
+    }
+
+    // A font file that the C wrapper should make smaller before the end. Empty: nothing to do for this font. None: no such font,
+    // or nothing to do at all.
+    pub fn font_whole(&self, id: u32) -> Option<&[u8]> from self {
+        if self.finished || self.raster || self.whole_cff || id == 0 || (id as usize) > self.fonts.len() {
+            return Option.None;
+        }
+        let i = (id - 1) as usize;
+        let file = self.faces[i].file();
+        return Option.Some(if self.fonts[i].embeds_whole() then file else &file[0..0]);
+    }
+
+    fn image_done(&mut self, n: u32, w: u32, h: u32) -> Result<Size, file.Fail> {
+        self.f.check_size()?;
+        self.images.push(part.Image.{ is_form: false, linked: false, w: 0.0, h: 0.0 });
+        self.held.push(Held.{ num: n, links: vec.Vec::<form.Link>.new(), dests: vec.Vec::<form.Dest>.new() });
+        return Result.Ok(Size.{ id: self.images.len() as% u32, w: w, h: h });
+    }
+
+    // `repeat`: see `Doc.render`. A viewer decides itself what it does with an image in a PDF.
+    fn repeat_entry(&self, repeat: bool) -> string.String {
+        return string.String.from_str(if self.raster && repeat then "/Interpolate false" else "");
+    }
+
+    pub fn add_image_file(&mut self, bytes: &[u8], repeat: bool) -> Result<Size, file.Fail> {
+        self.check_open()?;
+        let more = self.repeat_entry(repeat);
+        if bytes.len() < 2 || bytes[0] != 0xFF || bytes[1] != 0xD8 {
+            let Result.Ok(mut img) = png.decode_png(bytes) else {
+                return Result.Err(file.fail(file.ERR_FORMAT, "not a JPEG, nor a PNG with 8 bits per channel and no interlacing"));
+            };
+            if self.raster && !file.can_be_drawn(img.width, img.height) {
+                return Result.Err(file.fail(file.ERR_FORMAT, "the image is too large to be drawn"));
+            }
+            let space: &str = match img.color_type {
+                png.PngColorType.Grayscale | png.PngColorType.GrayscaleAlpha => "DeviceGray",
+                _ => "DeviceRGB",
+            };
+            let n = write_pixels(&mut self.f, img.width, img.height, space, more.as_str(), img.pixels.as_mut_slice(), img.alpha.as_slice());
+            return self.image_done(n, img.width, img.height);
+        }
+        let (d, w, h) = self.jpeg_entry(bytes)?;
+        if self.raster {
+            return self.add_jpeg_pixels(bytes, w, h, repeat);
+        }
+        let n = self.f.reserve();
+        self.f.stream(n, d.as_str(), bytes);
+        return self.image_done(n, w, h);
+    }
+
+    // The dictionary for a JPEG file as it is, and its size, from its first bytes.
+    fn jpeg_entry(&self, bytes: &[u8]) -> Result<(string.String, u32, u32), file.Fail> {
+        let Result.Ok(info) = jpeg.parse_header(bytes) else {
+            return Result.Err(file.fail(file.ERR_FORMAT, "damaged or unsupported JPEG header"));
+        };
+        if info.bits_per_component != 8 {
+            return Result.Err(file.fail(file.ERR_FORMAT, "PDF allows only JPEG files with 8 bits per channel"));
+        }
+        if self.pdfa && info.components == 4 {
+            return Result.Err(file.fail(file.ERR_FORMAT, "a PDF/A file with an sRGB output intent cannot hold a CMYK image"));
+        }
+        let w = info.width as u32;
+        let h = info.height as u32;
+        // Adobe programs store CMYK inverted.
+        let space: &str = if info.components == 1 then "/DeviceGray"
+            else if info.components == 3 then "/DeviceRGB"
+            else if info.adobe_transform >= 0 then "/DeviceCMYK/Decode[1 0 1 0 1 0 1 0]"
+            else "/DeviceCMYK";
+        return Result.Ok((f"/Type/XObject/Subtype/Image/Width {w}/Height {h}/BitsPerComponent 8/ColorSpace{space}/Filter/DCTDecode", w, h));
+    }
+
+    // Decodes the file now, so that one that cannot be drawn is refused here and not left out of the picture later. With the decoder of
+    // imaging/, whose pixels are those of Skia: the one in clef-pdf repeats the colors of a file with 4:2:0 instead of blending them.
+    // Rows that a damaged file does not have are transparent.
+    fn add_jpeg_pixels(&mut self, bytes: &[u8], w: u32, h: u32, repeat: bool) -> Result<Size, file.Fail> {
+        if !file.can_be_drawn(w, h) {
+            return Result.Err(file.fail(file.ERR_FORMAT, "the image is too large to be drawn"));
+        }
+        let res = picture.decode(bytes);
+        if is_out_of_memory(&res) {
+            return Result.Err(no_memory("no memory for the image"));
+        }
+        let Result.Ok(mut img) = res else {
+            return Result.Err(file.fail(file.ERR_FORMAT, "the JPEG file cannot be decoded"));
+        };
+        return self.add_image_rgba(img.bytes(), w, h, repeat);
+    }
+
+    // A page of another PDF.
+    pub fn add_form(&mut self, bytes: &[u8], index: u32) -> Result<FormSize, file.Fail> {
+        self.check_open()?;
+        if bytes.len() == 0 {
+            return Result.Err(file.fail(file.ERR_ARGUMENT, "there is no PDF"));
+        }
+        if self.pdfa {
+            return Result.Err(file.fail(file.ERR_FORMAT, "a page of another PDF cannot be used in PDF/A"));
+        }
+        let mark = self.f.mark();
+        let res = form.import_page(&mut self.f, bytes, index, self.raster);
+        if res.is_err() {
+            self.f.undo(mark);
+        }
+        let made = res?;
+        let checked = self.f.check_size();
+        if checked.is_err() {
+            self.f.undo(mark);
+        }
+        checked?;
+        let form.Form.{ num, w, h, links, dests } = made;
+        self.images.push(part.Image.{ is_form: true, linked: !links.is_empty() || !dests.is_empty(), w: w, h: h });
+        self.held.push(Held.{ num: num, links: links, dests: dests });
+        return Result.Ok(FormSize.{ id: self.images.len() as% u32, w: w, h: h });
+    }
+
+    // `px` is used as working memory, since a second copy of a large image might not fit.
+    pub fn add_image_rgba(&mut self, px: &mut [u8], w: u32, h: u32, repeat: bool) -> Result<Size, file.Fail> {
+        self.check_open()?;
+        let count = (w as usize) * (h as usize);
+        if count == 0 {
+            return Result.Err(file.fail(file.ERR_ARGUMENT, "an image side is 0"));
+        }
+        if px.len() / 4 != count {
+            return Result.Err(file.fail(file.ERR_ARGUMENT, "the pixel buffer length does not match width and height"));
+        }
+        if self.raster && !file.can_be_drawn(w, h) {
+            return Result.Err(file.fail(file.ERR_ARGUMENT, "the image is too large to be drawn"));
+        }
+        let Result.Ok(mut alpha) = vec.Vec::<u8>.try_zeroed(count) else {
+            return Result.Err(no_memory("no memory for the image"));
+        };
+        let a = alpha.as_mut_slice();
+        for i in 0..count {
+            a[i] = px[i * 4 + 3];
+            let color = [px[i * 4], px[i * 4 + 1], px[i * 4 + 2]];
+            px[i * 3] = color[0];
+            px[i * 3 + 1] = color[1];
+            px[i * 3 + 2] = color[2];
+        }
+        return self.add_planes(&mut px[0..count * 3], alpha.as_slice(), w, h, repeat);
+    }
+
+    // Colors and alpha apart from each other. No alpha: all pixels are opaque.
+    pub fn add_planes(&mut self, rgb: &mut [u8], alpha: &[u8], w: u32, h: u32, repeat: bool) -> Result<Size, file.Fail> {
+        self.check_open()?;
+        let more = self.repeat_entry(repeat);
+        let n = write_pixels(&mut self.f, w, h, "DeviceRGB", more.as_str(), rgb, alpha);
+        return self.image_done(n, w, h);
+    }
+
+    // Any image file that `imaging` reads: as it is if a PDF can contain it, else decoded. `max_pixels` 0: no limit. With the flag IMAGE_REFER, `start` may be
+    // only the first bytes of a file of `length`, as for `imaging.read_info`. None: more of it is needed.
+    pub fn add_image(&mut self, start: &[u8], length: usize, max_pixels: u32, quality: u32, flags: u32) -> Result<Option<Added>, file.Fail> {
+        self.check_open()?;
+        let whole = start.len() == length;
+        let Option.Some(info) = imaging.read_info(start, length) else {
+            return if whole then Result.Err(unknown_format()) else Result.Ok(Option.None);
+        };
+        let is_jpeg = info.format == image.Format.Jpeg;
+        let stays = info.embeddable && (quality == 0 || (flags & IMAGE_REENCODE) == 0)
+            && (max_pixels == 0 || (info.width as% u64) * (info.height as% u64) <= max_pixels as u64);
+        let mut added = Added.{ size: Size.{ id: 0, w: 0, h: 0 }, orientation: info.orientation, referred: false };
+        // An error of `jpeg_entry` is for the calls below: they get the whole file, and may still decode it.
+        if stays && is_jpeg && !self.raster && (flags & IMAGE_REFER) != 0 {
+            match self.jpeg_entry(start) {
+                Result.Ok((d, w, h)) => {
+                    if self.f.size() + (length as u64) > 0xFFFF_FFFF {
+                        return Result.Err(file.fail(file.ERR_LIMIT, "a PDF file has at most 4 GiB - 1 bytes"));
+                    }
+                    let n = self.f.reserve();
+                    self.f.stream_refer(n, d.as_str(), length);
+                    added.size = self.image_done(n, w, h)?;
+                    added.referred = true;
+                    return Result.Ok(Option.Some(added));
+                }
+                Result.Err(_) => {}
+            }
+        }
+        if !whole {
+            return Result.Ok(Option.None);
+        }
+        let repeat = (flags & IMAGE_REPEAT) != 0;
+        if stays {
+            match self.add_image_file(start, repeat) {
+                Result.Ok(size) => {
+                    added.size = size;
+                    return Result.Ok(Option.Some(added));
+                }
+                Result.Err(e) => {
+                    if e.code != file.ERR_FORMAT {
+                        return Result.Err(e);
+                    }
+                }
+            }
+        }
+        added.size = self.add_pixels_of(start, max_pixels, if quality == 0 && is_jpeg then USUAL_QUALITY else quality, repeat)?;
+        return Result.Ok(Option.Some(added));
+    }
+
+    // Bytes of a file that was not copied, one block after the other.
+    pub fn hash_outside(&mut self, data: &[u8]) {
+        self.f.hash_outside(data);
+    }
+
+    // The size that an image of w * h pixels gets. Neither is 0, and there are at most 2^28 pixels.
+    pub fn image_fit(&self, w: u32, h: u32, max_pixels: u32) -> Result<(usize, usize), file.Fail> {
+        self.check_open()?;
+        if w == 0 || h == 0 {
+            return Result.Err(file.fail(file.ERR_ARGUMENT, "an image side is 0"));
+        }
+        return Result.Ok(fit(w as usize, h as usize, max_pixels as usize, self.raster));
+    }
+
+    // The same, always decoded, with its orientation as in EXIF. `quality` 0: no JPEG.
+    pub fn add_image_decoded(&mut self, bytes: &[u8], max_pixels: u32, quality: u32, repeat: bool) -> Result<(Size, u32), file.Fail> {
+        self.check_open()?;
+        if quality > 100 {
+            return Result.Err(file.fail(file.ERR_ARGUMENT, "the JPEG quality is above 100"));
+        }
+        let Option.Some(info) = imaging.read_info(bytes, bytes.len()) else {
+            return Result.Err(unknown_format());
+        };
+        return Result.Ok((self.add_pixels_of(bytes, max_pixels, quality, repeat)?, info.orientation));
+    }
+
+    fn add_pixels_of(&mut self, bytes: &[u8], max_pixels: u32, quality: u32, repeat: bool) -> Result<Size, file.Fail> {
+        let mut img = imaging.decode(bytes).map_err(image_fail)?;
+        let (w, h) = fit(img.width, img.height, max_pixels as usize, self.raster);
+        let mut small = vec.Vec::<u8>.new();
+        if w != img.width || h != img.height {
+            let (old_w, old_h) = (img.width, img.height);
+            let Result.Ok(mut fitted) = vec.Vec::<u8>.try_zeroed(w * h * 4) else {
+                return Result.Err(no_memory("no memory for the image"));
+            };
+            let rows = pixels.Rows.{ first: 0, all: old_h };
+            pixels.resize(img.bytes(), old_w, rows, w, h, 0, h, pixels.CUBIC, fitted.as_mut_slice()).map_err(image_fail)?;
+            small = fitted;
+            img.words = vec.Vec::<u32>.new();
+        }
+        let px = if small.is_empty() then img.bytes() else small.as_mut_slice();
+        let (sw, sh) = (w as% u32, h as% u32);
+        if quality != 0 && !self.raster && w <= MAX_JPEG_SIDE && h <= MAX_JPEG_SIDE && is_opaque(px) {
+            let data = imaging.encode_jpeg(px, w, h, quality).map_err(image_fail)?;
+            let n = self.f.reserve();
+            let d = f"/Type/XObject/Subtype/Image/Width {sw}/Height {sh}/BitsPerComponent 8/ColorSpace/DeviceRGB/Filter/DCTDecode";
+            self.f.stream(n, d.as_str(), data.as_slice());
+            return self.image_done(n, sw, sh);
+        }
+        return self.add_image_rgba(px, sw, sh, repeat);
+    }
+
+    // ---- Templates and pages -----------------------------------------------------------------------------------------
+
+    pub fn template_count(&self) -> u32 {
+        return self.templates.len() as% u32;
+    }
+
+    pub fn reserve_template(&mut self) -> Result<u32, file.Fail> {
+        self.check_open()?;
+        self.templates.push(Template.{
+            num: 0,
+            filled: false,
+            shown: false,
+            blends: false,
+            settled: false,
+            asked: false,
+            depth: 1,
+            above: 0,
+            layers: 0,
+            around: 0,
+            holds: vec.Vec::<join.Shown>.new(),
+            held_by: vec.Vec::<join.Shown>.new(),
+        });
+        return Result.Ok(self.templates.len() as% u32);
+    }
+
+    // Both parts of the work on a page, or on a template when its id is not 0.
+    pub fn add(&mut self, template: u32, w: f64, h: f64, stream: &[u8]) -> Result<(), file.Fail> {
+        self.check_open()?;
+        self.check_empty(template)?;
+        let job = page.Job.{ token: self.token, raster: self.raster, template: template, w: w, h: h };
+        let made = page.make(&job, stream, self.faces.as_mut_slice(), self.images.as_slice(), self.templates.len())?;
+        return self.add_part(made.as_slice(), true);
+    }
+
+    fn check_empty(&self, template: u32) -> Result<(), file.Fail> {
+        if template != 0 && (template as usize) <= self.templates.len() && self.templates[(template - 1) as usize].filled {
+            return Result.Err(file.fail(file.ERR_STATE, f"template {template} was filled before".as_str()));
+        }
+        return Result.Ok(());
+    }
+
+    // `own`: the part comes from this very document.
+    pub fn add_part(&mut self, b: &[u8], own: bool) -> Result<(), file.Fail> {
+        self.check_open()?;
+        let known = join.Known.{
+            token: self.token,
+            raster: self.raster,
+            faces: self.faces.as_slice(),
+            images: self.images.as_slice(),
+            templates: self.templates.len(),
+        };
+        let Option.Some(mut p) = join.read(b, &known, own) else {
+            return Result.Err(file.fail(file.ERR_ARGUMENT, "the part is damaged or was made for another document"));
+        };
+        self.check_empty(p.template)?;
+        self.nest(&p)?;
+
+        // Nothing is refused from here on.
+        let group = self.group(&p);
+        let first_mark = self.marks.len();
+        for i in 0..p.marks.len() {
+            self.marks.push(mem.replace(&mut p.marks[i], gradient.no_mark()));
+        }
+        let mut numbers = vec.Vec::<u32>.with_capacity(p.entries.len());
+        for i in 0..p.entries.len() {
+            let n = self.add_entry(b, p.entries[i], numbers.as_slice(), first_mark);
+            numbers.push(n);
+        }
+        for g in &p.glyphs {
+            self.fonts[(g.font - 1) as usize].take(g.gid, g.shown, &b[g.text.at..g.text.at + g.text.len]);
+        }
+        let used = self.targets(b, p.resources, numbers.as_slice());
+        let resources = resolve(b, p.resources, used.as_slice());
+        let content = &b[p.content.at..p.content.at + p.content.len];
+        if p.template == 0 {
+            self.add_page(b, &p, group.as_str(), resources.as_slice(), content);
+        } else {
+            let n = self.number(part.TEMPLATE | p.template, numbers.as_slice());
+            self.templates[(p.template - 1) as usize].filled = true;
+            let r = page.REACH as| i64;
+            let mut d = vec.Vec::<u8>.new();
+            num.push_str(&mut d, f"/Type/XObject/Subtype/Form/BBox[-{r} -{r} {r} {r}]".as_str());
+            d.extend_from_slice(resources.as_slice());
+            num.push_str(&mut d, self.filter());
+            self.f.stream_bytes(n, d.as_slice(), content);
+        }
+        return self.f.check_size();
+    }
+
+    // Refuses templates that are nested too deeply, and notes which templates the part shows.
+    fn nest(&mut self, p: &join.Part) -> Result<(), file.Fail> {
+        let mut depth: u32 = 0;
+        let mut layers = if self.raster then p.layers else 0;
+        for s in &p.templates {
+            let t = &self.templates[(s.id - 1) as usize];
+            depth = depth.max(t.depth);
+            if self.raster {
+                layers = layers.max(s.layers + t.layers);
+            }
+        }
+        let mut above: u32 = 0;
+        let mut around: u32 = 0;
+        if p.template != 0 {
+            depth = depth + 1;
+            above = self.templates[(p.template - 1) as usize].above;
+            around = self.templates[(p.template - 1) as usize].around;
+        }
+        if above + depth > MAX_TEMPLATES {
+            return Result.Err(file.fail(file.ERR_ARGUMENT, f"more than {MAX_TEMPLATES} templates inside each other".as_str()));
+        }
+        if around + layers > (check.MAX_RASTER_LAYERS as% u32) {
+            return Result.Err(file.fail(file.ERR_ARGUMENT, "a document that is only drawn allows 6 layers inside each other, those of templates included"));
+        }
+        for s in &p.templates {
+            let mut x = *s;
+            if !self.raster {
+                x.layers = 0;
+            }
+            let t = &mut self.templates[(s.id - 1) as usize];
+            t.shown = true;
+            if p.template != 0 {
+                t.held_by.push(join.Shown.{ id: p.template, layers: x.layers });
+                self.templates[(p.template - 1) as usize].holds.push(x);
+                self.sink(s.id, above + 1, around + x.layers);
+            } else {
+                self.sink(s.id, 0, x.layers);
+            }
+        }
+        if p.template != 0 {
+            self.rise(p.template, depth, layers);
+        }
+        return Result.Ok(());
+    }
+
+    // More lies above template `id` than before, perhaps. Every number rises at most 8 times, so all calls together stay few.
+    rec fn sink(&mut self, id: u32, above: u32, around: u32) {
+        let t = &mut self.templates[(id - 1) as usize];
+        if above <= t.above && around <= t.around {
+            return;
+        }
+        t.above = t.above.max(above);
+        t.around = t.around.max(around);
+        let (a, r, n) = (t.above, t.around, t.holds.len());
+        for i in 0..n {
+            let c = self.templates[(id - 1) as usize].holds[i];
+            self.sink(c.id, a + 1, r + c.layers);
+        }
+    }
+
+    // The same for what lies in it.
+    rec fn rise(&mut self, id: u32, depth: u32, layers: u32) {
+        let t = &mut self.templates[(id - 1) as usize];
+        if depth <= t.depth && layers <= t.layers {
+            return;
+        }
+        t.depth = t.depth.max(depth);
+        t.layers = t.layers.max(layers);
+        let (d, l, n) = (t.depth, t.layers, t.held_by.len());
+        for i in 0..n {
+            let c = self.templates[(id - 1) as usize].held_by[i];
+            self.rise(c.id, d + 1, l + c.layers);
+        }
+    }
+
+    // The group of a page, empty when nothing on it blends. For a template, notes what the pages that show it have to know.
+    fn group(&mut self, p: &join.Part) -> string.String {
+        let mut blends = p.blends;
+        let mut settled = true;
+        for s in &p.templates {
+            let t = &self.templates[(s.id - 1) as usize];
+            blends = blends || t.blends;
+            settled = settled && t.settled;
+        }
+        if p.template != 0 {
+            self.templates[(p.template - 1) as usize].settled = settled;
+            if blends {
+                self.spread_blending(p.template);
+            }
+        }
+        if p.template != 0 || (settled && !blends) {
+            return string.String.new();
+        }
+        if blends {
+            return string.String.from_str(GROUP);
+        }
+        for s in &p.templates {
+            self.templates[(s.id - 1) as usize].asked = true;
+        }
+        if self.late_group == 0 {
+            self.late_group = self.f.reserve();
+        }
+        return f" {self.late_group} 0 R";
+    }
+
+    // To all templates around it. Each gets there once.
+    rec fn spread_blending(&mut self, id: u32) {
+        if self.templates[(id - 1) as usize].blends {
+            return;
+        }
+        self.templates[(id - 1) as usize].blends = true;
+        for i in 0..self.templates[(id - 1) as usize].held_by.len() {
+            self.spread_blending(self.templates[(id - 1) as usize].held_by[i].id);
+        }
+    }
+
+    // The object number of a target of part.stv. `numbers` are those of the entries so far.
+    fn number(&mut self, target: u32, numbers: &[u32]) -> u32 {
+        let kind = target & ~part.INDEX;
+        let i = ((target & part.INDEX) - 1) as usize;
+        if kind == part.OBJECT {
+            return numbers[i];
+        }
+        if kind == part.IMAGE {
+            return self.held[i].num;
+        }
+        let n = if kind == part.FONT then &mut self.fonts[i].num else &mut self.templates[i].num;
+        if *n == 0 {
+            *n = self.f.reserve();
+        }
+        return *n;
+    }
+
+    fn targets(&mut self, b: &[u8], body: join.Body, numbers: &[u32]) -> vec.Vec<u32> {
+        let mut out = vec.Vec::<u32>.new();
+        for i in 0..body.refs.len / 8 {
+            out.push(self.number(num.read_u32(b, body.refs.at + 8 * i + 4), numbers));
+        }
+        return out;
+    }
+
+    // Of a stream that a part brings.
+    fn filter(&self) -> &str {
+        return if self.raster then "" else file.FLATE;
+    }
+
+    fn add_entry(&mut self, b: &[u8], e: join.Entry, numbers: &[u32], first_mark: usize) -> u32 {
+        if e.kind == part.FONT_NUMBER {
+            return self.number(part.FONT | e.id, numbers);
+        }
+        if e.kind == part.MARK_IMAGE {
+            let mut data = vec.Vec::<u8>.new();
+            data.extend_from_slice(&MARK_BYTES);
+            part.put_u32(&mut data, (first_mark + (e.id as usize)) as% u32);
+            let n = self.f.reserve();
+            self.f.stream(n, f"/Type/XObject/Subtype/Image/Width {MARK_SIZE}/Height 1/BitsPerComponent 8/ColorSpace/DeviceGray".as_str(), data.as_slice());
+            return n;
+        }
+        let used = self.targets(b, e.body, numbers);
+        let mut name = string.String.new();
+        if e.hashed {
+            name = part.key(&b[e.hash.at..e.hash.at + e.hash.len], used.as_slice());
+            match self.f.find(&name) {
+                Option.Some(n) => { return n; }
+                Option.None => {}
+            }
+        }
+        let n = self.f.reserve();
+        let text = resolve(b, e.body, used.as_slice());
+        if e.kind == part.STREAM {
+            self.f.stream_bytes(n, text.as_slice(), &b[e.data.at..e.data.at + e.data.len]);
+        } else {
+            self.f.object(n, text.as_slice());
+        }
+        if e.hashed {
+            self.f.remember(name, n);
+        }
+        return n;
+    }
+
+    // The links and destinations of a part, with those inside of imported pages.
+    fn read_places(&self, b: &[u8], p: &join.Part, links: &mut vec.Vec<Link>, dests: &mut vec.Vec<NamedDest>) {
+        for x in &p.places {
+            let v = x.v;
+            if x.kind == part.DEST {
+                dests.push(NamedDest.{ name: text_of(b, x.text), x: v[0], y: v[1] });
+            } else if x.kind != part.FORM {
+                links.push(Link.{ rect: [v[0], v[1], v[2], v[3]], text: text_of(b, x.text), uri: x.kind == part.LINK_URI });
+            } else {
+                let m = path.Matrix.{ a: v[0], b: v[1], c: v[2], d: v[3], e: v[4], f: v[5] };
+                let form_h = self.images[(x.image - 1) as usize].h;
+                let held = &self.held[(x.image - 1) as usize];
+                for l in &held.links {
+                    let r = l.rect;
+                    match page.link_area(m, p.h, v[6] + r[0] * v[8], v[7] + (form_h - r[3]) * v[9], (r[2] - r[0]) * v[8], (r[3] - r[1]) * v[9]) {
+                        Option.Some(rect) => { links.push(Link.{ rect: rect, text: string.String.from_str(l.text.as_str()), uri: l.uri }); }
+                        Option.None => {}
+                    }
+                }
+                for d in &held.dests {
+                    let (dx, dy) = m.apply(v[6] + d.x * v[8], v[7] + (form_h - d.y) * v[9]);
+                    dests.push(NamedDest.{ name: string.String.from_str(d.name.as_str()), x: dx, y: p.h - dy });
+                }
+            }
+        }
+    }
+
+    fn add_page(&mut self, b: &[u8], p: &join.Part, group: &str, resources: &[u8], content: &[u8]) {
+        let mut links = vec.Vec::<Link>.new();
+        let mut dests = vec.Vec::<NamedDest>.new();
+        self.read_places(b, p, &mut links, &mut dests);
+        let filter = self.filter();
+        let f = &mut self.f;
+        let page_num = f.reserve();
+        self.pages.push(page_num);
+        // The last definition of a name wins, as for readers of the published library's files, which repeat the name.
+        for d in &dests {
+            let _ = self.dests.insert(string.String.from_str(d.name.as_str()), Dest.{ page: page_num, x: d.x, y: d.y });
+        }
+
+        let first_link = page_num + 1;
+        for l in &links {
+            let n = f.reserve();
+            f.begin(n);
+            f.str("<</Type/Annot/Subtype/Link/F 4/Border[0 0 0]/Rect[");
+            for v in &l.rect {
+                push_f(f, *v);
+                f.str(" ");
+            }
+            f.str(if l.uri then "]/A<</S/URI/URI" else "]/Dest");
+            writer.write_pdf_str(l.text.as_bytes(), &mut f.out);
+            f.str(if l.uri then ">>>>" else ">>");
+            f.end();
+        }
+
+        let content_num = f.reserve();
+        f.stream(content_num, filter, content);
+
+        f.begin(page_num);
+        f.str("<</Type/Page/Parent 2 0 R/MediaBox[0 0 ");
+        push_f(f, p.w.max(0.0001));
+        f.str(" ");
+        push_f(f, p.h.max(0.0001));
+        f.str("]/Contents ");
+        f.reference(content_num);
+        f.out.extend_from_slice(resources);
+        if group.len() > 0 {
+            f.str("/Group");
+            f.str(group);
+        }
+        if !links.is_empty() {
+            f.str("/Annots[");
+            for i in 0..links.len() {
+                f.reference(first_link + (i as% u32));
+                f.str(" ");
+            }
+            f.str("]");
+        }
+        f.str(">>");
+        f.end();
+    }
+
+    // Everything that `finish` can refuse, apart from the size of the file.
+    pub fn check_finish(&self) -> Result<(), file.Fail> {
+        self.check_open()?;
+        if self.pages.is_empty() {
+            return Result.Err(file.fail(file.ERR_STATE, "the document has no pages"));
+        }
+        // Before the fonts, because a template may use more glyphs of them.
+        for i in 0..self.templates.len() {
+            if self.templates[i].shown && !self.templates[i].filled {
+                let id = i + 1;
+                return Result.Err(file.fail(file.ERR_STATE, f"template {id} is shown but was never filled".as_str()));
+            }
+        }
+        for i in 0..self.fonts.len() {
+            if self.fonts[i].needs_file() {
+                let id = i + 1;
+                return Result.Err(file.fail(file.ERR_STATE, f"font {id} was added without its file, which never came".as_str()));
+            }
+        }
+        return Result.Ok(());
+    }
+
+    pub fn finish(&mut self) -> Result<(), file.Fail> {
+        self.check_finish()?;
+        let outline = if self.bookmarks.is_empty() || self.raster then 0u32 else self.write_bookmarks();
+        let f = &mut self.f;
+        if self.late_group != 0 {
+            let mut blends = false;
+            for t in &self.templates {
+                blends = blends || (t.asked && t.blends);
+            }
+            f.object(self.late_group, mem.str_bytes(if blends then GROUP else "null"));
+        }
+        for i in 0..self.fonts.len() {
+            if self.fonts[i].num != 0 {
+                type0.write(f, &self.fonts[i], &self.faces[i]);
+            }
+        }
+        let mut metadata: u32 = 0;
+        let mut profile: u32 = 0;
+        if self.pdfa {
+            metadata = f.reserve();
+            // Not compressed, so that programs which do not know PDF find it.
+            f.stream(metadata, "/Type/Metadata/Subtype/XML", pdfa.metadata(self.info.as_slice()).as_slice());
+            profile = f.reserve();
+            f.flate(profile, "/N 3", pdfa.srgb_profile().as_slice());
+        }
+
+        f.begin(PAGES);
+        f.str("<</Type/Pages/Count ");
+        f.uint(self.pages.len() as% u64);
+        f.str("/Kids[");
+        for n in &self.pages {
+            f.reference(*n);
+            f.str(" ");
+        }
+        f.str("]>>");
+        f.end();
+
+        f.begin(CATALOG);
+        f.str("<</Type/Catalog/Pages 2 0 R");
+        if self.pdfa {
+            f.str("/Metadata ");
+            f.reference(metadata);
+            f.str("/OutputIntents[<</Type/OutputIntent/S/GTS_PDFA1/OutputConditionIdentifier(sRGB)/Info(sRGB IEC61966-2.1)/DestOutputProfile ");
+            f.reference(profile);
+            f.str(">>]");
+        }
+        if !self.language.is_empty() {
+            f.str("/Lang(");
+            f.str(self.language.as_str());
+            f.str(")");
+        }
+        if outline != 0 {
+            f.str("/Outlines ");
+            f.reference(outline);
+        }
+        if !self.dests.is_empty() {
+            // One leaf node: the B-tree iterates in byte order, as a name tree requires.
+            f.str("/Names<</Dests<</Names[");
+            self.dests.for_each(fn(k: &string.String, d: &Dest) {
+                writer.write_pdf_str(k.as_bytes(), &mut f.out);
+                f.str("[");
+                f.reference(d.page);
+                f.str("/XYZ ");
+                push_f(f, d.x);
+                f.str(" ");
+                push_f(f, d.y);
+                f.str(" 0]");
+            });
+            f.str("]>>>>");
+        }
+        f.str(">>");
+        f.end();
+
+        let mut info_num: u32 = 0;
+        for i in 0..self.info.len() {
+            match &self.info[i] {
+                Option.Some(v) => {
+                    if info_num == 0 {
+                        info_num = f.reserve();
+                        f.begin(info_num);
+                        f.str("<<");
+                    }
+                    f.str(INFO_KEYS[i]);
+                    writer.write_pdf_str(ops.encode_pdf_text_string(v.as_str()).as_slice(), &mut f.out);
+                }
+                Option.None => {}
+            }
+        }
+        if info_num != 0 {
+            f.str(">>");
+            f.end();
+        }
+        f.trailer(CATALOG, info_num);
+        f.check_size()?;
+        self.finished = true;
+        return Result.Ok(());
+    }
+
+    pub fn take(&mut self) -> vec.Vec<u8> {
+        self.taken = true;
+        return self.f.take();
+    }
+
+    // Replaces the marks on a page by the pixels of their gradients, each as an image that lies exactly on the pixels of the picture.
+    fn draw_marks(&self, list: &mut dl.DisplayList, w: u32, h: u32, scale: f64) {
+        let top = list.crop_box.max_y as f64;
+        let left = list.crop_box.min_x as f64;
+        // Index in the list, mark, pixels, and the way from base coordinates of the page to those of the gradient.
+        let mut places = vec.Vec::<(usize, usize, path.Box, path.Matrix)>.new();
+        let mut total: f64 = 0.0;
+        for i in 0..list.items.len() {
+            let it = list.items[i];
+            let is_image = match it.kind {
+                dl.DrawOpKind.DrawImage => true,
+                _ => false,
+            };
+            if !is_image || (it.image_idx as usize) >= list.images.len() {
+                continue;
+            }
+            let Option.Some(m) = mark_index(&list.images[it.image_idx as usize]) else {
+                continue;
+            };
+            if m >= self.marks.len() {
+                continue;
+            }
+            let mut b = self.marks[m].bounds;
+            let mut to_gradient = self.marks[m].to_gradient;
+            if self.marks[m].moved {
+                // From the unit square of the image to the page, and back to the template.
+                let t = it.transform;
+                let to_page = path.Matrix.{ a: t.a as f64, b: -(t.b as f64), c: t.c as f64, d: -(t.d as f64), e: (t.e as f64) - left, f: top - (t.f as f64) };
+                let unit = path.Matrix.{ a: b[2] - b[0], b: 0.0, c: 0.0, d: b[1] - b[3], e: b[0], f: b[3] };
+                let back = unit.after(to_page.inverse());
+                b = path.map_box(to_page, [0.0, 0.0, 1.0, 1.0]);
+                to_gradient = to_gradient.after(back);
+                if !back.scale().is_finite() {
+                    b = [0.0, 0.0, 0.0, 0.0];
+                }
+            }
+            // A pixel more on each side, for the smoothed edge.
+            let r: path.Box = [
+                (math.floor(b[0] * scale) - 1.0).max(0.0),
+                (math.floor(b[1] * scale) - 1.0).max(0.0),
+                (math.ceil(b[2] * scale) + 1.0).min(w as f64),
+                (math.ceil(b[3] * scale) + 1.0).min(h as f64),
+            ];
+            places.push((i, m, r, to_gradient));
+            if !path.is_empty(r) {
+                total = total + (r[2] - r[0]) * (r[3] - r[1]);
+            }
+        }
+        let coarse = math.ceil((total / MAX_MARK_PIXELS).sqrt()).max(1.0);
+        for p in &places {
+            let (i, m, r, to_gradient) = *p;
+            let mark = &self.marks[m];
+            let empty = path.is_empty(r);
+            let pw = if empty then 1usize else math.ceil((r[2] - r[0]) / coarse) as| usize;
+            let ph = if empty then 1usize else math.ceil((r[3] - r[1]) / coarse) as| usize;
+            let mut px = vec.Vec::<u8>.zeroed(pw * ph * 4);
+            let (sx, sy) = ((r[2] - r[0]) / (pw as~ f64), (r[3] - r[1]) / (ph as~ f64));
+            if !empty {
+                let to_base = path.Matrix.{ a: sx / scale, b: 0.0, c: 0.0, d: sy / scale, e: r[0] / scale, f: r[1] / scale };
+                mark.g.pixels(to_gradient.after(to_base), pw, ph, px.as_mut_slice());
+            }
+            let x0 = left + r[0] / scale;
+            let y1 = top - r[1] / scale;
+            let width = ((r[2] - r[0]) / scale).max(0.0);
+            let height = ((r[3] - r[1]) / scale).max(0.0);
+            list.items[i].image_idx = list.images.len() as% u32;
+            list.items[i].transform = dl.Affine2D.{ a: width as~ f32, b: 0.0, c: 0.0, d: height as~ f32, e: x0 as~ f32, f: (y1 - height) as~ f32 };
+            list.items[i].bbox = dl.BBoxF.from_rect(x0 as~ f32, (y1 - height) as~ f32, (x0 + width) as~ f32, y1 as~ f32);
+            list.images.push(dl.DecodedImage.{ width: pw as% u32, height: ph as% u32, rgba: px });
+        }
+    }
+
+    // `background` is a color as in the page stream.
+    pub fn render(&self, index: u32, w: u32, h: u32, scale: f32, background: u32) -> Result<vec.Vec<u8>, file.Fail> {
+        if !self.finished || self.taken {
+            return Result.Err(file.fail(file.ERR_STATE, "drawing needs a finished document whose output was not taken"));
+        }
+        if (index as usize) >= self.pages.len() {
+            return Result.Err(file.fail(file.ERR_ARGUMENT, "no such page"));
+        }
+        if w == 0 || h == 0 || !scale.is_finite() || !(scale > 0.0) {
+            return Result.Err(file.fail(file.ERR_ARGUMENT, "picture size and scale must be greater than 0"));
+        }
+        let pixels = (w as u64) * (h as u64);
+        if pixels >= 0x2000_0000 {
+            return Result.Err(no_memory("the picture would need more than 2 GiB"));
+        }
+        let Result.Ok(mut px) = vec.Vec::<u8>.try_zeroed((pixels as usize) * 4) else {
+            return Result.Err(no_memory("no memory for the picture"));
+        };
+        // The rasterizer works with premultiplied colors.
+        let a = background >> 24;
+        let bg = dl.Rgba8.new(
+            (((background & 255) * a + 127) / 255) as% u8,
+            ((((background >> 8) & 255) * a + 127) / 255) as% u8,
+            ((((background >> 16) & 255) * a + 127) / 255) as% u8,
+            a as% u8,
+        );
+        let Result.Ok(mut list) = eval.build_display_list_from_bytes(self.f.out.as_slice(), index as usize) else {
+            return Result.Err(file.fail(file.ERR_TRAP, "the engine cannot read its own page"));
+        };
+        if !self.marks.is_empty() {
+            self.draw_marks(&mut list, w, h, scale as f64);
+        }
+        smooth_shrinking(&mut list, scale as f64);
+        let Result.Ok(_) = raster.render_tile_into(&list, scale, 0, 0, w, h, bg, px.as_mut_slice()) else {
+            return Result.Err(file.fail(file.ERR_TRAP, "the engine cannot draw its own page"));
+        };
+        if a != 255 {
+            let s = px.as_mut_slice();
+            for i in 0..s.len() / 4 {
+                let al = s[i * 4 + 3] as u32;
+                if al != 255 && al != 0 {
+                    for k in 0..3usize {
+                        s[i * 4 + k] = (((s[i * 4 + k] as u32) * 255 + al / 2) / al).min(255) as% u8;
+                    }
+                }
+            }
+        }
+        return Result.Ok(px);
+    }
+
+    // The same as a PNG file.
+    pub fn render_png(&self, index: u32, w: u32, h: u32, scale: f32, background: u32) -> Result<vec.Vec<u8>, file.Fail> {
+        let mut px = self.render(index, w, h, scale, background)?;
+        return Result.Ok(imaging.encode_png(px.as_mut_slice(), w as usize, h as usize));
+    }
+}

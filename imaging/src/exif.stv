@@ -1,0 +1,30 @@
+// The orientation in an EXIF block, by the same rules as Skia.
+
+import image;
+
+// `b` starts with the TIFF header.
+pub fn orientation(b: &[u8]) -> Option<u32> {
+    if b.len() < 8 || b[0] != b[1] || (b[0] != 0x49 && b[0] != 0x4D) {
+        return Option.None;
+    }
+    let big = b[0] == 0x4D;
+    let start = if big then image.be32(b, 4) else image.le32(b, 4);
+    if start >= b.len() {
+        return Option.None;
+    }
+    let read = fn(at: usize) -> usize { return if big then image.be16(b, at) else image.le16(b, at); };
+    for i in 0..read(start) {
+        let at = start + 2 + i * 12;
+        if at + 12 > b.len() {
+            break;
+        }
+        let count = if big then image.be32(b, at + 4) else image.le32(b, at + 4);
+        if read(at) == 0x0112 && read(at + 2) == 3 && count == 1 {
+            let v = read(at + 8);
+            if v >= 1 && v <= 8 {
+                return Option.Some(v as% u32);
+            }
+        }
+    }
+    return Option.None;
+}

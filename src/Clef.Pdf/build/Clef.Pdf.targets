@@ -1,0 +1,17 @@
+<Project>
+    <!-- .NET Framework does not look in runtimes/, so the native library goes next to the program when bundled. -->
+    <PropertyGroup Condition="'$(TargetFrameworkIdentifier)' == '.NETFramework'">
+        <ClefPdfWinX64Library>$(MSBuildThisFileDirectory)../runtimes/win-x64/native/clef_writer.dll</ClefPdfWinX64Library>
+        <ClefPdfUnsupported Condition="'$(PlatformTarget)' == 'x86' or '$(PlatformTarget)' == 'ARM64' or '$(Prefer32Bit)' == 'true'">true</ClefPdfUnsupported>
+    </PropertyGroup>
+    <ItemGroup Condition="'$(TargetFrameworkIdentifier)' == '.NETFramework' and '$(ClefPdfUnsupported)' != 'true' and Exists('$(ClefPdfWinX64Library)')">
+        <Content Include="$(ClefPdfWinX64Library)" Link="clef_writer.dll"
+                 CopyToOutputDirectory="PreserveNewest" Pack="false" Visible="false" />
+    </ItemGroup>
+    <Target Name="WarnClefPdfPlatform" BeforeTargets="CoreCompile" Condition="'$(TargetFrameworkIdentifier)' == '.NETFramework'">
+        <Warning Condition="'$(ClefPdfUnsupported)' == 'true'"
+                 Text="On Windows, Clef.Pdf supports x64 processes only. Set PlatformTarget to x64, and Prefer32Bit to false." />
+        <Warning Condition="'$(ClefPdfUnsupported)' != 'true' and !Exists('$(ClefPdfWinX64Library)')"
+                 Text="This Clef.Pdf package does not include runtimes/win-x64/native/clef_writer.dll yet; currently shipped runtimes are linux-x64 and linux-musl-x64." />
+    </Target>
+</Project>

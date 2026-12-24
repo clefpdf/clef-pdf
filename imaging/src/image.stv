@@ -1,0 +1,150 @@
+// Types shared by all formats.
+
+import std.mem;
+import std.vec;
+
+pub enum Fail {
+    // No known format, or too damaged to give a single pixel.
+    Format,
+    Memory,
+    // More than MAX_PIXELS.
+    Limit,
+}
+
+impl Copy for Fail {}
+
+pub enum Format {
+    Jpeg,
+    Png,
+    Gif,
+    Bmp,
+    Ico,
+    Webp,
+    Wbmp,
+}
+
+impl Copy for Format {}
+
+// 1 GiB of RGBA (2^28 pixels), bounded to keep untrusted image decoding within the 2 GiB per-session quota.
+pub const MAX_PIXELS: usize = 268435456;
+
+pub struct Info {
+    pub format: Format,
+    // Pixels as stored, before the orientation is applied.
+    pub width: usize,
+    pub height: usize,
+    // 1 to 8 as in EXIF.
+    pub orientation: u32,
+    // Without alpha: 1 gray, 3 RGB or palette, 4 CMYK.
+    pub channels: u32,
+    // The file has an alpha channel, a transparent color or a mask. The pixels may still all be opaque.
+    pub alpha: bool,
+    // clefw_image_file takes the file as it is.
+    pub embeddable: bool,
+    // JPEG with several scans, which clef's own renderer leaves blank.
+    pub multiscan: bool,
+    // JPEG without an end marker, probably cut off. The renderer leaves it blank too.
+    pub cut: bool,
+}
+
+impl Copy for Info {}
+
+// An upright image without alpha that has to be decoded.
+pub fn info(format: Format, width: usize, height: usize) -> Info {
+    return Info.{
+        format: format,
+        width: width,
+        height: height,
+        orientation: 1,
+        channels: 3,
+        alpha: false,
+        embeddable: false,
+        multiscan: false,
+        cut: false,
+    };
+}
+
+// Bytes R, G, B, A; alpha not premultiplied; rows as stored, without gaps. All four bytes are 0 where a file has no pixel.
+pub struct Pixels {
+    pub width: usize,
+    pub height: usize,
+    // R in the low byte.
+    pub words: vec.Vec<u32>,
+}
+
+impl Pixels {
+    pub fn bytes(&mut self) -> &mut [u8] from self {
+        let n = self.words.len() * 4;
+        let p = mem.slice_ptr_mut(self.words.as_mut_slice()) as *mut u8;
+        return unsafe("the words are n bytes without padding, every value is valid for both types, and self stays borrowed") mem.slice_mut(self, p, n);
+    }
+}
+
+pub fn blank(width: usize, height: usize) -> Result<Pixels, Fail> {
+    if width == 0 || height == 0 {
+        return Result.Err(Fail.Format);
+    }
+    if width > MAX_PIXELS / height {
+        return Result.Err(Fail.Limit);
+    }
+    return Result.Ok(Pixels.{ width: width, height: height, words: zeroed_words(width * height)? });
+}
+
+pub fn zeroed(n: usize) -> Result<vec.Vec<u8>, Fail> {
+    match vec.Vec::<u8>.try_zeroed(n) {
+        Result.Ok(v) => {
+            return Result.Ok(v);
+        }
+        Result.Err(_) => {
+            return Result.Err(Fail.Memory);
+        }
+    }
+}
+
+pub fn zeroed_words(n: usize) -> Result<vec.Vec<u32>, Fail> {
+    match vec.Vec::<u32>.try_zeroed(n) {
+        Result.Ok(v) => {
+            return Result.Ok(v);
+        }
+        Result.Err(_) => {
+            return Result.Err(Fail.Memory);
+        }
+    }
+}
+
+// ---- Input ----
+// Reads outside the data give 0, so callers check lengths only where the difference matters.
+
+pub fn at(b: &[u8], i: usize) -> usize {
+    return if i < b.len() then b[i] as usize else 0;
+}
+
+pub fn le16(b: &[u8], i: usize) -> usize {
+    return at(b, i) | (at(b, i + 1) << 8);
+}
+
+pub fn le24(b: &[u8], i: usize) -> usize {
+    return le16(b, i) | (at(b, i + 2) << 16);
+}
+
+pub fn le32(b: &[u8], i: usize) -> usize {
+    return le16(b, i) | (le16(b, i + 2) << 16);
+}
+
+pub fn be16(b: &[u8], i: usize) -> usize {
+    return (at(b, i) << 8) | at(b, i + 1);
+}
+
+pub fn be32(b: &[u8], i: usize) -> usize {
+    return (be16(b, i) << 16) | be16(b, i + 2);
+}
+
+pub fn has(b: &[u8], i: usize, tag: &[u8]) -> bool {
+    return i <= b.len() && b.len() - i >= tag.len() && b[i..i + tag.len()].eq(tag);
+}
+
+// round(a * b / 255)
+pub fn mul255(a: u32, b: u32) -> u32 {
+    let p = a * b + 128;
+    return (p + (p >> 8)) >> 8;
+}

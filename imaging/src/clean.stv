@@ -1,0 +1,85 @@
+// JPEG and PNG files with only what their pixels need: no resolution, no color profile, no text. For formats like XPS, whose readers
+// would use what this program ignores.
+
+import image;
+import read.jpeg;
+import read.png;
+import std.mem;
+import std.vec;
+
+// None when the file is of another kind, or cut off.
+pub fn clean(file: &[u8]) -> Option<vec.Vec<u8>> {
+    if png.is_png(file) {
+        return clean_png(file);
+    }
+    return if jpeg.is_jpeg(file) then clean_jpeg(file) else Option.None;
+}
+
+fn clean_png(file: &[u8]) -> Option<vec.Vec<u8>> {
+    let mut out = vec.Vec::<u8>.with_capacity(file.len());
+    out.extend_from_slice(&file[0..8]);
+    let mut at: usize = 8;
+    loop {
+        let n = image.be32(file, at);
+        if at + 12 > file.len() || n > file.len() - at - 12 {
+            return Option.None;
+        }
+        let is_end = image.has(file, at + 4, mem.str_bytes("IEND"));
+        let mut needed = is_end;
+        for name in &["IHDR", "PLTE", "tRNS", "IDAT"] {
+            needed = needed || image.has(file, at + 4, mem.str_bytes(*name));
+        }
+        if needed {
+            out.extend_from_slice(&file[at..at + n + 12]);
+        }
+        if is_end {
+            return Option.Some(out);
+        }
+        at += n + 12;
+    }
+}
+
+// JFIF also says that the colors are YCbCr, so it stays, with 96 dpi and without its small picture.
+static JFIF: [u8; 18] = [0xFF, 0xE0, 0, 16, 0x4A, 0x46, 0x49, 0x46, 0, 1, 1, 1, 0, 96, 0, 96, 0, 0];
+
+fn clean_jpeg(file: &[u8]) -> Option<vec.Vec<u8>> {
+    let mut out = vec.Vec::<u8>.with_capacity(file.len());
+    out.extend_from_slice(&file[0..2]);
+    let mut at: usize = 2;
+    while at + 2 <= file.len() {
+        if file[at] != 0xFF {
+            return Option.None;
+        }
+        let marker = file[at + 1];
+        if marker == 0xFF {
+            at += 1;
+            continue;
+        }
+        // Standalone markers (TEM and RST0..RST7) carry no length field.
+        if marker == 0x01 || (marker >= 0xD0 && marker <= 0xD7) {
+            out.extend_from_slice(&file[at..at + 2]);
+            at += 2;
+            continue;
+        }
+        if at + 4 > file.len() {
+            return Option.None;
+        }
+        let n = image.be16(file, at + 2);
+        if n < 2 || n > file.len() - at - 2 {
+            return Option.None;
+        }
+        // The image data starts here, and nothing behind it matters.
+        if marker == 0xDA {
+            out.extend_from_slice(&file[at..file.len()]);
+            return Option.Some(out);
+        }
+        if marker == 0xE0 && n >= 16 && image.has(file, at + 4, mem.str_bytes("JFIF\0")) {
+            out.extend_from_slice(&JFIF);
+        } else if marker == 0xEE || (marker != 0xFE && (marker & 0xF0) != 0xE0) {
+            // Of the other APPn segments and the comment (FE), only Adobe's changes the colors.
+            out.extend_from_slice(&file[at..at + n + 2]);
+        }
+        at += n + 2;
+    }
+    return Option.None;
+}

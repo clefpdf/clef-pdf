@@ -1,0 +1,928 @@
+import aes;
+import md5;
+import rc4;
+import sha256;
+import sha512;
+import std.debug;
+import std.mem;
+import std.vec;
+
+static PDF_PADDING: [u8; 32] = [
+    0x28, 0xBF, 0x4E, 0x5E, 0x4E, 0x75, 0x8A, 0x41,
+    0x64, 0x00, 0x4E, 0x56, 0xFF, 0xFA, 0x01, 0x08,
+    0x2E, 0x2E, 0x00, 0xB6, 0xD0, 0x68, 0x3E, 0x80,
+    0x2F, 0x0C, 0xA9, 0xFE, 0x64, 0x53, 0x69, 0x7A,
+];
+
+pub enum CipherKind {
+    Rc4,
+    Aes128,
+    Aes256,
+}
+
+impl Copy for CipherKind {}
+
+pub struct SecurityParams {
+    pub revision: u32,
+    pub key_len_bytes: usize,
+    pub permissions: i32,
+    pub file_id: vec.Vec<u8>,
+    pub o_entry: [u8; 32],
+    pub u_entry: [u8; 32],
+    pub encrypt_metadata: bool,
+}
+
+fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff: u8 = 0;
+    for i in 0..a.len() {
+        diff = diff | (a[i] ^ b[i]);
+    }
+    return diff == 0;
+}
+
+fn effective_key_len(revision: u32, key_len_bytes: usize) -> usize {
+    if revision <= 2 || key_len_bytes < 5 {
+        return 5;
+    }
+    if key_len_bytes > 16 {
+        return 16;
+    }
+    return key_len_bytes;
+}
+
+fn rc4_19_rounds(key: &[u8], initial: &[u8]) -> vec.Vec<u8> {
+    let mut cur = rc4.rc4_crypt(key, initial);
+    let mut round_key = vec.Vec.filled(key.len(), 0u8);
+    for iter in 1..20usize {
+        let mask = iter as% u8;
+        for j in 0..key.len() {
+            round_key[j] = key[j] ^ mask;
+        }
+        rc4.rc4_crypt_in_place(round_key.as_slice(), cur.as_mut_slice());
+    }
+    return cur;
+}
+
+/// Pads or truncates `pw` to 32 bytes using the PDF §7.6.3.3 padding string.
+pub fn pad_password(pw: &[u8]) -> [u8; 32] {
+    let mut out: [u8; 32] = [0; 32];
+    let copy_len = if pw.len() < 32 then pw.len() else 32;
+    out[0..copy_len].copy_from(&pw[0..copy_len]);
+    out[copy_len..32usize].copy_from(&PDF_PADDING[0..(32 - copy_len)]);
+    return out;
+}
+
+/// Computes the 32-byte O (owner) entry per PDF 1.7 §7.6.3.4 Algorithm 3.
+pub fn compute_owner_entry(owner_pw: &[u8], user_pw: &[u8], revision: u32, key_len_bytes: usize) -> [u8; 32] {
+    let effective_owner = if owner_pw.len() == 0 then user_pw else owner_pw;
+    let padded_owner = pad_password(effective_owner);
+    let mut digest = md5.md5(&padded_owner);
+    if revision >= 3 {
+        for _i in 0..50usize {
+            digest = md5.md5(&digest);
+        }
+    }
+
+    let klen = effective_key_len(revision, key_len_bytes);
+    let padded_user = pad_password(user_pw);
+    let mut enc = vec.Vec::<u8>.new();
+    if revision >= 3 {
+        enc = rc4_19_rounds(&digest[0..klen], &padded_user);
+    } else {
+        enc = rc4.rc4_crypt(&digest[0..klen], &padded_user);
+    }
+
+    let mut out: [u8; 32] = [0; 32];
+    out[0..32usize].copy_from(enc.as_slice());
+    return out;
+}
+
+/// Computes the file encryption key per PDF 1.7 §7.6.3.3 Algorithm 2.
+pub fn compute_encryption_key(
+    user_pw: &[u8],
+    o_entry: &[u8; 32],
+    p_val: i32,
+    file_id: &[u8],
+    revision: u32,
+    key_len_bytes: usize,
+    encrypt_metadata: bool,
+) -> vec.Vec<u8> {
+    let padded_user = pad_password(user_pw);
+    let mut h = md5.Md5.new();
+    h.update(&padded_user);
+    h.update(&o_entry[0..32usize]);
+
+    let p_u32 = p_val as% u32;
+    let p_le: [u8; 4] = [
+        (p_u32 & 0xFF) as% u8,
+        ((p_u32 >> 8) & 0xFF) as% u8,
+        ((p_u32 >> 16) & 0xFF) as% u8,
+        ((p_u32 >> 24) & 0xFF) as% u8,
+    ];
+    h.update(&p_le);
+    h.update(file_id);
+    if revision >= 4 && !encrypt_metadata {
+        h.update(&[0xFFu8, 0xFF, 0xFF, 0xFF]);
+    }
+
+    let mut digest = h.finalize();
+    let klen = effective_key_len(revision, key_len_bytes);
+    if revision >= 3 {
+        for _i in 0..50usize {
+            digest = md5.md5(&digest[0..klen]);
+        }
+    }
+
+    return vec.Vec.from_slice(&digest[0..klen]);
+}
+
+/// Computes the 32-byte U (user) entry per PDF 1.7 §7.6.3.4 Algorithm 4 (R=2) and Algorithm 5 (R>=3).
+pub fn compute_user_entry(enc_key: &[u8], file_id: &[u8], revision: u32) -> [u8; 32] {
+    let mut out: [u8; 32] = [0; 32];
+    if revision == 2 {
+        let res = rc4.rc4_crypt(enc_key, &PDF_PADDING);
+        out[0..32usize].copy_from(res.as_slice());
+        return out;
+    }
+
+    let mut h = md5.Md5.new();
+    h.update(&PDF_PADDING);
+    h.update(file_id);
+    let digest = h.finalize();
+    let res = rc4_19_rounds(enc_key, &digest);
+    out[0..16usize].copy_from(res.as_slice());
+    return out;
+}
+
+/// Authenticates `pw` as the user password per PDF 1.7 §7.6.3.4 Algorithm 6.
+pub fn authenticate_user_password(pw: &[u8], params: &SecurityParams) -> Option<vec.Vec<u8>> {
+    let enc_key = compute_encryption_key(
+        pw,
+        &params.o_entry,
+        params.permissions,
+        params.file_id.as_slice(),
+        params.revision,
+        params.key_len_bytes,
+        params.encrypt_metadata,
+    );
+    let computed_u = compute_user_entry(enc_key.as_slice(), params.file_id.as_slice(), params.revision);
+    let cmp_len: usize = if params.revision == 2 then 32 else 16;
+    if ct_eq(&computed_u[0..cmp_len], &params.u_entry[0..cmp_len]) {
+        return Option.Some(enc_key);
+    }
+    return Option.None;
+}
+
+/// Zero-allocation variant of `derive_object_key` returning `(key_buf, key_len)` for keys up to 32 bytes.
+pub fn derive_object_key_fixed(file_key: &[u8], obj_num: u32, gen_num: u32, is_aes: bool) -> ([u8; 16], usize) {
+    let fk_len = file_key.len();
+    if fk_len > 32 {
+        return derive_object_key_fixed_long(file_key, obj_num, gen_num, is_aes);
+    }
+    // Hashes file_key ++ obj/gen bytes [++ "sAlT"] (at most 41 bytes: one MD5 block) without
+    // assembling the message in a buffer.
+    let suffix: [u8; 9] = [
+        obj_num as% u8,
+        (obj_num >> 8) as% u8,
+        (obj_num >> 16) as% u8,
+        gen_num as% u8,
+        (gen_num >> 8) as% u8,
+        0x73, // 's'
+        0x41, // 'A'
+        0x6C, // 'l'
+        0x54, // 'T'
+    ];
+    let suffix_len: usize = is_aes.select(9, 5);
+    let digest = md5.md5_concat_short(file_key, &suffix[0..suffix_len]);
+    let raw_len = fk_len + 5;
+    return (digest, (raw_len > 16).select(16, raw_len));
+}
+
+// Cold path of `derive_object_key_fixed` for file keys longer than 32 bytes.
+fn derive_object_key_fixed_long(file_key: &[u8], obj_num: u32, gen_num: u32, is_aes: bool) -> ([u8; 16], usize) {
+    let dyn_k = derive_object_key(file_key, obj_num, gen_num, is_aes);
+    let mut fixed: [u8; 16] = [0; 16];
+    let copy_len = if dyn_k.len() < 16 then dyn_k.len() else 16;
+    fixed[0..copy_len].copy_from(&dyn_k.as_slice()[0..copy_len]);
+    return (fixed, copy_len);
+}
+
+/// Derives an object-specific key per PDF 1.7 §7.6.2 Algorithm 1.
+pub fn derive_object_key(file_key: &[u8], obj_num: u32, gen_num: u32, is_aes: bool) -> vec.Vec<u8> {
+    let extra: usize = if is_aes then 9 else 5;
+    let mut buf = vec.Vec::<u8>.with_capacity(file_key.len() + extra);
+    buf.extend_from_slice(file_key);
+    buf.extend_from_slice(&[
+        (obj_num & 0xFF) as% u8,
+        ((obj_num >> 8) & 0xFF) as% u8,
+        ((obj_num >> 16) & 0xFF) as% u8,
+        (gen_num & 0xFF) as% u8,
+        ((gen_num >> 8) & 0xFF) as% u8,
+    ]);
+    if is_aes {
+        buf.extend_from_slice(&[0x73u8, 0x41, 0x6C, 0x54]); // "sAlT"
+    }
+
+    let digest = md5.md5(buf.as_slice());
+    let raw_len = file_key.len() + 5;
+    let out_len = if raw_len > 16 then 16 else raw_len;
+    return vec.Vec.from_slice(&digest[0..out_len]);
+}
+
+fn aes_cbc_prepend_iv(key: &[u8], iv: &[u8; 16], data: &[u8]) -> Option<vec.Vec<u8>> {
+    let mut out = vec.Vec::<u8>.with_capacity(16 + data.len() + 16);
+    out.extend_from_slice(&iv[0..16usize]);
+    aes.aes_cbc_encrypt_into(key, iv, data, &mut out)?;
+    return Option.Some(out);
+}
+
+fn aes_cbc_extract_iv_decrypt(key: &[u8], data: &[u8]) -> Option<vec.Vec<u8>> {
+    if data.len() < 16 {
+        return Option.None;
+    }
+    let mut iv: [u8; 16] = [0; 16];
+    iv[0..16usize].copy_from(&data[0..16usize]);
+    return aes.aes_cbc_decrypt(key, &iv, &data[16..data.len()]);
+}
+
+/// Encrypts PDF string/stream bytes using RC4, AES-128-CBC, or AES-256-CBC (prepending `iv` for AES).
+pub fn encrypt_pdf_bytes(
+    file_key: &[u8],
+    obj_num: u32,
+    gen_num: u32,
+    cipher: CipherKind,
+    iv: &[u8; 16],
+    data: &[u8],
+) -> Option<vec.Vec<u8>> {
+    match cipher {
+        CipherKind.Rc4 => {
+            let (obj_key, klen) = derive_object_key_fixed(file_key, obj_num, gen_num, false);
+            return Option.Some(rc4.rc4_crypt(&obj_key[0..klen], data));
+        }
+        CipherKind.Aes128 => {
+            let (obj_key, klen) = derive_object_key_fixed(file_key, obj_num, gen_num, true);
+            return aes_cbc_prepend_iv(&obj_key[0..klen], iv, data);
+        }
+        CipherKind.Aes256 => {
+            if file_key.len() != 32 {
+                return Option.None;
+            }
+            return aes_cbc_prepend_iv(file_key, iv, data);
+        }
+    }
+}
+
+/// Decrypts PDF string/stream bytes using RC4, AES-128-CBC, or AES-256-CBC (reading prepended 16-byte IV for AES).
+pub fn decrypt_pdf_bytes(
+    file_key: &[u8],
+    obj_num: u32,
+    gen_num: u32,
+    cipher: CipherKind,
+    data: &[u8],
+) -> Option<vec.Vec<u8>> {
+    match cipher {
+        CipherKind.Rc4 => {
+            let (obj_key, klen) = derive_object_key_fixed(file_key, obj_num, gen_num, false);
+            return Option.Some(rc4.rc4_crypt(&obj_key[0..klen], data));
+        }
+        CipherKind.Aes128 => {
+            let (obj_key, klen) = derive_object_key_fixed(file_key, obj_num, gen_num, true);
+            return aes_cbc_extract_iv_decrypt(&obj_key[0..klen], data);
+        }
+        CipherKind.Aes256 => {
+            if file_key.len() != 32 {
+                return Option.None;
+            }
+            return aes_cbc_extract_iv_decrypt(file_key, data);
+        }
+    }
+}
+
+fn big_endian_mod3(bytes16: &[u8]) -> u32 {
+    let mut sum: u32 = 0;
+    for i in 0..16usize {
+        sum = sum + (bytes16[i] as u32);
+    }
+    return sum % 3;
+}
+
+/// Computes the ISO 32000-2 §7.6.4.3.4 Algorithm 2.B hash for PDF 2.0 R=6.
+pub fn compute_hash_r6(password: &[u8], salt: &[u8; 8], udata: &[u8]) -> [u8; 32] {
+    let pw_len = if password.len() > 127 then 127 else password.len();
+    let pw = &password[0..pw_len];
+    let udata_eff = if udata.len() > 48 then &udata[0..48usize] else udata;
+
+    let mut h_init = sha256.Sha256.new();
+    h_init.update(pw);
+    h_init.update(&salt[0..8usize]);
+    h_init.update(udata_eff);
+    let init_hash = h_init.finalize();
+
+    let mut k_buf: [u8; 64] = [0; 64];
+    k_buf[0..32usize].copy_from(&init_hash);
+    let mut k_len: usize = 32;
+
+    let max_k1_len = (pw_len + 64 + udata_eff.len()) * 64;
+    let mut k1 = vec.Vec::<u8>.filled(max_k1_len, 0);
+    for round in 0..287usize {
+        let unit_len = pw_len + k_len + udata_eff.len();
+        let total_k1 = unit_len * 64;
+        let sl = k1.as_mut_slice();
+        if pw_len > 0 {
+            (&mut sl[0..pw_len]).copy_from(pw);
+        }
+        (&mut sl[pw_len..(pw_len + k_len)]).copy_from(&k_buf[0..k_len]);
+        if udata_eff.len() > 0 {
+            (&mut sl[(pw_len + k_len)..unit_len]).copy_from(udata_eff);
+        }
+        let mut cur_len = unit_len;
+        for _ in 0..6usize {
+            let mut idx: usize = 0;
+            while idx + 16 <= cur_len {
+                let v = u8x16.load(sl, idx);
+                v.store(sl, cur_len + idx);
+                idx = idx + 16;
+            }
+            while idx < cur_len {
+                sl[cur_len + idx] = sl[idx];
+                idx = idx + 1;
+            }
+            cur_len = cur_len * 2;
+        }
+
+        let mut iv: [u8; 16] = [0; 16];
+        iv[0..16usize].copy_from(&k_buf[16..32usize]);
+        let enc_sl = &mut sl[0..total_k1];
+        aes.aes_cbc_encrypt_no_pad_in_place(&k_buf[0..16usize], &iv, enc_sl).unwrap();
+
+        let rem = big_endian_mod3(&enc_sl[0..16usize]);
+        if rem == 0 {
+            let h = sha256.sha256(enc_sl);
+            k_buf[0..32usize].copy_from(&h);
+            k_len = 32;
+        } else if rem == 1 {
+            let h = sha512.sha384(enc_sl);
+            k_buf[0..48usize].copy_from(&h);
+            k_len = 48;
+        } else {
+            let h = sha512.sha512(enc_sl);
+            k_buf[0..64usize].copy_from(&h);
+            k_len = 64;
+        }
+
+        let last = enc_sl[total_k1 - 1] as usize;
+        if round >= 63 && last <= round - 31 {
+            break;
+        }
+    }
+
+    let mut out: [u8; 32] = [0; 32];
+    out[0..32usize].copy_from(&k_buf[0..32usize]);
+    return out;
+}
+
+fn compute_r56_hash(pw: &[u8], salt: &[u8; 8], udata: &[u8], revision: u32) -> [u8; 32]
+    requires(revision == 5 || revision == 6) {
+    if revision == 5 {
+        let pw_len = if pw.len() > 127 then 127 else pw.len();
+        let mut h = sha256.Sha256.new();
+        h.update(&pw[0..pw_len]);
+        h.update(&salt[0..8usize]);
+        h.update(udata);
+        return h.finalize();
+    }
+    return compute_hash_r6(pw, salt, udata);
+}
+
+fn build_r56_entries_common(
+    pw: &[u8],
+    udata: &[u8],
+    file_key: &[u8; 32],
+    val_salt: &[u8; 8],
+    key_salt: &[u8; 8],
+    revision: u32,
+) -> ([u8; 48], [u8; 32])
+    requires(revision == 5 || revision == 6) {
+    let v_hash = compute_r56_hash(pw, val_salt, udata, revision);
+    let k_hash = compute_r56_hash(pw, key_salt, udata, revision);
+
+    let mut entry: [u8; 48] = [0; 48];
+    entry[0..32usize].copy_from(&v_hash);
+    entry[32..40usize].copy_from(val_salt);
+    entry[40..48usize].copy_from(key_salt);
+
+    let zero_iv: [u8; 16] = [0; 16];
+    let enc_vec = aes.aes_cbc_encrypt_no_pad(&k_hash[0..32usize], &zero_iv, &file_key[0..32usize]).unwrap();
+    let mut e_entry: [u8; 32] = [0; 32];
+    e_entry[0..32usize].copy_from(enc_vec.as_slice());
+    return (entry, e_entry);
+}
+
+fn authenticate_r56_common(
+    pw: &[u8],
+    entry: &[u8; 48],
+    e_entry: &[u8; 32],
+    udata: &[u8],
+    revision: u32,
+) -> Option<[u8; 32]> {
+    if revision != 5 && revision != 6 {
+        return Option.None;
+    }
+    let mut val_salt: [u8; 8] = [0; 8];
+    let mut key_salt: [u8; 8] = [0; 8];
+    val_salt[0..8usize].copy_from(&entry[32..40usize]);
+    key_salt[0..8usize].copy_from(&entry[40..48usize]);
+
+    let v_hash = compute_r56_hash(pw, &val_salt, udata, revision);
+    if !ct_eq(&v_hash[0..32usize], &entry[0..32usize]) {
+        return Option.None;
+    }
+
+    let k_hash = compute_r56_hash(pw, &key_salt, udata, revision);
+    let zero_iv: [u8; 16] = [0; 16];
+    let dec = aes.aes_cbc_decrypt_no_pad(&k_hash[0..32usize], &zero_iv, &e_entry[0..32usize])?;
+    if dec.len() != 32 {
+        return Option.None;
+    }
+    let mut key: [u8; 32] = [0; 32];
+    key[0..32usize].copy_from(dec.as_slice());
+    return Option.Some(key);
+}
+
+/// Builds the 48-byte `U` and 32-byte `UE` entries for PDF R=5 / R=6.
+pub fn build_r56_user_entries(
+    user_pw: &[u8],
+    file_key: &[u8; 32],
+    val_salt: &[u8; 8],
+    key_salt: &[u8; 8],
+    revision: u32,
+) -> ([u8; 48], [u8; 32]) {
+    let empty: [u8; 0] = [];
+    return build_r56_entries_common(user_pw, &empty, file_key, val_salt, key_salt, revision);
+}
+
+/// Builds the 48-byte `O` and 32-byte `OE` entries for PDF R=5 / R=6.
+pub fn build_r56_owner_entries(
+    owner_pw: &[u8],
+    u_entry: &[u8; 48],
+    file_key: &[u8; 32],
+    val_salt: &[u8; 8],
+    key_salt: &[u8; 8],
+    revision: u32,
+) -> ([u8; 48], [u8; 32]) {
+    return build_r56_entries_common(owner_pw, &u_entry[0..48usize], file_key, val_salt, key_salt, revision);
+}
+
+/// Builds the 16-byte encrypted `Perms` entry per ISO 32000-2 §7.6.4.4.9 Algorithm 10 with caller-supplied 4 random trailing bytes.
+pub fn build_r56_perms_with_pad(
+    file_key: &[u8; 32],
+    p_val: i32,
+    encrypt_metadata: bool,
+    rand4: &[u8; 4],
+) -> [u8; 16] {
+    let mut plain: [u8; 16] = [0; 16];
+    let p_u32 = p_val as% u32;
+    plain[0] = (p_u32 & 0xFF) as% u8;
+    plain[1] = ((p_u32 >> 8) & 0xFF) as% u8;
+    plain[2] = ((p_u32 >> 16) & 0xFF) as% u8;
+    plain[3] = ((p_u32 >> 24) & 0xFF) as% u8;
+    plain[4] = 0xFF;
+    plain[5] = 0xFF;
+    plain[6] = 0xFF;
+    plain[7] = 0xFF;
+    plain[8] = if encrypt_metadata then 0x54 else 0x46;
+    plain[9] = 0x61;
+    plain[10] = 0x64;
+    plain[11] = 0x62;
+    plain[12] = rand4[0];
+    plain[13] = rand4[1];
+    plain[14] = rand4[2];
+    plain[15] = rand4[3];
+    return aes.aes256_encrypt_block(file_key, &plain);
+}
+
+/// Builds the 16-byte encrypted `Perms` entry per ISO 32000-2 §7.6.4.4.9 Algorithm 10.
+pub fn build_r56_perms(file_key: &[u8; 32], p_val: i32, encrypt_metadata: bool) -> [u8; 16] {
+    let zero_pad: [u8; 4] = [0; 4];
+    return build_r56_perms_with_pad(file_key, p_val, encrypt_metadata, &zero_pad);
+}
+
+/// Verifies the 16-byte encrypted `Perms` entry against `file_key`, `expected_p`, and `expected_encrypt_metadata`.
+pub fn verify_r56_perms(
+    file_key: &[u8; 32],
+    perms16: &[u8; 16],
+    expected_p: i32,
+    expected_encrypt_metadata: bool,
+) -> bool {
+    let plain = aes.aes256_decrypt_block(file_key, perms16);
+    let p_u32 = expected_p as% u32;
+    let exp: [u8; 12] = [
+        (p_u32 & 0xFF) as% u8,
+        ((p_u32 >> 8) & 0xFF) as% u8,
+        ((p_u32 >> 16) & 0xFF) as% u8,
+        ((p_u32 >> 24) & 0xFF) as% u8,
+        0xFF,
+        0xFF,
+        0xFF,
+        0xFF,
+        if expected_encrypt_metadata then 0x54 else 0x46,
+        0x61,
+        0x64,
+        0x62,
+    ];
+    return ct_eq(&plain[0..12usize], &exp[0..12usize]);
+}
+
+/// Authenticates a user password for PDF R=5 / R=6 and recovers the 32-byte file encryption key.
+pub fn authenticate_user_password_r56(
+    pw: &[u8],
+    u_entry: &[u8; 48],
+    ue_entry: &[u8; 32],
+    revision: u32,
+) -> Option<[u8; 32]> {
+    let empty: [u8; 0] = [];
+    return authenticate_r56_common(pw, u_entry, ue_entry, &empty, revision);
+}
+
+/// Authenticates an owner password for PDF R=5 / R=6 and recovers the 32-byte file encryption key.
+pub fn authenticate_owner_password_r56(
+    pw: &[u8],
+    o_entry: &[u8; 48],
+    oe_entry: &[u8; 32],
+    u_entry: &[u8; 48],
+    revision: u32,
+) -> Option<[u8; 32]> {
+    return authenticate_r56_common(pw, o_entry, oe_entry, &u_entry[0..48usize], revision);
+}
+
+/// Encrypts PDF string/stream bytes with AES-256-CBC using `file_key` directly and prepending `iv`.
+pub fn encrypt_pdf_aes256(file_key: &[u8; 32], iv: &[u8; 16], data: &[u8]) -> Option<vec.Vec<u8>> {
+    return aes_cbc_prepend_iv(&file_key[0..32usize], iv, data);
+}
+
+/// Decrypts PDF string/stream bytes with AES-256-CBC using `file_key` directly and reading prepended 16-byte IV.
+pub fn decrypt_pdf_aes256(file_key: &[u8; 32], data: &[u8]) -> Option<vec.Vec<u8>> {
+    return aes_cbc_extract_iv_decrypt(&file_key[0..32usize], data);
+}
+
+fn make_params(
+    revision: u32,
+    key_len_bytes: usize,
+    permissions: i32,
+    file_id_bytes: &[u8],
+    owner_pw: &[u8],
+    user_pw: &[u8],
+    encrypt_metadata: bool,
+) -> (SecurityParams, vec.Vec<u8>) {
+    let o_entry = compute_owner_entry(owner_pw, user_pw, revision, key_len_bytes);
+    let enc_key = compute_encryption_key(
+        user_pw,
+        &o_entry,
+        permissions,
+        file_id_bytes,
+        revision,
+        key_len_bytes,
+        encrypt_metadata,
+    );
+    let u_entry = compute_user_entry(enc_key.as_slice(), file_id_bytes, revision);
+    let file_id = vec.Vec.from_slice(file_id_bytes);
+    let params = SecurityParams.{
+        revision: revision,
+        key_len_bytes: key_len_bytes,
+        permissions: permissions,
+        file_id: file_id,
+        o_entry: o_entry,
+        u_entry: u_entry,
+        encrypt_metadata: encrypt_metadata,
+    };
+    return (params, enc_key);
+}
+
+test fn pdf_sec_pad_password_test() {
+    let empty: [u8; 0] = [];
+    let p_empty = pad_password(&empty);
+    debug.assert(p_empty[0..32].eq(&PDF_PADDING[0..32]), "empty password pads to PDF_PADDING");
+
+    let short = mem.str_bytes("abc");
+    let p_short = pad_password(short);
+    debug.assert(p_short[0..3].eq(short), "short pw prefix");
+    debug.assert(p_short[3..32].eq(&PDF_PADDING[0..29]), "short pw suffix");
+
+    let long = mem.str_bytes("0123456789abcdef0123456789abcdefEXTRA");
+    let p_long = pad_password(long);
+    debug.assert(p_long[0..32].eq(&long[0..32]), "long pw truncated to 32");
+}
+
+test fn pdf_sec_r2_rc4_40bit() {
+    let file_id: [u8; 16] = [
+        0x01, 0x23, 0x45, 0x67, 0x89, 0xAB, 0xCD, 0xEF,
+        0xFE, 0xDC, 0xBA, 0x98, 0x76, 0x54, 0x32, 0x10,
+    ];
+    let owner_pw = mem.str_bytes("owner-r2");
+    let user_pw = mem.str_bytes("user-r2");
+    let (params, enc_key) = make_params(2, 5, -44, &file_id, owner_pw, user_pw, true);
+
+    debug.assert(enc_key.len() == 5, "R2 key is 5 bytes");
+
+    let auth_ok = authenticate_user_password(user_pw, &params);
+    debug.assert(auth_ok.unwrap().as_slice().eq(enc_key.as_slice()), "R2 auth correct pw");
+
+    let auth_bad = authenticate_user_password(mem.str_bytes("wrong"), &params);
+    debug.assert(auth_bad.is_none(), "R2 auth wrong pw");
+
+    let payload = mem.str_bytes("BT /F1 12 Tf (Secret R2) Tj ET");
+    let iv: [u8; 16] = [0; 16];
+    let ct = encrypt_pdf_bytes(enc_key.as_slice(), 10, 0, CipherKind.Rc4, &iv, payload).unwrap();
+    debug.assert(!ct.as_slice().eq(payload), "R2 ciphertext differs from plaintext");
+    let pt = decrypt_pdf_bytes(enc_key.as_slice(), 10, 0, CipherKind.Rc4, ct.as_slice()).unwrap();
+    debug.assert(pt.as_slice().eq(payload), "R2 RC4 roundtrip");
+}
+
+test fn pdf_sec_r3_rc4_128bit_and_empty_pw() {
+    let file_id = mem.str_bytes("clef-pdf-file-id-r3");
+    let empty: [u8; 0] = [];
+    let owner_pw = mem.str_bytes("owner-r3");
+    let (params, enc_key) = make_params(3, 16, -3904, file_id, owner_pw, &empty, true);
+
+    debug.assert(enc_key.len() == 16, "R3 key is 16 bytes");
+    // In R>=3, last 16 bytes of U are arbitrary padding and must be ignored during verification
+    let mut params_modified_pad = params;
+    params_modified_pad.u_entry[16..32usize].fill(0xAA);
+
+    let auth_empty = authenticate_user_password(&empty, &params_modified_pad);
+    debug.assert(auth_empty.unwrap().as_slice().eq(enc_key.as_slice()), "R3 empty pw auth ignores trailing 16 bytes");
+
+    let auth_wrong = authenticate_user_password(mem.str_bytes("nonempty"), &params_modified_pad);
+    debug.assert(auth_wrong.is_none(), "R3 wrong pw rejected");
+
+    let payload = mem.str_bytes("Stream content for R3 RC4-128");
+    let iv: [u8; 16] = [0; 16];
+    let ct = encrypt_pdf_bytes(enc_key.as_slice(), 42, 2, CipherKind.Rc4, &iv, payload).unwrap();
+    let pt = decrypt_pdf_bytes(enc_key.as_slice(), 42, 2, CipherKind.Rc4, ct.as_slice()).unwrap();
+    debug.assert(pt.as_slice().eq(payload), "R3 RC4 roundtrip");
+}
+
+test fn pdf_sec_r4_aes128_and_metadata_flag() {
+    let file_id: [u8; 16] = [
+        0x10, 0x20, 0x30, 0x40, 0x50, 0x60, 0x70, 0x80,
+        0x90, 0xA0, 0xB0, 0xC0, 0xD0, 0xE0, 0xF0, 0x00,
+    ];
+    let owner_pw = mem.str_bytes("owner-r4");
+    let user_pw = mem.str_bytes("user-r4");
+
+    let (params_meta, key_meta) = make_params(4, 16, -4, &file_id, owner_pw, user_pw, false);
+    let (_params_enc, key_enc) = make_params(4, 16, -4, &file_id, owner_pw, user_pw, true);
+    debug.assert(!key_meta.as_slice().eq(key_enc.as_slice()), "R4 encrypt_metadata=false alters key");
+
+    let auth_ok = authenticate_user_password(user_pw, &params_meta);
+    debug.assert(auth_ok.unwrap().as_slice().eq(key_meta.as_slice()), "R4 auth correct pw");
+    let auth_bad = authenticate_user_password(mem.str_bytes("bad"), &params_meta);
+    debug.assert(auth_bad.is_none(), "R4 auth wrong pw");
+
+    let obj_key_rc4 = derive_object_key(key_meta.as_slice(), 7, 1, false);
+    let obj_key_aes = derive_object_key(key_meta.as_slice(), 7, 1, true);
+    debug.assert(obj_key_aes.len() == 16, "R4 AES object key is 16 bytes");
+    debug.assert(!obj_key_rc4.as_slice().eq(obj_key_aes.as_slice()), "sAlT changes AES object key");
+
+    let iv: [u8; 16] = [
+        0xA1, 0xB2, 0xC3, 0xD4, 0xE5, 0xF6, 0x07, 0x18,
+        0x29, 0x3A, 0x4B, 0x5C, 0x6D, 0x7E, 0x8F, 0x90,
+    ];
+    let payload = mem.str_bytes("AES-128-CBC encrypted PDF object stream payload!");
+    let ct = encrypt_pdf_bytes(key_meta.as_slice(), 7, 1, CipherKind.Aes128, &iv, payload).unwrap();
+    debug.assert(ct.as_slice()[0..16].eq(&iv[0..16]), "AES ciphertext starts with 16-byte IV");
+    let pt = decrypt_pdf_bytes(key_meta.as_slice(), 7, 1, CipherKind.Aes128, ct.as_slice()).unwrap();
+    debug.assert(pt.as_slice().eq(payload), "R4 AES-128-CBC roundtrip");
+
+    // Wrong object number fails or produces different output
+    let short_bad: [u8; 8] = [0; 8];
+    debug.assert(decrypt_pdf_bytes(key_meta.as_slice(), 7, 1, CipherKind.Aes128, &short_bad).is_none(), "truncated AES payload returns None");
+}
+
+test fn pdf_sec_r3_known_answer_vectors() {
+    let file_id: [u8; 16] = [
+        0x01, 0x23, 0x45, 0x67, 0x89, 0xAB, 0xCD, 0xEF,
+        0xFE, 0xDC, 0xBA, 0x98, 0x76, 0x54, 0x32, 0x10,
+    ];
+    let owner_pw = mem.str_bytes("owner-r3");
+    let user_pw = mem.str_bytes("user-r3");
+    let expected_o: [u8; 32] = [
+        0x96, 0x4A, 0x12, 0x53, 0x65, 0xD0, 0x82, 0x35,
+        0x96, 0x22, 0x33, 0x77, 0xA2, 0x66, 0x2F, 0x68,
+        0xD5, 0xD2, 0x87, 0xA9, 0x5F, 0x69, 0x7A, 0xF2,
+        0x69, 0xD3, 0xD2, 0x70, 0x7C, 0xE1, 0x56, 0x1A,
+    ];
+    let expected_ek: [u8; 16] = [
+        0xBA, 0x8B, 0xF9, 0xD1, 0xEA, 0x63, 0x83, 0x16,
+        0x72, 0x07, 0x9F, 0x12, 0xBB, 0x33, 0x36, 0xB0,
+    ];
+    let expected_u16: [u8; 16] = [
+        0xB8, 0x88, 0x23, 0x19, 0x5D, 0x6E, 0x0F, 0xE6,
+        0x53, 0xC8, 0x83, 0x3A, 0xA6, 0xAC, 0xA3, 0x6D,
+    ];
+    let (params, ek) = make_params(3, 16, -3904, &file_id, owner_pw, user_pw, true);
+    debug.assert(params.o_entry[0..32].eq(&expected_o[0..32]), "R3 known O entry");
+    debug.assert(ek.as_slice().eq(&expected_ek[0..16]), "R3 known enc key");
+    debug.assert(params.u_entry[0..16].eq(&expected_u16[0..16]), "R3 known U entry");
+}
+
+test fn pdf_sec_r6_hash_known_vectors() {
+    let salt: [u8; 8] = [0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08];
+    let empty: [u8; 0] = [];
+    let expected_user: [u8; 32] = [
+        0x71, 0x5E, 0xF7, 0xA6, 0x49, 0x5C, 0x14, 0x6C,
+        0x4F, 0xBC, 0x59, 0xB3, 0xD5, 0x62, 0xE1, 0x00,
+        0x3C, 0xA5, 0x36, 0x8B, 0xF6, 0xA5, 0x39, 0xA0,
+        0xB5, 0x4F, 0x0A, 0x6E, 0xF5, 0xE4, 0x66, 0x0C,
+    ];
+    let got_user = compute_hash_r6(mem.str_bytes("user-r6"), &salt, &empty);
+    debug.assert(got_user[0..32].eq(&expected_user[0..32]), "R6 Algorithm 2.B user vector");
+
+    let mut udata: [u8; 48] = [0; 48];
+    for i in 0..48usize {
+        udata[i] = i as% u8;
+    }
+    let expected_owner: [u8; 32] = [
+        0x27, 0xCE, 0xE1, 0xD2, 0xB9, 0xEE, 0x55, 0xBC,
+        0x4E, 0xF5, 0x74, 0x95, 0x93, 0x80, 0x35, 0x6A,
+        0x0F, 0x5A, 0x5F, 0x30, 0x80, 0x68, 0x1D, 0x3F,
+        0x19, 0x24, 0xB3, 0x59, 0x8C, 0x10, 0xF3, 0x4F,
+    ];
+    let got_owner = compute_hash_r6(mem.str_bytes("owner-r6"), &salt, &udata);
+    debug.assert(got_owner[0..32].eq(&expected_owner[0..32]), "R6 Algorithm 2.B owner vector");
+}
+
+test fn pdf_sec_r5_user_owner_auth_and_perms() {
+    let file_key: [u8; 32] = [
+        0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17,
+        0x18, 0x19, 0x1A, 0x1B, 0x1C, 0x1D, 0x1E, 0x1F,
+        0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27,
+        0x28, 0x29, 0x2A, 0x2B, 0x2C, 0x2D, 0x2E, 0x2F,
+    ];
+    let u_val_salt: [u8; 8] = [0xA1, 0xA2, 0xA3, 0xA4, 0xA5, 0xA6, 0xA7, 0xA8];
+    let u_key_salt: [u8; 8] = [0xB1, 0xB2, 0xB3, 0xB4, 0xB5, 0xB6, 0xB7, 0xB8];
+    let o_val_salt: [u8; 8] = [0xC1, 0xC2, 0xC3, 0xC4, 0xC5, 0xC6, 0xC7, 0xC8];
+    let o_key_salt: [u8; 8] = [0xD1, 0xD2, 0xD3, 0xD4, 0xD5, 0xD6, 0xD7, 0xD8];
+
+    let user_pw = mem.str_bytes("user-r5-secret");
+    let owner_pw = mem.str_bytes("owner-r5-secret");
+
+    let (u_entry, ue_entry) = build_r56_user_entries(user_pw, &file_key, &u_val_salt, &u_key_salt, 5);
+    let (o_entry, oe_entry) = build_r56_owner_entries(owner_pw, &u_entry, &file_key, &o_val_salt, &o_key_salt, 5);
+
+    let rec_user = authenticate_user_password_r56(user_pw, &u_entry, &ue_entry, 5).unwrap();
+    debug.assert(rec_user[0..32].eq(&file_key[0..32]), "R5 user auth recovers file_key");
+    debug.assert(authenticate_user_password_r56(mem.str_bytes("wrong"), &u_entry, &ue_entry, 5).is_none(), "R5 user wrong pw");
+
+    let rec_owner = authenticate_owner_password_r56(owner_pw, &o_entry, &oe_entry, &u_entry, 5).unwrap();
+    debug.assert(rec_owner[0..32].eq(&file_key[0..32]), "R5 owner auth recovers file_key");
+    debug.assert(authenticate_owner_password_r56(user_pw, &o_entry, &oe_entry, &u_entry, 5).is_none(), "R5 owner wrong pw");
+
+    // Verify Perms encryption & plaintext structure
+    let perms_enc = build_r56_perms(&file_key, -4, true);
+    let perms_plain = aes.aes256_decrypt_block(&file_key, &perms_enc);
+    debug.assert(perms_plain[0] == 0xFC && perms_plain[1] == 0xFF && perms_plain[2] == 0xFF && perms_plain[3] == 0xFF, "Perms P low 32-bit LE");
+    debug.assert(perms_plain[4] == 0xFF && perms_plain[5] == 0xFF && perms_plain[6] == 0xFF && perms_plain[7] == 0xFF, "Perms upper 0xFF");
+    debug.assert(perms_plain[8] == 0x54, "Perms encrypt_metadata T");
+    debug.assert(perms_plain[9] == 0x61 && perms_plain[10] == 0x64 && perms_plain[11] == 0x62, "Perms adb marker");
+
+    let perms_no_meta = aes.aes256_decrypt_block(&file_key, &build_r56_perms(&file_key, -3904, false));
+    debug.assert(perms_no_meta[8] == 0x46, "Perms encrypt_metadata F");
+}
+
+test fn pdf_sec_r6_user_owner_auth_and_aes256_roundtrip() {
+    let file_key: [u8; 32] = [0x7A; 32];
+    let u_val_salt: [u8; 8] = [0x01, 0x12, 0x23, 0x34, 0x45, 0x56, 0x67, 0x78];
+    let u_key_salt: [u8; 8] = [0x89, 0x9A, 0xAB, 0xBC, 0xCD, 0xDE, 0xEF, 0xF0];
+    let o_val_salt: [u8; 8] = [0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88];
+    let o_key_salt: [u8; 8] = [0x99, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF, 0x00];
+
+    let user_pw = mem.str_bytes("user-r6-pw");
+    let owner_pw = mem.str_bytes("owner-r6-pw");
+
+    let (u_entry, ue_entry) = build_r56_user_entries(user_pw, &file_key, &u_val_salt, &u_key_salt, 6);
+    let (o_entry, oe_entry) = build_r56_owner_entries(owner_pw, &u_entry, &file_key, &o_val_salt, &o_key_salt, 6);
+
+    let rec_user = authenticate_user_password_r56(user_pw, &u_entry, &ue_entry, 6).unwrap();
+    debug.assert(rec_user[0..32].eq(&file_key[0..32]), "R6 user auth recovers file_key");
+    debug.assert(authenticate_user_password_r56(mem.str_bytes("wrong-user"), &u_entry, &ue_entry, 6).is_none(), "R6 user wrong pw");
+
+    let rec_owner = authenticate_owner_password_r56(owner_pw, &o_entry, &oe_entry, &u_entry, 6).unwrap();
+    debug.assert(rec_owner[0..32].eq(&file_key[0..32]), "R6 owner auth recovers file_key");
+    debug.assert(authenticate_owner_password_r56(mem.str_bytes("wrong-owner"), &o_entry, &oe_entry, &u_entry, 6).is_none(), "R6 owner wrong pw");
+
+    // AES-256 PDF stream roundtrip (direct file_key, ignoring obj_num/gen_num)
+    let iv: [u8; 16] = [0x33; 16];
+    let payload = mem.str_bytes("PDF 2.0 R=6 AES-256 encrypted stream payload!");
+    let ct1 = encrypt_pdf_aes256(&file_key, &iv, payload).unwrap();
+    debug.assert(ct1.as_slice()[0..16].eq(&iv[0..16]), "AES-256 prepends 16-byte IV");
+    let pt1 = decrypt_pdf_aes256(&file_key, ct1.as_slice()).unwrap();
+    debug.assert(pt1.as_slice().eq(payload), "encrypt_pdf_aes256 / decrypt_pdf_aes256 roundtrip");
+
+    // encrypt_pdf_bytes / decrypt_pdf_bytes with CipherKind.Aes256 ignores obj_num/gen_num
+    let ct2 = encrypt_pdf_bytes(&file_key, 99, 3, CipherKind.Aes256, &iv, payload).unwrap();
+    debug.assert(ct2.as_slice().eq(ct1.as_slice()), "CipherKind.Aes256 matches encrypt_pdf_aes256 directly");
+    let pt2 = decrypt_pdf_bytes(&file_key, 1, 0, CipherKind.Aes256, ct2.as_slice()).unwrap();
+    debug.assert(pt2.as_slice().eq(payload), "CipherKind.Aes256 ignores obj/gen numbers");
+
+    // Truncated payload or wrong key size rejected
+    let short_data: [u8; 8] = [0; 8];
+    debug.assert(decrypt_pdf_aes256(&file_key, &short_data).is_none(), "AES-256 short data None");
+    let short_key: [u8; 16] = [0x7A; 16];
+    debug.assert(encrypt_pdf_bytes(&short_key, 1, 0, CipherKind.Aes256, &iv, payload).is_none(), "CipherKind.Aes256 rejects 16-byte key");
+}
+
+test fn pdf_sec_effective_len_ct_eq_and_pkcs7_padding_edges() {
+    debug.assert(effective_key_len(3, 0) == 5, "effective_key_len clamps <5 to 5 for R>=3");
+    debug.assert(effective_key_len(4, 24) == 16, "effective_key_len clamps >16 to 16");
+    debug.assert(ct_eq(&[1u8, 2, 3], &[1u8, 2, 3]), "ct_eq equal slices");
+    debug.assert(!ct_eq(&[1u8, 2, 3], &[1u8, 2, 4]), "ct_eq unequal bytes");
+    debug.assert(!ct_eq(&[1u8, 2], &[1u8, 2, 3]), "ct_eq unequal lengths");
+
+    let aes_key: [u8; 16] = [0x11; 16];
+    let iv: [u8; 16] = [0; 16];
+    let pt_pad0: [u8; 16] = [0; 16];
+    let ct_pad0 = aes.aes_cbc_encrypt_no_pad(&aes_key, &iv, &pt_pad0).unwrap();
+    debug.assert(aes.aes_cbc_decrypt(&aes_key, &iv, ct_pad0.as_slice()).is_none(), "PKCS#7 rejects pad=0");
+
+    let mut pt_pad17: [u8; 16] = [17; 16];
+    let ct_pad17 = aes.aes_cbc_encrypt_no_pad(&aes_key, &iv, &pt_pad17).unwrap();
+    debug.assert(aes.aes_cbc_decrypt(&aes_key, &iv, ct_pad17.as_slice()).is_none(), "PKCS#7 rejects pad=17");
+
+    pt_pad17[15] = 4;
+    pt_pad17[14] = 4;
+    pt_pad17[13] = 3; // corrupted inner pad byte
+    pt_pad17[12] = 4;
+    let ct_bad = aes.aes_cbc_encrypt_no_pad(&aes_key, &iv, &pt_pad17).unwrap();
+    debug.assert(aes.aes_cbc_decrypt(&aes_key, &iv, ct_bad.as_slice()).is_none(), "PKCS#7 rejects bad inner pad byte");
+
+    pt_pad17[13] = 4;
+    let ct_ok = aes.aes_cbc_encrypt_no_pad(&aes_key, &iv, &pt_pad17).unwrap();
+    let dec_ok = aes.aes_cbc_decrypt(&aes_key, &iv, ct_ok.as_slice()).unwrap();
+    debug.assert(dec_ok.len() == 12, "PKCS#7 valid pad=4 strips 4 bytes");
+}
+
+test fn pdf_sec_r6_perms_verify_and_tamper_edges() {
+    let file_key: [u8; 32] = [0x5B; 32];
+    let pad_a: [u8; 4] = [0x11, 0x22, 0x33, 0x44];
+    let pad_b: [u8; 4] = [0x99, 0x88, 0x77, 0x66];
+    let perms_a = build_r56_perms_with_pad(&file_key, -3904, true, &pad_a);
+    let perms_b = build_r56_perms_with_pad(&file_key, -3904, true, &pad_b);
+    debug.assert(!perms_a[0..16].eq(&perms_b[0..16]), "random trailing 4 bytes change Perms ciphertext");
+    debug.assert(verify_r56_perms(&file_key, &perms_a, -3904, true), "verify_r56_perms accepts valid Perms");
+    debug.assert(verify_r56_perms(&file_key, &perms_b, -3904, true), "verify_r56_perms ignores trailing 4 random bytes");
+
+    debug.assert(!verify_r56_perms(&file_key, &perms_a, -4, true), "verify_r56_perms rejects P mismatch");
+    debug.assert(!verify_r56_perms(&file_key, &perms_a, -3904, false), "verify_r56_perms rejects EncryptMetadata mismatch");
+    let wrong_key: [u8; 32] = [0x5C; 32];
+    debug.assert(!verify_r56_perms(&wrong_key, &perms_a, -3904, true), "verify_r56_perms rejects wrong key");
+
+    let mut tampered = perms_a;
+    tampered[0] = tampered[0] ^ 0x01;
+    debug.assert(!verify_r56_perms(&file_key, &tampered, -3904, true), "verify_r56_perms rejects tampered ciphertext");
+}
+
+test fn pdf_sec_r6_password_boundary_and_utf8() {
+    let salt: [u8; 8] = [0xAA, 0xBB, 0xCC, 0xDD, 0x01, 0x02, 0x03, 0x04];
+    let empty: [u8; 0] = [];
+    let h_empty = compute_hash_r6(&empty, &salt, &empty);
+    debug.assert(h_empty.len() == 32, "empty password produces 32-byte hash");
+
+    let pw140 = [0x41u8; 140];
+    let h127 = compute_hash_r6(&pw140[0..127usize], &salt, &empty);
+    let h140 = compute_hash_r6(&pw140, &salt, &empty);
+    debug.assert(h127[0..32].eq(&h140[0..32]), "R6 truncates password at 127 bytes");
+
+    let utf8_pw = mem.str_bytes("pässwörd-🔐-秘密");
+    let file_key: [u8; 32] = [0x3E; 32];
+    let (u48, ue32) = build_r56_user_entries(utf8_pw, &file_key, &salt, &[0x12u8; 8], 6);
+    let recovered = authenticate_user_password_r56(utf8_pw, &u48, &ue32, 6).unwrap();
+    debug.assert(recovered[0..32].eq(&file_key[0..32]), "R6 UTF-8 password roundtrip");
+    debug.assert(authenticate_user_password_r56(mem.str_bytes("password"), &u48, &ue32, 6).is_none(), "R6 rejects wrong password");
+}
+
+test fn pdf_sec_derive_object_key_fixed_matches_dynamic() {
+    let mut fk: [u8; 40] = [0; 40];
+    for i in 0..40usize {
+        fk[i] = ((i * 71 + 3) & 0xFF) as% u8;
+    }
+    let lens: [usize; 9] = [0, 1, 5, 7, 11, 16, 27, 32, 40];
+    let objs: [u32; 4] = [0, 1, 0x00AB_CDEF, 0xFFFF_FFFF];
+    for len_ref in &lens {
+        let fk_len = *len_ref;
+        for obj_ref in &objs {
+            let obj = *obj_ref;
+            let gen: u32 = obj ^ 0x1234;
+            for aes_flag in 0..2usize {
+                let is_aes = aes_flag == 1;
+                let (fixed, n) = derive_object_key_fixed(&fk[0..fk_len], obj, gen, is_aes);
+                let dynk = derive_object_key(&fk[0..fk_len], obj, gen, is_aes);
+                debug.assert(n == dynk.len(), "fixed key length matches");
+                debug.assert(fixed[0..n].eq(dynk.as_slice()), "fixed key bytes match");
+            }
+        }
+    }
+}

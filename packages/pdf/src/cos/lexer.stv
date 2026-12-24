@@ -1,0 +1,1447 @@
+// PDF 1.7 (§7.2) zero-copy lexer over byte slices.
+
+import chars;
+import cos.types;
+import error;
+import std.debug;
+import std.mem;
+import std.num;
+import std.string;
+import std.vec;
+
+static TEST_KEYWORDS: [&str; 8] = ["obj", "endobj", "stream", "endstream", "R", "xref", "trailer", "startxref"];
+
+pub enum Token {
+    Null,
+    Bool(bool),
+    Int(i64),
+    Real(f64),
+    Name(string.String),
+    Str(vec.Vec<u8>),
+    ArrayStart,
+    ArrayEnd,
+    DictStart,
+    DictEnd,
+    Keyword(string.String),
+    Eof,
+}
+
+pub view struct Lexer {
+    src: &[u8],
+    pub pos: usize,
+}
+
+pub fn new(src: &[u8]) -> Lexer from src {
+    return Lexer.{ src: src, pos: 0 };
+}
+
+pub fn at(src: &[u8], pos: usize) -> Lexer from src {
+    let p = if pos > src.len() then src.len() else pos;
+    return Lexer.{ src: src, pos: p };
+}
+
+/// Returns the first position at or after `pos` that is not PDF whitespace or inside a `%` comment.
+pub fn skip_ws_at(src: &[u8], pos0: usize) -> usize {
+    let n = src.len();
+    // Fast path: the next non-whitespace byte lies within 16 bytes and is not a comment.
+    if pos0 + 16 <= n {
+        let non_ws = ~chars.class_bits(chars.class16(src, pos0), chars.CLS_WS) & 0xFFFF;
+        let p = pos0 + ((non_ws | 0x1_0000).ctz() as usize);
+        let probe = (p < n).select(p, pos0);
+        if (non_ws != 0) & (src[probe] != chars.PERCENT) {
+            return p;
+        }
+    }
+    let mut pos = pos0;
+    loop {
+        if pos + 16 <= n {
+            let non_ws = ~chars.class_bits(chars.class16(src, pos), chars.CLS_WS) & 0xFFFF;
+            if non_ws == 0 {
+                pos = pos + 16;
+                continue;
+            }
+            pos = pos + (non_ws.ctz() as usize);
+        } else {
+            while pos < n && chars.is_whitespace(src[pos]) {
+                pos = pos + 1;
+            }
+            if pos >= n {
+                return pos;
+            }
+        }
+        if src[pos] != chars.PERCENT {
+            return pos;
+        }
+        pos = pos + 1;
+        let lf_v = u8x16.splat(chars.LF);
+        let cr_v = u8x16.splat(chars.CR);
+        let mut found = false;
+        while pos + 16 <= n {
+            let v = u8x16.load(src, pos);
+            let hit = ((v == lf_v) | (v == cr_v)).to_bits();
+            if hit == 0 {
+                pos = pos + 16;
+            } else {
+                pos = pos + (hit.ctz() as usize);
+                found = true;
+                break;
+            }
+        }
+        if !found {
+            while pos < n {
+                let c = src[pos];
+                if c == chars.LF || c == chars.CR {
+                    break;
+                }
+                pos = pos + 1;
+            }
+        }
+    }
+}
+
+/// Returns the first position at or after `pos` whose byte has a class bit in `m`
+/// (`chars.CLS_*`), or `src.len()`.
+pub fn find_class_at(src: &[u8], pos0: usize, m: u8) -> usize {
+    let n = src.len();
+    let mut pos = pos0;
+    while pos + 16 <= n {
+        let hit = chars.class_bits(chars.class16(src, pos), m);
+        if hit != 0 {
+            return pos + (hit.ctz() as usize);
+        }
+        pos = pos + 16;
+    }
+    while pos < n && (chars.BYTE_CLASS[src[pos] as usize] & m) == 0 {
+        pos = pos + 1;
+    }
+    return pos;
+}
+
+/// Scans an unsigned base-10 integer at `pos` (after optional whitespace/comments) followed by
+/// EOF, whitespace, or a delimiter. Returns `(ok, value, end)`; `end` is where `Lexer.scan_uint`
+/// leaves `pos`, also on failure.
+pub fn scan_uint_at(src: &[u8], pos0: usize) -> (bool, u64, usize) {
+    let n = src.len();
+    let mut pos = skip_ws_at(src, pos0);
+    if pos >= n || !chars.is_digit(src[pos]) {
+        return (false, 0, pos);
+    }
+    let mut v: u64 = 0;
+    while pos < n {
+        let c = src[pos];
+        if !chars.is_digit(c) {
+            break;
+        }
+        if v > 0x0FFF_FFFF_FFFF_FFFF {
+            return (false, 0, pos);
+        }
+        v = v * 10 + ((c - chars.ZERO) as u64);
+        pos = pos + 1;
+    }
+    if pos < n && !chars.is_ws_or_delim(src[pos]) {
+        return (false, 0, pos);
+    }
+    return (true, v, pos);
+}
+
+/// `Lexer.read_word_bytes` at `pos`: returns `(start, end)` of the word (empty at EOF or a delimiter).
+pub fn word_at(src: &[u8], pos0: usize) -> (usize, usize) {
+    let n = src.len();
+    let pos = skip_ws_at(src, pos0);
+    if pos >= n || chars.is_delimiter(src[pos]) {
+        return (pos, pos);
+    }
+    return (pos, token_end_at(src, pos + 1));
+}
+
+/// Returns the end of the regular-character run starting at `pos` (first whitespace or
+/// delimiter at or after `pos`, or `src.len()`).
+pub fn token_end_at(src: &[u8], pos: usize) -> usize {
+    return find_class_at(src, pos, chars.CLS_WS_DELIM);
+}
+
+impl Lexer {
+    pub fn src(&self) -> &[u8] from copy self {
+        return self.src;
+    }
+
+    pub fn remaining(&self) -> usize
+        ensures(result <= self.src.len()) {
+        if self.pos >= self.src.len() {
+            return 0;
+        }
+        return self.src.len() - self.pos;
+    }
+
+    pub fn slice_from(&self, start: usize, end: usize) -> &[u8] from copy self
+        requires(start <= end && end <= self.src.len()) {
+        return &self.src[start..end];
+    }
+
+    pub fn skip_ws_and_comments(&mut self) {
+        self.pos = skip_ws_at(self.src, self.pos);
+    }
+
+    fn read_literal_string_into(&mut self, out: &mut vec.Vec<u8>) -> Result<(), error.PdfError> {
+        let n = self.src.len();
+        // Consume opening '('.
+        self.pos = self.pos + 1;
+        let fast_start = self.pos;
+        let fast_limit = if fast_start + 32 < n then (fast_start + 32) else n;
+        for fp in fast_start..fast_limit {
+            let fc = self.src[fp];
+            if fc == chars.RPAREN {
+                out.extend_from_slice(&self.src[fast_start..fp]);
+                self.pos = fp + 1;
+                return Result.Ok(());
+            }
+            if fc == chars.LPAREN || fc == chars.BACKSLASH || fc == chars.CR {
+                break;
+            }
+        }
+
+        let mut depth: u32 = 1;
+        let lp = u8x16.splat(chars.LPAREN);
+        let rp = u8x16.splat(chars.RPAREN);
+        let bs = u8x16.splat(chars.BACKSLASH);
+        let cr = u8x16.splat(chars.CR);
+
+        while self.pos < n {
+            while self.pos + 16 <= n {
+                let v = u8x16.load(self.src, self.pos);
+                let hit = ((v == lp) | (v == rp) | (v == bs) | (v == cr)).to_bits();
+                if hit == 0 {
+                    out.extend_from_slice(&self.src[self.pos..(self.pos + 16)]);
+                    self.pos = self.pos + 16;
+                } else {
+                    let offset = hit.ctz() as usize;
+                    if offset > 0 {
+                        out.extend_from_slice(&self.src[self.pos..(self.pos + offset)]);
+                        self.pos = self.pos + offset;
+                    }
+                    break;
+                }
+            }
+            if self.pos >= n {
+                break;
+            }
+            let c = self.src[self.pos];
+            self.pos = self.pos + 1;
+            if c == chars.LPAREN {
+                depth = depth + 1;
+                out.push(c);
+            } else if c == chars.RPAREN {
+                depth = depth - 1;
+                if depth == 0 {
+                    return Result.Ok(());
+                }
+                out.push(c);
+            } else if c == chars.BACKSLASH {
+                if self.pos >= n {
+                    return Result.Err(error.PdfError.UnexpectedEof);
+                }
+                let esc = self.src[self.pos];
+                self.pos = self.pos + 1;
+                if esc == chars.LOWER_N {
+                    out.push(chars.LF);
+                } else if esc == chars.LOWER_R {
+                    out.push(chars.CR);
+                } else if esc == chars.LOWER_T {
+                    out.push(chars.TAB);
+                } else if esc == chars.LOWER_B {
+                    out.push(chars.BS);
+                } else if esc == chars.LOWER_F {
+                    out.push(chars.FF);
+                } else if esc == chars.LPAREN || esc == chars.RPAREN || esc == chars.BACKSLASH {
+                    out.push(esc);
+                } else if esc == chars.CR {
+                    if self.pos < n && self.src[self.pos] == chars.LF {
+                        self.pos = self.pos + 1;
+                    }
+                } else if esc == chars.LF {
+                    // Line continuation: ignore backslash and LF.
+                } else if chars.is_octal_digit(esc) {
+                    let mut val: u32 = (esc - chars.ZERO) as u32;
+                    let mut count: u32 = 1;
+                    while count < 3 && self.pos < n && chars.is_octal_digit(self.src[self.pos]) {
+                        val = val * 8 + ((self.src[self.pos] - chars.ZERO) as u32);
+                        self.pos = self.pos + 1;
+                        count = count + 1;
+                    }
+                    out.push((val & 0xFF) as% u8);
+                } else {
+                    out.push(esc);
+                }
+            } else if c == chars.CR {
+                if self.pos < n && self.src[self.pos] == chars.LF {
+                    self.pos = self.pos + 1;
+                }
+                out.push(chars.LF);
+            } else {
+                out.push(c);
+            }
+        }
+        return Result.Err(error.PdfError.UnexpectedEof);
+    }
+
+    fn read_literal_string(&mut self) -> Result<Token, error.PdfError> {
+        let mut out = vec.Vec::<u8>.new();
+        self.read_literal_string_into(&mut out)?;
+        return Result.Ok(Token.Str(out));
+    }
+
+    fn read_hex_string_into(&mut self, out: &mut vec.Vec<u8>) -> Result<(), error.PdfError> {
+        let n = self.src.len();
+        // Consume opening '<'.
+        self.pos = self.pos + 1;
+        let scan_limit = if self.pos + 64 < n then (self.pos + 64) else n;
+        let span = self.src[self.pos..scan_limit].find_byte(chars.GT).unwrap_or(scan_limit - self.pos);
+        if span > 0 {
+            out.reserve((span + 1) / 2);
+        }
+        let mut have_hi = false;
+        let mut hi: u8 = 0;
+        let zero_v = u8x16.splat(chars.ZERO);
+        let a_v = u8x16.splat(chars.LOWER_A);
+        let even_idx = u8x16.load(&HEX_EVEN_IDX, 0);
+        let odd_idx = u8x16.load(&HEX_ODD_IDX, 0);
+
+        while self.pos < n {
+            // Bulk path: decode the leading run of hex digit pairs of the next 16 bytes at once.
+            if !have_hi && self.pos + 16 <= n {
+                let v = u8x16.load(self.src, self.pos);
+                let dig = v -% zero_v;
+                let let_v = (v | u8x16.splat(0x20)) -% a_v;
+                let is_dig = dig <= u8x16.splat(9);
+                let is_let = let_v <= u8x16.splat(5);
+                let hex_bits = (is_dig | is_let).to_bits() as u32;
+                let run = ((~hex_bits & 0xFFFF) | 0x1_0000).ctz() as usize;
+                let pairs = run / 2;
+                if pairs > 0 {
+                    let vals = is_dig.select(dig, let_v +% u8x16.splat(10));
+                    let packed = (vals.lookup(even_idx) << 4) | vals.lookup(odd_idx);
+                    let base = out.len();
+                    out.extend_from_slice(&self.src[self.pos..(self.pos + 16)]);
+                    packed.store(out.as_mut_slice(), base);
+                    out.truncate(base + pairs);
+                    self.pos = self.pos + pairs * 2;
+                    continue;
+                }
+            }
+            let c = self.src[self.pos];
+            self.pos = self.pos + 1;
+            if c == chars.GT {
+                if have_hi {
+                    out.push(hi << 4);
+                }
+                return Result.Ok(());
+            }
+            if chars.is_whitespace(c) {
+                continue;
+            }
+            let d = chars.hex_val(c).ok_or(error.PdfError.InvalidSyntax)?;
+            if !have_hi {
+                hi = d;
+                have_hi = true;
+            } else {
+                out.push((hi << 4) | d);
+                have_hi = false;
+            }
+        }
+        return Result.Err(error.PdfError.UnexpectedEof);
+    }
+
+    fn read_hex_string(&mut self) -> Result<Token, error.PdfError> {
+        let mut out = vec.Vec::<u8>.new();
+        self.read_hex_string_into(&mut out)?;
+        return Result.Ok(Token.Str(out));
+    }
+
+    pub fn read_name_raw(&mut self) -> Option<&[u8]> from copy self {
+        let saved = self.pos;
+        self.skip_ws_and_comments();
+        let n = self.src.len();
+        if self.pos >= n || self.src[self.pos] != chars.SLASH {
+            self.pos = saved;
+            return Option.None;
+        }
+        let start = self.pos + 1;
+        let end = find_class_at(self.src, start, chars.CLS_WS_DELIM | chars.CLS_HASH);
+        if end < n && self.src[end] == chars.HASH {
+            self.pos = saved;
+            return Option.None;
+        }
+        self.pos = end;
+        return Option.Some(&self.src[start..end]);
+    }
+
+    pub fn read_str_into(&mut self, dst: &mut vec.Vec<u8>) -> Result<bool, error.PdfError> {
+        dst.clear();
+        self.skip_ws_and_comments();
+        let n = self.src.len();
+        if self.pos >= n {
+            return Result.Ok(false);
+        }
+        let b = self.src[self.pos];
+        if b == chars.LPAREN {
+            self.read_literal_string_into(dst)?;
+            return Result.Ok(true);
+        }
+        if b == chars.LT && !(self.pos + 1 < n && self.src[self.pos + 1] == chars.LT) {
+            self.read_hex_string_into(dst)?;
+            return Result.Ok(true);
+        }
+        return Result.Ok(false);
+    }
+
+    fn skip_literal_string(&mut self) -> bool {
+        let n = self.src.len();
+        self.pos = self.pos + 1;
+        let mut pdepth: u32 = 1;
+        let lp = u8x16.splat(chars.LPAREN);
+        let rp = u8x16.splat(chars.RPAREN);
+        let bs = u8x16.splat(chars.BACKSLASH);
+        while self.pos < n {
+            // Jump to the next `(`, `)` or `\`; other bytes do not change the scan state.
+            while self.pos + 16 <= n {
+                let v = u8x16.load(self.src, self.pos);
+                let hit = ((v == lp) | (v == rp) | (v == bs)).to_bits();
+                if hit == 0 {
+                    self.pos = self.pos + 16;
+                } else {
+                    self.pos = self.pos + (hit.ctz() as usize);
+                    break;
+                }
+            }
+            if self.pos >= n {
+                break;
+            }
+            let c = self.src[self.pos];
+            self.pos = self.pos + 1;
+            if c == chars.LPAREN {
+                pdepth = pdepth + 1;
+            } else if c == chars.RPAREN {
+                pdepth = pdepth - 1;
+                if pdepth == 0 {
+                    return true;
+                }
+            } else if c == chars.BACKSLASH {
+                if self.pos >= n {
+                    return false;
+                }
+                self.pos = self.pos + 1;
+            }
+        }
+        return false;
+    }
+
+    pub fn skip_value(&mut self, depth: u32) -> bool {
+        if depth > 16 {
+            return false;
+        }
+        self.skip_ws_and_comments();
+        let n = self.src.len();
+        if self.pos >= n {
+            return false;
+        }
+        let b = self.src[self.pos];
+        if b == chars.LPAREN {
+            return self.skip_literal_string();
+        }
+        if b == chars.LBRACKET || (b == chars.LT && self.pos + 1 < n && self.src[self.pos + 1] == chars.LT) {
+            let mut stack: [u8; 32] = [0; 32];
+            let max_sp: usize = (32 - depth) as usize;
+            let mut sp: usize = 1;
+            if b == chars.LBRACKET {
+                stack[0] = 0;
+                self.pos = self.pos + 1;
+            } else {
+                stack[0] = 1;
+                self.pos = self.pos + 2;
+            }
+            while self.pos < n {
+                self.pos = find_class_at(self.src, self.pos, chars.CLS_DELIM);
+                if self.pos >= n {
+                    break;
+                }
+                let c = self.src[self.pos];
+                if c == chars.LPAREN {
+                    if !self.skip_literal_string() {
+                        return false;
+                    }
+                } else if c == chars.PERCENT {
+                    self.pos = self.pos + 1;
+                    match self.src[self.pos..n].find_any_byte(&[chars.LF, chars.CR]) {
+                        Option.Some(off) => { self.pos = self.pos + off; }
+                        Option.None => { self.pos = n; }
+                    }
+                } else if c == chars.LT {
+                    if self.pos + 1 < n && self.src[self.pos + 1] == chars.LT {
+                        if sp >= max_sp {
+                            return false;
+                        }
+                        stack[sp] = 1;
+                        sp = sp + 1;
+                        self.pos = self.pos + 2;
+                    } else {
+                        self.pos = self.pos + 1;
+                        let Option.Some(off) = self.src[self.pos..n].find_byte(chars.GT) else {
+                            self.pos = n;
+                            return false;
+                        };
+                        self.pos = self.pos + off + 1;
+                    }
+                } else if c == chars.GT {
+                    if self.pos + 1 < n && self.src[self.pos + 1] == chars.GT {
+                        if sp == 0 || stack[sp - 1] != 1 {
+                            return false;
+                        }
+                        sp = sp - 1;
+                        self.pos = self.pos + 2;
+                        if sp == 0 {
+                            return true;
+                        }
+                    } else {
+                        return false;
+                    }
+                } else if c == chars.LBRACKET {
+                    if sp >= max_sp {
+                        return false;
+                    }
+                    stack[sp] = 0;
+                    sp = sp + 1;
+                    self.pos = self.pos + 1;
+                } else if c == chars.RBRACKET {
+                    if sp == 0 || stack[sp - 1] != 0 {
+                        return false;
+                    }
+                    sp = sp - 1;
+                    self.pos = self.pos + 1;
+                    if sp == 0 {
+                        return true;
+                    }
+                } else if c == chars.RPAREN {
+                    return false;
+                } else {
+                    self.pos = self.pos + 1;
+                }
+            }
+            return false;
+        }
+        if b == chars.LT {
+            self.pos = self.pos + 1;
+            let Option.Some(off) = self.src[self.pos..n].find_byte(chars.GT) else {
+                self.pos = n;
+                return false;
+            };
+            self.pos = self.pos + off + 1;
+            return true;
+        }
+        if b == chars.SLASH {
+            self.pos = token_end_at(self.src, self.pos + 1);
+            return true;
+        }
+        if chars.is_delimiter(b) {
+            return false;
+        }
+        let word_start = self.pos;
+        let word_end = token_end_at(self.src, word_start);
+        let mut all_digits = true;
+        for wi in word_start..word_end {
+            if !chars.is_digit(self.src[wi]) {
+                all_digits = false;
+                break;
+            }
+        }
+        self.pos = word_end;
+        if all_digits {
+            let saved = self.pos;
+            self.skip_ws_and_comments();
+            if self.pos < n && chars.is_digit(self.src[self.pos]) {
+                while self.pos < n && chars.is_digit(self.src[self.pos]) {
+                    self.pos = self.pos + 1;
+                }
+                if self.pos >= n || chars.is_ws_or_delim(self.src[self.pos]) {
+                    self.skip_ws_and_comments();
+                    if self.pos < n && self.src[self.pos] == 0x52 {
+                        let after_r = self.pos + 1;
+                        if after_r >= n || chars.is_ws_or_delim(self.src[after_r]) {
+                            self.pos = after_r;
+                            return true;
+                        }
+                    }
+                }
+            }
+            self.pos = saved;
+        }
+        return true;
+    }
+
+    fn read_name(&mut self) -> Result<Token, error.PdfError> {
+        let n = self.src.len();
+        // Consume '/'.
+        self.pos = self.pos + 1;
+        let start = self.pos;
+        let first_stop = find_class_at(self.src, start, chars.CLS_WS_DELIM | chars.CLS_HASH);
+        let has_hash = first_stop < n && self.src[first_stop] == chars.HASH;
+        self.pos = if has_hash then token_end_at(self.src, first_stop) else first_stop;
+        let end = self.pos;
+        let bytes: vec.Vec<u8>;
+        if !has_hash {
+            bytes = vec.Vec::<u8>.from_slice(&self.src[start..end]);
+        } else {
+            let mut buf = vec.Vec::<u8>.with_capacity(end - start);
+            let mut p = start;
+            while p < end {
+                let c = self.src[p];
+                p = p + 1;
+                if c == chars.HASH {
+                    if p + 2 > end {
+                        return Result.Err(error.PdfError.InvalidSyntax);
+                    }
+                    let h1 = chars.hex_val(self.src[p]).ok_or(error.PdfError.InvalidSyntax)?;
+                    let h2 = chars.hex_val(self.src[p + 1]).ok_or(error.PdfError.InvalidSyntax)?;
+                    p = p + 2;
+                    let decoded = (h1 << 4) | h2;
+                    if decoded == 0 {
+                        return Result.Err(error.PdfError.InvalidSyntax);
+                    }
+                    buf.push(decoded);
+                } else {
+                    buf.push(c);
+                }
+            }
+            bytes = buf;
+        }
+
+        return match string.String.from_utf8(bytes) {
+            Result.Ok(s) => Result.Ok(Token.Name(s)),
+            Result.Err(_) => Result.Err(error.PdfError.InvalidSyntax),
+        };
+    }
+
+    fn read_number_or_keyword(&mut self) -> Result<Token, error.PdfError> {
+        let start = self.pos;
+        self.pos = token_end_at(self.src, start);
+        let word = &self.src[start..self.pos];
+
+        let first = word[0];
+        let starts_num = first == chars.PLUS || first == chars.MINUS || first == chars.DOT || chars.is_digit(first);
+        if starts_num {
+            return parse_pdf_number(word);
+        }
+
+        if word.eq(mem.str_bytes("null")) {
+            return Result.Ok(Token.Null);
+        }
+        if word.eq(mem.str_bytes("true")) {
+            return Result.Ok(Token.Bool(true));
+        }
+        if word.eq(mem.str_bytes("false")) {
+            return Result.Ok(Token.Bool(false));
+        }
+
+        let kw_bytes = vec.Vec::<u8>.from_slice(word);
+        return match string.String.from_utf8(kw_bytes) {
+            Result.Ok(s) => Result.Ok(Token.Keyword(s)),
+            Result.Err(_) => Result.Err(error.PdfError.InvalidSyntax),
+        };
+    }
+
+    pub fn read_word_bytes(&mut self) -> &[u8] from copy self {
+        let (start, end) = word_at(self.src, self.pos);
+        self.pos = end;
+        return &self.src[start..end];
+    }
+
+    pub fn next_token(&mut self) -> Result<Token, error.PdfError> {
+        self.skip_ws_and_comments();
+        let n = self.src.len();
+        if self.pos >= n {
+            return Result.Ok(Token.Eof);
+        }
+
+        let b = self.src[self.pos];
+        if b == chars.LPAREN {
+            return self.read_literal_string();
+        }
+        if b == chars.RPAREN {
+            return Result.Err(error.PdfError.InvalidSyntax);
+        }
+        if b == chars.LT {
+            if self.pos + 1 < n && self.src[self.pos + 1] == chars.LT {
+                self.pos = self.pos + 2;
+                return Result.Ok(Token.DictStart);
+            }
+            return self.read_hex_string();
+        }
+        if b == chars.GT {
+            if self.pos + 1 < n && self.src[self.pos + 1] == chars.GT {
+                self.pos = self.pos + 2;
+                return Result.Ok(Token.DictEnd);
+            }
+            return Result.Err(error.PdfError.InvalidSyntax);
+        }
+        if b == chars.LBRACKET {
+            self.pos = self.pos + 1;
+            return Result.Ok(Token.ArrayStart);
+        }
+        if b == chars.RBRACKET {
+            self.pos = self.pos + 1;
+            return Result.Ok(Token.ArrayEnd);
+        }
+        if b == chars.LBRACE || b == chars.RBRACE {
+            return Result.Err(error.PdfError.InvalidSyntax);
+        }
+        if b == chars.SLASH {
+            return self.read_name();
+        }
+        return self.read_number_or_keyword();
+    }
+
+    pub fn peek_token(&self) -> Result<Token, error.PdfError> {
+        let mut clone = Lexer.{ src: self.src, pos: self.pos };
+        return clone.next_token();
+    }
+
+    /// Scan an unsigned base-10 integer followed by EOF, whitespace, or a delimiter.
+    pub fn scan_uint(&mut self) -> Option<u64> {
+        let (ok, v, end) = scan_uint_at(self.src, self.pos);
+        self.pos = end;
+        if !ok {
+            return Option.None;
+        }
+        return Option.Some(v);
+    }
+
+    fn scan_obj_ref_inner(&mut self) -> Option<types.ObjRef> {
+        let num = (self.scan_uint()? as? u32)?;
+        let gen = (self.scan_uint()? as? u16)?;
+        self.skip_ws_and_comments();
+        let n = self.src.len();
+        if self.pos >= n || self.src[self.pos] != 0x52 {
+            return Option.None;
+        }
+        let after_r = self.pos + 1;
+        if after_r < n && !chars.is_ws_or_delim(self.src[after_r]) {
+            return Option.None;
+        }
+        self.pos = after_r;
+        return Option.Some(types.ObjRef.{ num: num, gen: gen });
+    }
+
+    /// Scan a PDF indirect object reference (`num gen R`), restoring `self.pos` on failure.
+    pub fn scan_obj_ref(&mut self) -> Option<types.ObjRef> {
+        let saved = self.pos;
+        match self.scan_obj_ref_inner() {
+            Option.Some(r) => { return Option.Some(r); }
+            Option.None => {
+                self.pos = saved;
+                return Option.None;
+            }
+        }
+    }
+}
+
+// Lane permutations pairing hex digits (even lanes = high nibbles) for `read_hex_string_into`.
+static HEX_EVEN_IDX: [u8; 16] = [0, 2, 4, 6, 8, 10, 12, 14, 255, 255, 255, 255, 255, 255, 255, 255];
+static HEX_ODD_IDX: [u8; 16] = [1, 3, 5, 7, 9, 11, 13, 15, 255, 255, 255, 255, 255, 255, 255, 255];
+
+static POW10_F64: [f64; 16] = [
+    1.0, 10.0, 100.0, 1000.0, 1.0e4, 1.0e5, 1.0e6, 1.0e7,
+    1.0e8, 1.0e9, 1.0e10, 1.0e11, 1.0e12, 1.0e13, 1.0e14, 1.0e15,
+];
+
+pub fn parse_pdf_number(word: &[u8]) -> Result<Token, error.PdfError> {
+    let wlen = word.len();
+    if wlen == 0 {
+        return Result.Err(error.PdfError.InvalidSyntax);
+    }
+    let has_sign = word[0] == chars.PLUS || word[0] == chars.MINUS;
+    let is_neg = word[0] == chars.MINUS;
+    let body_start: usize = if has_sign then 1 else 0;
+    if body_start >= wlen {
+        return Result.Err(error.PdfError.InvalidSyntax);
+    }
+
+    // Fast path: `[sign] digits [. digits]` with at most 15 digits in all. Gives exactly what the
+    // general loop below computes (no overflow; all digits fit the 15-digit mantissa).
+    if wlen - body_start <= 16 {
+        let mut fi = body_start;
+        let mut fm: u64 = 0;
+        while fi < wlen && chars.is_digit(word[fi]) {
+            fm = fm * 10 + ((word[fi] - chars.ZERO) as u64);
+            fi = fi + 1;
+        }
+        let int_digits = fi - body_start;
+        if fi == wlen && int_digits > 0 && int_digits <= 15 {
+            let iv = fm as% i64;
+            return Result.Ok(Token.Int(if is_neg then -iv else iv));
+        }
+        if fi < wlen && word[fi] == chars.DOT {
+            fi = fi + 1;
+            let frac_start = fi;
+            while fi < wlen && chars.is_digit(word[fi]) {
+                fm = fm * 10 + ((word[fi] - chars.ZERO) as u64);
+                fi = fi + 1;
+            }
+            let frac_digits_f = fi - frac_start;
+            if fi == wlen && int_digits + frac_digits_f > 0 && int_digits + frac_digits_f <= 15 {
+                let fv = (fm as~ f64) / POW10_F64[frac_digits_f];
+                return Result.Ok(Token.Real(if is_neg then -fv else fv));
+            }
+        }
+    }
+
+    let mut dot_count: u32 = 0;
+    let mut digit_count: usize = 0;
+    let mut seen_dot = false;
+    let mut frac_digits: usize = 0;
+    let mut sig_digits: usize = 0;
+    let mut started_sig = false;
+    let mut mant: u64 = 0;
+    let mut mant_overflow = false;
+    let mut acc: u64 = 0;
+    let mut int_overflow = false;
+    let max_abs: u64 = if is_neg then 9223372036854775808 else 9223372036854775807;
+
+    for i in body_start..wlen {
+        let c = word[i];
+        if c == chars.DOT {
+            dot_count = dot_count + 1;
+            if dot_count > 1 {
+                return Result.Err(error.PdfError.InvalidSyntax);
+            }
+            seen_dot = true;
+        } else if chars.is_digit(c) {
+            digit_count = digit_count + 1;
+            let d = (c - chars.ZERO) as u64;
+            if !int_overflow {
+                if acc > (max_abs - d) / 10 {
+                    int_overflow = true;
+                } else {
+                    acc = acc * 10 + d;
+                }
+            }
+            if seen_dot {
+                frac_digits = frac_digits + 1;
+            }
+            if d != 0 || started_sig {
+                started_sig = true;
+                sig_digits = sig_digits + 1;
+                if sig_digits <= 15 && !mant_overflow {
+                    mant = mant * 10 + d;
+                } else {
+                    mant_overflow = true;
+                }
+            }
+        } else {
+            return Result.Err(error.PdfError.InvalidSyntax);
+        }
+    }
+    if digit_count == 0 {
+        return Result.Err(error.PdfError.InvalidSyntax);
+    }
+
+    if dot_count == 0 {
+        if int_overflow {
+            return Result.Err(error.PdfError.InvalidSyntax);
+        }
+        if !is_neg {
+            return Result.Ok(Token.Int(acc as% i64));
+        }
+        if acc == 9223372036854775808 {
+            return Result.Ok(Token.Int(-9223372036854775807 - 1));
+        }
+        return Result.Ok(Token.Int(-(acc as% i64)));
+    }
+
+    if !mant_overflow && sig_digits <= 15 && frac_digits <= 15 {
+        let v = (mant as~ f64) / POW10_F64[frac_digits];
+        return Result.Ok(Token.Real(if is_neg then -v else v));
+    }
+
+    let mut fbuf = vec.Vec::<u8>.with_capacity(wlen + 2);
+    if is_neg {
+        fbuf.push(chars.MINUS);
+    }
+    if word[body_start] == chars.DOT {
+        fbuf.push(chars.ZERO);
+    }
+    fbuf.extend_from_slice(&word[body_start..wlen]);
+    if word[wlen - 1] == chars.DOT {
+        fbuf.push(chars.ZERO);
+    }
+    let fs = string.String.from_utf8(fbuf).map_err(fn(_e: vec.Vec<u8>) -> error.PdfError {
+        return error.PdfError.InvalidSyntax;
+    })?;
+    let v = num.parse_f64(&fs).ok_or(error.PdfError.InvalidSyntax)?;
+    return Result.Ok(Token.Real(v));
+}
+
+test fn lex_whitespace_and_comments() {
+    let input = mem.str_bytes(" \t\r\n\x0C% comment here\r\ntrue % trailing\rfalse\x00null");
+    let mut lex = new(input);
+    match lex.next_token().unwrap() {
+        Token.Bool(v) => { debug.assert(v, "expected true"); }
+        _ => { debug.assert(false, "expected Bool(true)"); }
+    }
+    match lex.next_token().unwrap() {
+        Token.Bool(v) => { debug.assert(!v, "expected false"); }
+        _ => { debug.assert(false, "expected Bool(false)"); }
+    }
+    match lex.next_token().unwrap() {
+        Token.Null => {}
+        _ => { debug.assert(false, "expected Null"); }
+    }
+    match lex.next_token().unwrap() {
+        Token.Eof => {}
+        _ => { debug.assert(false, "expected Eof"); }
+    }
+}
+
+test fn lex_numbers() {
+    let input = mem.str_bytes("0 42 -17 +99 3.14 .5 -.5 +.25 4. -4.");
+    let mut lex = new(input);
+    match lex.next_token().unwrap() {
+        Token.Int(v) => { debug.assert(v == 0, "0"); }
+        _ => { debug.assert(false, "int 0"); }
+    }
+    match lex.next_token().unwrap() {
+        Token.Int(v) => { debug.assert(v == 42, "42"); }
+        _ => { debug.assert(false, "int 42"); }
+    }
+    match lex.next_token().unwrap() {
+        Token.Int(v) => { debug.assert(v == -17, "-17"); }
+        _ => { debug.assert(false, "int -17"); }
+    }
+    match lex.next_token().unwrap() {
+        Token.Int(v) => { debug.assert(v == 99, "+99"); }
+        _ => { debug.assert(false, "int +99"); }
+    }
+    match lex.next_token().unwrap() {
+        Token.Real(v) => { debug.assert(v == 3.14, "3.14"); }
+        _ => { debug.assert(false, "real 3.14"); }
+    }
+    match lex.next_token().unwrap() {
+        Token.Real(v) => { debug.assert(v == 0.5, ".5"); }
+        _ => { debug.assert(false, "real .5"); }
+    }
+    match lex.next_token().unwrap() {
+        Token.Real(v) => { debug.assert(v == -0.5, "-.5"); }
+        _ => { debug.assert(false, "real -.5"); }
+    }
+    match lex.next_token().unwrap() {
+        Token.Real(v) => { debug.assert(v == 0.25, "+.25"); }
+        _ => { debug.assert(false, "real +.25"); }
+    }
+    match lex.next_token().unwrap() {
+        Token.Real(v) => { debug.assert(v == 4.0, "4."); }
+        _ => { debug.assert(false, "real 4."); }
+    }
+    match lex.next_token().unwrap() {
+        Token.Real(v) => { debug.assert(v == -4.0, "-4."); }
+        _ => { debug.assert(false, "real -4."); }
+    }
+
+    let mut bad = new(mem.str_bytes("1.2.3"));
+    debug.assert(bad.next_token().is_err(), "1.2.3 invalid");
+    let mut bad2 = new(mem.str_bytes("12abc"));
+    debug.assert(bad2.next_token().is_err(), "12abc invalid");
+}
+
+test fn lex_literal_strings() {
+    // Nested parens, escapes, octal, line continuation, CR/CRLF normalization.
+    let input = mem.str_bytes("(hello (world) \\n\\r\\t\\b\\f\\(\\)\\\\ \\053\\53\\0053\\\r\nabc\\\ndef\r\nghi\rjkl)");
+    let mut lex = new(input);
+    match lex.next_token().unwrap() {
+        Token.Str(bytes) => {
+            let expected = mem.str_bytes("hello (world) \n\r\t\x08\x0C()\\ ++\x053abcdef\nghi\njkl");
+            debug.assert(bytes.as_slice().eq(expected), "literal string escapes and normalization");
+        }
+        _ => { debug.assert(false, "expected Str"); }
+    }
+
+    let mut unclosed = new(mem.str_bytes("(abc"));
+    debug.assert(unclosed.next_token().is_err(), "unclosed literal string");
+}
+
+test fn lex_hex_strings() {
+    let input = mem.str_bytes("<4E6F76207368> < 90 1F A > <>");
+    let mut lex = new(input);
+    match lex.next_token().unwrap() {
+        Token.Str(bytes) => {
+            debug.assert(bytes.as_slice().eq(mem.str_bytes("Nov sh")), "hex string 1");
+        }
+        _ => { debug.assert(false, "expected Str 1"); }
+    }
+    match lex.next_token().unwrap() {
+        Token.Str(bytes) => {
+            let exp: [u8; 3] = [0x90, 0x1F, 0xA0];
+            debug.assert(bytes.as_slice().eq(&exp), "hex string odd nibble padded with 0");
+        }
+        _ => { debug.assert(false, "expected Str 2"); }
+    }
+    match lex.next_token().unwrap() {
+        Token.Str(bytes) => {
+            debug.assert(bytes.len() == 0, "empty hex string");
+        }
+        _ => { debug.assert(false, "expected empty Str"); }
+    }
+
+    let mut bad = new(mem.str_bytes("<4G>"));
+    debug.assert(bad.next_token().is_err(), "invalid hex char");
+}
+
+test fn lex_names_delimiters_and_keywords() {
+    let input = mem.str_bytes("/Type /Name#20With#23Hash/ << [ ] >> obj endobj stream endstream R xref trailer startxref");
+    let mut lex = new(input);
+    match lex.next_token().unwrap() {
+        Token.Name(s) => { debug.assert(mem.str_bytes(s.as_str()).eq(mem.str_bytes("Type")), "/Type"); }
+        _ => { debug.assert(false, "expected /Type"); }
+    }
+    match lex.next_token().unwrap() {
+        Token.Name(s) => { debug.assert(mem.str_bytes(s.as_str()).eq(mem.str_bytes("Name With#Hash")), "/Name#20With#23Hash"); }
+        _ => { debug.assert(false, "expected escaped name"); }
+    }
+    match lex.next_token().unwrap() {
+        Token.Name(s) => { debug.assert(s.len() == 0, "empty name /"); }
+        _ => { debug.assert(false, "expected empty name"); }
+    }
+    match lex.next_token().unwrap() {
+        Token.DictStart => {}
+        _ => { debug.assert(false, "<<"); }
+    }
+    match lex.next_token().unwrap() {
+        Token.ArrayStart => {}
+        _ => { debug.assert(false, "["); }
+    }
+    match lex.next_token().unwrap() {
+        Token.ArrayEnd => {}
+        _ => { debug.assert(false, "]"); }
+    }
+    match lex.next_token().unwrap() {
+        Token.DictEnd => {}
+        _ => { debug.assert(false, ">>"); }
+    }
+
+    // peek_token does not advance pos.
+    let saved = lex.pos;
+    match lex.peek_token().unwrap() {
+        Token.Keyword(k) => { debug.assert(mem.str_bytes(k.as_str()).eq(mem.str_bytes("obj")), "peek obj"); }
+        _ => { debug.assert(false, "expected peek obj"); }
+    }
+    debug.assert(lex.pos == saved, "peek preserves pos");
+
+    for i in 0..8usize {
+        match lex.next_token().unwrap() {
+            Token.Keyword(k) => { debug.assert(mem.str_bytes(k.as_str()).eq(mem.str_bytes(TEST_KEYWORDS[i])), "keyword"); }
+            _ => { debug.assert(false, "expected keyword"); }
+        }
+    }
+}
+
+test fn lex_long_comments_simd() {
+    let lens: [usize; 7] = [15, 16, 17, 31, 32, 64, 96];
+    for li in 0..7usize {
+        let clen = lens[li];
+        let mut buf = vec.Vec::<u8>.new();
+        buf.push(chars.PERCENT);
+        for _ in 0..clen {
+            buf.push(chars.LOWER_A);
+        }
+        buf.push(chars.CR);
+        buf.push(chars.LF);
+        buf.extend_from_slice(mem.str_bytes("42"));
+        buf.push(chars.SPACE);
+        buf.push(chars.PERCENT);
+        for _ in 0..75usize {
+            buf.push(chars.LOWER_B);
+        }
+        buf.push(chars.CR);
+        buf.extend_from_slice(mem.str_bytes("true"));
+        buf.push(chars.SPACE);
+        buf.push(chars.PERCENT);
+        for _ in 0..80usize {
+            buf.push(chars.LOWER_N);
+        }
+
+        let mut lex = new(buf.as_slice());
+        match lex.next_token().unwrap() {
+            Token.Int(v) => { debug.assert(v == 42, "int after long CRLF comment"); }
+            _ => { debug.assert(false, "expected Int(42)"); }
+        }
+        match lex.next_token().unwrap() {
+            Token.Bool(v) => { debug.assert(v, "bool after >64-byte CR comment"); }
+            _ => { debug.assert(false, "expected Bool(true)"); }
+        }
+        match lex.next_token().unwrap() {
+            Token.Eof => {}
+            _ => { debug.assert(false, "expected Eof after >64-byte trailing comment"); }
+        }
+    }
+}
+
+test fn lex_long_literal_strings_simd() {
+    let offsets: [usize; 6] = [15, 16, 17, 31, 32, 64];
+    for oi in 0..6usize {
+        let off = offsets[oi];
+
+        // 1. Nested parens '(' and ')' at `off` in a >128-byte string.
+        let mut in1 = vec.Vec::<u8>.new();
+        let mut exp1 = vec.Vec::<u8>.new();
+        in1.push(chars.LPAREN);
+        for _ in 0..off {
+            in1.push(chars.LOWER_A);
+            exp1.push(chars.LOWER_A);
+        }
+        in1.extend_from_slice(&[chars.LPAREN, chars.LOWER_B, chars.RPAREN]);
+        exp1.extend_from_slice(&[chars.LPAREN, chars.LOWER_B, chars.RPAREN]);
+        if exp1.len() < 140 {
+            let pad = 140 - exp1.len();
+            in1.resize(in1.len() + pad, chars.LOWER_Z);
+            exp1.resize(140, chars.LOWER_Z);
+        }
+        in1.push(chars.RPAREN);
+        in1.extend_from_slice(mem.str_bytes(" 7"));
+
+        let mut lex1 = new(in1.as_slice());
+        match lex1.next_token().unwrap() {
+            Token.Str(bytes) => {
+                debug.assert(bytes.as_slice().eq(exp1.as_slice()), "long literal string parens at offset");
+            }
+            _ => { debug.assert(false, "expected Str for parens"); }
+        }
+        match lex1.next_token().unwrap() {
+            Token.Int(v) => { debug.assert(v == 7, "token after long parens string"); }
+            _ => { debug.assert(false, "expected Int(7)"); }
+        }
+
+        // 2. Backslash escapes at `off` in a >128-byte string.
+        let mut in2 = vec.Vec::<u8>.new();
+        let mut exp2 = vec.Vec::<u8>.new();
+        in2.push(chars.LPAREN);
+        for _ in 0..off {
+            in2.push(chars.LOWER_A);
+            exp2.push(chars.LOWER_A);
+        }
+        in2.extend_from_slice(mem.str_bytes("\\\\\\(\\)\\n"));
+        exp2.extend_from_slice(mem.str_bytes("\\()\n"));
+        if exp2.len() < 140 {
+            let pad = 140 - exp2.len();
+            in2.resize(in2.len() + pad, chars.LOWER_Z);
+            exp2.resize(140, chars.LOWER_Z);
+        }
+        in2.push(chars.RPAREN);
+
+        let mut lex2 = new(in2.as_slice());
+        match lex2.next_token().unwrap() {
+            Token.Str(bytes) => {
+                debug.assert(bytes.as_slice().eq(exp2.as_slice()), "long literal string escapes at offset");
+            }
+            _ => { debug.assert(false, "expected Str for escapes"); }
+        }
+
+        // 3. CRLF and bare CR at `off` in >128-byte strings.
+        let mut in3 = vec.Vec::<u8>.new();
+        let mut exp3 = vec.Vec::<u8>.new();
+        in3.push(chars.LPAREN);
+        for _ in 0..off {
+            in3.push(chars.LOWER_A);
+            exp3.push(chars.LOWER_A);
+        }
+        in3.push(chars.CR);
+        in3.push(chars.LF);
+        exp3.push(chars.LF);
+        if exp3.len() < 140 {
+            let pad = 140 - exp3.len();
+            in3.resize(in3.len() + pad, chars.LOWER_Z);
+            exp3.resize(140, chars.LOWER_Z);
+        }
+        in3.push(chars.RPAREN);
+
+        let mut lex3 = new(in3.as_slice());
+        match lex3.next_token().unwrap() {
+            Token.Str(bytes) => {
+                debug.assert(bytes.as_slice().eq(exp3.as_slice()), "long literal string CRLF at offset");
+            }
+            _ => { debug.assert(false, "expected Str for CRLF"); }
+        }
+
+        let mut in4 = vec.Vec::<u8>.new();
+        let mut exp4 = vec.Vec::<u8>.new();
+        in4.push(chars.LPAREN);
+        for _ in 0..off {
+            in4.push(chars.LOWER_A);
+            exp4.push(chars.LOWER_A);
+        }
+        in4.push(chars.CR);
+        exp4.push(chars.LF);
+        if exp4.len() < 140 {
+            let pad = 140 - exp4.len();
+            in4.resize(in4.len() + pad, chars.LOWER_Z);
+            exp4.resize(140, chars.LOWER_Z);
+        }
+        in4.push(chars.RPAREN);
+
+        let mut lex4 = new(in4.as_slice());
+        match lex4.next_token().unwrap() {
+            Token.Str(bytes) => {
+                debug.assert(bytes.as_slice().eq(exp4.as_slice()), "long literal string bare CR at offset");
+            }
+            _ => { debug.assert(false, "expected Str for bare CR"); }
+        }
+    }
+
+    // Combined >128-byte string with special bytes simultaneously at 15, 16, 17, 31, 32, 64.
+    let mut comb_in = vec.Vec::<u8>.new();
+    let mut comb_exp = vec.Vec::<u8>.new();
+    comb_in.push(chars.LPAREN);
+    // 0..15: 'a'
+    for _ in 0..15usize {
+        comb_in.push(chars.LOWER_A);
+        comb_exp.push(chars.LOWER_A);
+    }
+    // 15: '(', 16: ')', 17..18: '\\'
+    comb_in.push(chars.LPAREN);
+    comb_exp.push(chars.LPAREN);
+    comb_in.push(chars.RPAREN);
+    comb_exp.push(chars.RPAREN);
+    comb_in.push(chars.BACKSLASH);
+    comb_in.push(chars.BACKSLASH);
+    comb_exp.push(chars.BACKSLASH);
+    // 19..31: 'b'
+    for _ in 19..31usize {
+        comb_in.push(chars.LOWER_B);
+        comb_exp.push(chars.LOWER_B);
+    }
+    // 31..32: '\r\n' (crosses 31 & 32 boundary!)
+    comb_in.push(chars.CR);
+    comb_in.push(chars.LF);
+    comb_exp.push(chars.LF);
+    // 33..64: 'n'
+    for _ in 33..64usize {
+        comb_in.push(chars.LOWER_N);
+        comb_exp.push(chars.LOWER_N);
+    }
+    // 64: bare '\r'
+    comb_in.push(chars.CR);
+    comb_exp.push(chars.LF);
+    // 65..145: 'z'
+    for _ in 65..145usize {
+        comb_in.push(chars.LOWER_Z);
+        comb_exp.push(chars.LOWER_Z);
+    }
+    comb_in.push(chars.RPAREN);
+
+    let mut lexc = new(comb_in.as_slice());
+    match lexc.next_token().unwrap() {
+        Token.Str(bytes) => {
+            debug.assert(bytes.as_slice().eq(comb_exp.as_slice()), "combined >128-byte literal string");
+        }
+        _ => { debug.assert(false, "expected combined Str"); }
+    }
+
+    // Unclosed >128-byte literal string ending on exact 16-byte chunk boundary returns UnexpectedEof.
+    let mut unclosed = vec.Vec::<u8>.new();
+    unclosed.push(chars.LPAREN);
+    for _ in 0..144usize {
+        unclosed.push(chars.LOWER_A);
+    }
+    let mut lex_err = new(unclosed.as_slice());
+    debug.assert(lex_err.next_token().is_err(), "unclosed 144-byte literal string fails");
+}
+
+test fn lex_zero_alloc_numbers_and_words() {
+    let input = mem.str_bytes(
+        "9223372036854775807 -9223372036854775808 00042 +000 000.5 -0.0 4. .5 1234567890123456.75 -0.0000000000000005",
+    );
+    let mut lex = new(input);
+    match lex.next_token().unwrap() {
+        Token.Int(v) => { debug.assert(v == 9223372036854775807, "i64 max"); }
+        _ => { debug.assert(false, "expected i64 max"); }
+    }
+    match lex.next_token().unwrap() {
+        Token.Int(v) => { debug.assert(v == -9223372036854775807 - 1, "i64 min"); }
+        _ => { debug.assert(false, "expected i64 min"); }
+    }
+    match lex.next_token().unwrap() {
+        Token.Int(v) => { debug.assert(v == 42, "leading zero int"); }
+        _ => { debug.assert(false, "expected 42"); }
+    }
+    match lex.next_token().unwrap() {
+        Token.Int(v) => { debug.assert(v == 0, "+000"); }
+        _ => { debug.assert(false, "expected 0"); }
+    }
+    match lex.next_token().unwrap() {
+        Token.Real(r) => { debug.assert(r == 0.5, "000.5"); }
+        _ => { debug.assert(false, "expected 000.5"); }
+    }
+    match lex.next_token().unwrap() {
+        Token.Real(r) => { debug.assert(r == 0.0 && (1.0 / r) < 0.0, "-0.0 keeps sign"); }
+        _ => { debug.assert(false, "expected -0.0"); }
+    }
+    match lex.next_token().unwrap() {
+        Token.Real(r) => { debug.assert(r == 4.0, "4."); }
+        _ => { debug.assert(false, "expected 4."); }
+    }
+    match lex.next_token().unwrap() {
+        Token.Real(r) => { debug.assert(r == 0.5, ".5"); }
+        _ => { debug.assert(false, "expected .5"); }
+    }
+    match lex.next_token().unwrap() {
+        Token.Real(r) => { debug.assert(r > 1234567890123456.0 && r < 1234567890123457.5, ">15-digit fallback 1"); }
+        _ => { debug.assert(false, "expected >15-digit real"); }
+    }
+    match lex.next_token().unwrap() {
+        Token.Real(r) => { debug.assert(r < 0.0 && r > -1.0e-15, ">15-frac fallback 2"); }
+        _ => { debug.assert(false, "expected >15-frac real"); }
+    }
+
+    let mut ovf1 = new(mem.str_bytes("9223372036854775808"));
+    debug.assert(ovf1.next_token().is_err(), "i64 max+1 overflows");
+    let mut ovf2 = new(mem.str_bytes("-9223372036854775809"));
+    debug.assert(ovf2.next_token().is_err(), "i64 min-1 overflows");
+
+    let mut wlex = new(mem.str_bytes(" % cmt\n obj  endobj[1]"));
+    debug.assert(wlex.read_word_bytes().eq(mem.str_bytes("obj")), "read_word obj");
+    debug.assert(wlex.read_word_bytes().eq(mem.str_bytes("endobj")), "read_word endobj");
+    debug.assert(wlex.read_word_bytes().len() == 0, "read_word stops before delimiter");
+    match wlex.next_token().unwrap() {
+        Token.ArrayStart => {}
+        _ => { debug.assert(false, "next_token after empty read_word"); }
+    }
+
+    let mut rlex = new(mem.str_bytes("/Span /A#20B (hi) <4869> << /X [1 2 0 R (a\\)b)] /Y <AABB> >> /Done"));
+    debug.assert(rlex.read_name_raw().unwrap().eq(mem.str_bytes("Span")), "read_name_raw plain");
+    debug.assert(rlex.read_name_raw().is_none(), "read_name_raw rejects #");
+    match rlex.next_token().unwrap() {
+        Token.Name(nm) => { debug.assert(mem.str_bytes(nm.as_str()).eq(mem.str_bytes("A B")), "next_token handles rejected #"); }
+        _ => { debug.assert(false, "expected Name after rejected read_name_raw"); }
+    }
+    let mut sbuf = vec.Vec::<u8>.new();
+    debug.assert(rlex.read_str_into(&mut sbuf).unwrap(), "read_str_into lit");
+    debug.assert(sbuf.as_slice().eq(mem.str_bytes("hi")), "lit value");
+    debug.assert(rlex.read_str_into(&mut sbuf).unwrap(), "read_str_into hex");
+    debug.assert(sbuf.as_slice().eq(mem.str_bytes("Hi")), "hex value");
+    debug.assert(rlex.skip_value(0), "skip_value nested dict");
+    debug.assert(rlex.read_name_raw().unwrap().eq(mem.str_bytes("Done")), "position after skip_value");
+
+    let mut flex = new(mem.str_bytes("<< /K <AABB>>> /Next"));
+    debug.assert(flex.skip_value(0), "skip_value flush hex before >>");
+    debug.assert(flex.read_name_raw().unwrap().eq(mem.str_bytes("Next")), "position after flush hex");
+
+    let mut clex = new(mem.str_bytes("<< /S (in ] >> str) % cmt ] >>\n /Z 70.8 >> /End"));
+    debug.assert(clex.skip_value(0), "skip_value strings/comments/float inside dict");
+    debug.assert(clex.read_name_raw().unwrap().eq(mem.str_bytes("End")), "position after comment/string dict");
+
+    let mut mis_lex = new(mem.str_bytes("[ 1 2 >>"));
+    debug.assert(!mis_lex.skip_value(0), "skip_value rejects mismatched [ >>");
+    let mut stray_lex = new(mem.str_bytes("[ 1 ) ]"));
+    debug.assert(!stray_lex.skip_value(0), "skip_value rejects stray ) inside array");
+
+    let empty_num: [u8; 0] = [];
+    debug.assert(parse_pdf_number(&empty_num).is_err(), "parse_pdf_number rejects empty slice");
+}
+
+test fn parse_pdf_number_fast_path_matches_general() {
+    let cases: [&str; 22] = [
+        "0", "-0", "+7", "123", "-123", "999999999999999", "-999999999999999", "1234567890123456",
+        "0.5", "-0.5", ".5", "-.5", "5.", "-5.", "3.14159", "-0.0", "123456789.012345", "1.0000000000000001",
+        "00012.5000", "-", ".", "1.2.3",
+    ];
+    for c in &cases {
+        let w = mem.str_bytes(*c);
+        let a = parse_pdf_number(w);
+        let mut ok = true;
+        // The general path, reached by padding the word past the fast-path length limit with
+        // leading zeros (which never change the value).
+        let mut padded = vec.Vec::<u8>.new();
+        let has_sign = w.len() > 0 && (w[0] == 0x2B || w[0] == 0x2D);
+        if has_sign {
+            padded.push(w[0]);
+        }
+        for _z in 0..20u32 {
+            padded.push(0x30);
+        }
+        padded.extend_from_slice(&w[(if has_sign then 1 else 0)..w.len()]);
+        let b = parse_pdf_number(padded.as_slice());
+        match a {
+            Result.Ok(Token.Int(x)) => {
+                match b {
+                    Result.Ok(Token.Int(y)) => { ok = x == y; }
+                    _ => { ok = false; }
+                }
+            }
+            Result.Ok(Token.Real(x)) => {
+                match b {
+                    Result.Ok(Token.Real(y)) => { ok = x == y && (1.0f64).copysign(x) == (1.0f64).copysign(y); }
+                    _ => { ok = false; }
+                }
+            }
+            Result.Err(_) => {
+                ok = b.is_err() || w.len() <= 1;
+            }
+            _ => { ok = false; }
+        }
+        debug.assert(ok, "parse_pdf_number fast path matches general path");
+    }
+}
+
+test fn hex_string_bulk_matches_scalar() {
+    // Long runs (bulk path), odd lengths, embedded whitespace, mixed case, and a trailing nibble.
+    let inputs: [&str; 6] = [
+        "<0123456789abcdefABCDEF0123456789aBcDeF>",
+        "<0123456789abcdefABCDEF0123456789aBcDeF0>",
+        "<01 23\n45 6789abcdef0123456789abcdef01234>",
+        "<deadbeefcafebabe0011223344556677889900aabbccddeeff>",
+        "<a>",
+        "<0123456789abcdef0123456789abcdefg>",
+    ];
+    for inp in &inputs {
+        let src = mem.str_bytes(*inp);
+        // Pad so the bulk path can load past the string end.
+        let mut padded = vec.Vec::<u8>.from_slice(src);
+        padded.extend_from_slice(mem.str_bytes("                  "));
+        let mut lex = new(padded.as_slice());
+        let mut got = vec.Vec::<u8>.new();
+        let res = lex.read_hex_string_into(&mut got);
+        // Reference: decode digit pairs one by one.
+        let mut exp = vec.Vec::<u8>.new();
+        let mut have: bool = false;
+        let mut h: u8 = 0;
+        let mut bad = false;
+        for i in 1..src.len() {
+            let c = src[i];
+            if c == chars.GT {
+                break;
+            }
+            if chars.is_whitespace(c) {
+                continue;
+            }
+            match chars.hex_val(c) {
+                Option.Some(dv) => {
+                    if have {
+                        exp.push((h << 4) | dv);
+                        have = false;
+                    } else {
+                        h = dv;
+                        have = true;
+                    }
+                }
+                Option.None => {
+                    bad = true;
+                    break;
+                }
+            }
+        }
+        if have {
+            exp.push(h << 4);
+        }
+        if bad {
+            debug.assert(res.is_err(), "invalid hex digit is an error");
+        } else {
+            debug.assert(res.is_ok() && got.as_slice().eq(exp.as_slice()), "bulk hex decode matches reference");
+        }
+    }
+}

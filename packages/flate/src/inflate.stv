@@ -1,0 +1,1484 @@
+import checksum;
+import error;
+import std.debug;
+import std.mem;
+import std.vec;
+import tables;
+
+const MAX_OUTPUT_LEN: usize = 268435456;
+const MAX_BITS: usize = 15;
+const USIZE_MAX: usize = 0xFFFF_FFFF_FFFF_FFFF;
+
+// Decode-table entry (u32), looked up by the low bits of the bit buffer:
+//   bits 0..7    bits to consume: codeword length plus extra bits (for a subtable pointer: the main
+//                table bits; inside a subtable, lengths count from the end of the main-table bits)
+//   bits 8..11   codeword length (subtable pointer: subtable index bits)
+//   bit 12       E_BAD: unassigned code (value 0, length 1) or invalid symbol (value 1)
+//   bit 13       E_EOB: end of block
+//   bit 14       E_SUB: subtable pointer, offset from the table start in bits 16..31
+//   bit 15       E_LIT: literal byte (or code length) in bits 16..23
+//   bits 16..31  literal byte, length base, distance base, repeat base, or subtable offset
+// A literal of the literal/length table has its byte count, 1 or 2, in bits 6..7. An entry with two literals
+// (`paired`) has the second byte in bits 24..31 and the length of both codewords in bits 0..5; bits 8..11 and
+// 16..23 stay those of the first one.
+const E_BAD: u32 = 0x1000;
+const E_EOB: u32 = 0x2000;
+const E_SUB: u32 = 0x4000;
+const E_LIT: u32 = 0x8000;
+// The only unassigned codes a valid table has: the 1-bit code a one-code table leaves free, and
+// every code of an empty distance table.
+const BAD_UNASSIGNED: u32 = 0x1101;
+
+// All tables live in one Vec<u32>: literal/length table at 0, distance table at DIST_OFF, code-length table at
+// CL_OFF. Behind them is the scratch of the table builder: the symbols sorted by code length, the number of
+// codes of each length, and the next free sorted slot of each length.
+const LL_BITS: u64 = 11;
+const LL_SIZE: usize = 2048;
+const LL_MASK: u64 = 0x7FF;
+const D_BITS: u64 = 8;
+const D_MASK: u64 = 0xFF;
+const CL_BITS: u64 = 7;
+const CL_MASK: u64 = 0x7F;
+// 2048 main entries + 2342 subtable entries (zlib `enough 288 11 15`).
+const DIST_OFF: usize = 4390;
+// 256 main entries + 402 subtable entries (zlib `enough 32 8 15`).
+const CL_OFF: usize = 5048;
+// 288 symbols and a dump slot for the unused ones.
+const SORT_OFF: usize = 5176;
+const COUNT_OFF: usize = 5465;
+const NEXT_OFF: usize = 5481;
+const TABLES_LEN: usize = 5497;
+
+// The fast loop decodes the last TAIL_LEN input bytes from a copy with zeros behind it, and needs
+// output room for a 258-byte match plus 16 bytes of copy overrun.
+const TAIL_LEN: usize = 32;
+const FAST_OUT: usize = 274;
+const MIN_OUT: usize = 4096;
+// Zeroed at a time: small enough to be in the cache still when the decoder gets there.
+const ZERO_STEP: usize = 65536;
+
+static ZEROS: [u8; 4096] = [0; 4096];
+static ZEROS32: [u32; 1024] = [0; 1024];
+
+// Byte shuffle indices: row d repeats the first d bytes of a match source (lane k reads byte k % d).
+static PATTERN_IDX: [u8; 256] = [
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1,
+    0, 1, 2, 0, 1, 2, 0, 1, 2, 0, 1, 2, 0, 1, 2, 0,
+    0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3,
+    0, 1, 2, 3, 4, 0, 1, 2, 3, 4, 0, 1, 2, 3, 4, 0,
+    0, 1, 2, 3, 4, 5, 0, 1, 2, 3, 4, 5, 0, 1, 2, 3,
+    0, 1, 2, 3, 4, 5, 6, 0, 1, 2, 3, 4, 5, 6, 0, 1,
+    0, 1, 2, 3, 4, 5, 6, 7, 0, 1, 2, 3, 4, 5, 6, 7,
+    0, 1, 2, 3, 4, 5, 6, 7, 8, 0, 1, 2, 3, 4, 5, 6,
+    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 0, 1, 2, 3, 4, 5,
+    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 0, 1, 2, 3, 4,
+    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 0, 1, 2, 3,
+    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 0, 1, 2,
+    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 0, 1,
+    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 0,
+];
+
+// For distance d < 16: the smallest multiple of d that is >= 16. Copying from that far back repeats the pattern.
+static PATTERN_STEP: [usize; 16] = [16, 16, 16, 18, 16, 20, 18, 21, 16, 18, 20, 22, 24, 26, 28, 30];
+
+// Bits above `bit_len` in `bit_buf` are either zero or the next input bits (those of the bytes
+// from `pos` on, in order), so OR-ing a refill over them is idempotent.
+view struct BitReader {
+    data: &[u8],
+    pos: usize,
+    bit_buf: u64,
+    bit_len: u8,
+}
+
+impl BitReader {
+    fn new(data: &[u8]) -> BitReader from data {
+        return BitReader.{ data: data, pos: 0, bit_buf: 0, bit_len: 0 };
+    }
+
+    fn refill(&mut self) {
+        while self.bit_len <= 32 && self.data.len() - self.pos >= 4 {
+            let p = self.pos;
+            let w = (self.data[p] as u64)
+                | ((self.data[p + 1] as u64) << 8)
+                | ((self.data[p + 2] as u64) << 16)
+                | ((self.data[p + 3] as u64) << 24);
+            self.bit_buf = self.bit_buf | (w <<% (self.bit_len as u64));
+            self.pos = p + 4;
+            self.bit_len = self.bit_len + 32;
+        }
+        while self.bit_len <= 56 && self.pos < self.data.len() {
+            self.bit_buf = self.bit_buf | ((self.data[self.pos] as u64) <<% (self.bit_len as u64));
+            self.pos = self.pos + 1;
+            self.bit_len = self.bit_len + 8;
+        }
+    }
+
+    fn ensure(&mut self, n: u8) -> bool {
+        if self.bit_len < n {
+            self.refill();
+        }
+        return self.bit_len >= n;
+    }
+
+    fn read_bit(&mut self) -> Result<u32, error.FlateError> {
+        if !self.ensure(1) {
+            return Result.Err(error.FlateError.UnexpectedEof);
+        }
+        let bit = (self.bit_buf & 1) as% u32;
+        self.bit_buf = self.bit_buf >> 1;
+        self.bit_len = self.bit_len - 1;
+        return Result.Ok(bit);
+    }
+
+    fn read_bits(&mut self, n: u8) -> Result<u32, error.FlateError> {
+        if n == 0 {
+            return Result.Ok(0);
+        }
+        if !self.ensure(n) {
+            return Result.Err(error.FlateError.UnexpectedEof);
+        }
+        let mask = (1 <<% (n as u64)) -% 1;
+        let val = (self.bit_buf & mask) as% u32;
+        self.bit_buf = self.bit_buf >>% (n as u64);
+        self.bit_len = self.bit_len - n;
+        return Result.Ok(val);
+    }
+
+    // Drops n buffered bits; the caller checked n <= bit_len.
+    fn consume(&mut self, n: u32) {
+        self.bit_buf = self.bit_buf >>% (n as u64);
+        self.bit_len = self.bit_len - (n as% u8);
+    }
+
+    fn align_to_byte(&mut self) {
+        let rem = self.bit_len % 8;
+        if rem > 0 {
+            self.bit_buf = self.bit_buf >>% (rem as u64);
+            self.bit_len = self.bit_len - rem;
+        }
+        let buffered = (self.bit_len / 8) as usize;
+        self.pos = self.pos - buffered;
+        self.bit_buf = 0;
+        self.bit_len = 0;
+    }
+
+    fn bytes_consumed(&self) -> usize {
+        let buffered = (self.bit_len / 8) as usize;
+        return self.pos - buffered;
+    }
+
+    fn read_aligned_u16(&mut self) -> Result<u16, error.FlateError> {
+        if self.data.len() - self.pos < 2 {
+            return Result.Err(error.FlateError.UnexpectedEof);
+        }
+        let lo = self.data[self.pos] as u16;
+        let hi = self.data[self.pos + 1] as u16;
+        self.pos = self.pos + 2;
+        return Result.Ok(lo | (hi << 8));
+    }
+}
+
+// Decoded output: `v[0..pos]` is the output so far; `v[pos..]` is zeroed room for more.
+struct OutBuf {
+    v: vec.Vec<u8>,
+    pos: usize,
+}
+
+impl OutBuf {
+    // `cap` is a capacity hint: nothing is zeroed until the decoder asks for room.
+    fn new(cap: usize) -> OutBuf {
+        return OutBuf.{ v: vec.Vec::<u8>.with_capacity(cap), pos: 0 };
+    }
+
+    // Grows `v` to `len` bytes (the caller reserved them), zeroing the new bytes.
+    fn zero_extend(&mut self, len: usize) {
+        while self.v.len() < len {
+            let n = len - self.v.len();
+            if n >= ZEROS.len() {
+                self.v.extend_from_slice(&ZEROS);
+            } else {
+                self.v.extend_from_slice(&ZEROS[0..n]);
+            }
+        }
+    }
+
+    // Capacity for `need` bytes in all, at least doubling: try_reserve allocates exactly what it is asked for.
+    fn grow_capacity(&mut self, need: usize) -> Result<(), error.FlateError> {
+        let cap = self.v.capacity();
+        if need <= cap {
+            return Result.Ok(());
+        }
+        let len = self.v.len();
+        let twice = cap *| 2;
+        let want = if twice > need then twice else need;
+        if self.v.try_reserve(want - len).is_err() && self.v.try_reserve(need - len).is_err() {
+            return Result.Err(error.FlateError.OutputLimit);
+        }
+        return Result.Ok(());
+    }
+
+    // Makes room for n more output bytes. The zeroed part grows by ZERO_STEP within the allocation, which is
+    // only reallocated (to twice its capacity) when that is full, so the capacity stays within
+    // twice the output; nothing past max_out plus the fast loop's overrun room is zeroed.
+    fn reserve(&mut self, n: usize, max_out: usize) -> Result<(), error.FlateError> {
+        let len = self.v.len();
+        if len - self.pos >= n {
+            return Result.Ok(());
+        }
+        let need = self.pos + n;
+        self.grow_capacity(need)?;
+        let cap = self.v.capacity();
+        let mut target = if len < MIN_OUT then MIN_OUT else len + ZERO_STEP;
+        let cap_lim = max_out +| FAST_OUT;
+        if target > cap_lim {
+            target = cap_lim;
+        }
+        if target > cap {
+            target = cap;
+        }
+        if target < need {
+            target = need;
+        }
+        self.zero_extend(target);
+        return Result.Ok(());
+    }
+
+    fn finish(self) -> vec.Vec<u8> {
+        let OutBuf.{ v, pos } = self;
+        let mut out = v;
+        out.truncate(pos);
+        return out;
+    }
+}
+
+enum HuffKind {
+    CodeLen,
+    LitLen,
+    Dist,
+}
+
+impl Copy for HuffKind {}
+
+struct Tables {
+    v: vec.Vec<u32>,
+    dist_empty: bool,
+    fixed: bool,
+}
+
+impl Tables {
+    fn new() -> Tables {
+        let mut v = vec.Vec::<u32>.with_capacity(TABLES_LEN);
+        while v.len() < TABLES_LEN {
+            let n = TABLES_LEN - v.len();
+            if n >= ZEROS32.len() {
+                v.extend_from_slice(&ZEROS32);
+            } else {
+                v.extend_from_slice(&ZEROS32[0..n]);
+            }
+        }
+        return Tables.{ v: v, dist_empty: false, fixed: false };
+    }
+}
+
+// Per-symbol entry templates: entry = template + codeword_length * 0x101 (the codeword length goes
+// to bits 8..11 and is added to the extra-bit count in bits 0..7).
+static LL_INFO: [u32; 288] = [
+    0x00008040, 0x00018040, 0x00028040, 0x00038040, 0x00048040, 0x00058040, 0x00068040, 0x00078040,
+    0x00088040, 0x00098040, 0x000A8040, 0x000B8040, 0x000C8040, 0x000D8040, 0x000E8040, 0x000F8040,
+    0x00108040, 0x00118040, 0x00128040, 0x00138040, 0x00148040, 0x00158040, 0x00168040, 0x00178040,
+    0x00188040, 0x00198040, 0x001A8040, 0x001B8040, 0x001C8040, 0x001D8040, 0x001E8040, 0x001F8040,
+    0x00208040, 0x00218040, 0x00228040, 0x00238040, 0x00248040, 0x00258040, 0x00268040, 0x00278040,
+    0x00288040, 0x00298040, 0x002A8040, 0x002B8040, 0x002C8040, 0x002D8040, 0x002E8040, 0x002F8040,
+    0x00308040, 0x00318040, 0x00328040, 0x00338040, 0x00348040, 0x00358040, 0x00368040, 0x00378040,
+    0x00388040, 0x00398040, 0x003A8040, 0x003B8040, 0x003C8040, 0x003D8040, 0x003E8040, 0x003F8040,
+    0x00408040, 0x00418040, 0x00428040, 0x00438040, 0x00448040, 0x00458040, 0x00468040, 0x00478040,
+    0x00488040, 0x00498040, 0x004A8040, 0x004B8040, 0x004C8040, 0x004D8040, 0x004E8040, 0x004F8040,
+    0x00508040, 0x00518040, 0x00528040, 0x00538040, 0x00548040, 0x00558040, 0x00568040, 0x00578040,
+    0x00588040, 0x00598040, 0x005A8040, 0x005B8040, 0x005C8040, 0x005D8040, 0x005E8040, 0x005F8040,
+    0x00608040, 0x00618040, 0x00628040, 0x00638040, 0x00648040, 0x00658040, 0x00668040, 0x00678040,
+    0x00688040, 0x00698040, 0x006A8040, 0x006B8040, 0x006C8040, 0x006D8040, 0x006E8040, 0x006F8040,
+    0x00708040, 0x00718040, 0x00728040, 0x00738040, 0x00748040, 0x00758040, 0x00768040, 0x00778040,
+    0x00788040, 0x00798040, 0x007A8040, 0x007B8040, 0x007C8040, 0x007D8040, 0x007E8040, 0x007F8040,
+    0x00808040, 0x00818040, 0x00828040, 0x00838040, 0x00848040, 0x00858040, 0x00868040, 0x00878040,
+    0x00888040, 0x00898040, 0x008A8040, 0x008B8040, 0x008C8040, 0x008D8040, 0x008E8040, 0x008F8040,
+    0x00908040, 0x00918040, 0x00928040, 0x00938040, 0x00948040, 0x00958040, 0x00968040, 0x00978040,
+    0x00988040, 0x00998040, 0x009A8040, 0x009B8040, 0x009C8040, 0x009D8040, 0x009E8040, 0x009F8040,
+    0x00A08040, 0x00A18040, 0x00A28040, 0x00A38040, 0x00A48040, 0x00A58040, 0x00A68040, 0x00A78040,
+    0x00A88040, 0x00A98040, 0x00AA8040, 0x00AB8040, 0x00AC8040, 0x00AD8040, 0x00AE8040, 0x00AF8040,
+    0x00B08040, 0x00B18040, 0x00B28040, 0x00B38040, 0x00B48040, 0x00B58040, 0x00B68040, 0x00B78040,
+    0x00B88040, 0x00B98040, 0x00BA8040, 0x00BB8040, 0x00BC8040, 0x00BD8040, 0x00BE8040, 0x00BF8040,
+    0x00C08040, 0x00C18040, 0x00C28040, 0x00C38040, 0x00C48040, 0x00C58040, 0x00C68040, 0x00C78040,
+    0x00C88040, 0x00C98040, 0x00CA8040, 0x00CB8040, 0x00CC8040, 0x00CD8040, 0x00CE8040, 0x00CF8040,
+    0x00D08040, 0x00D18040, 0x00D28040, 0x00D38040, 0x00D48040, 0x00D58040, 0x00D68040, 0x00D78040,
+    0x00D88040, 0x00D98040, 0x00DA8040, 0x00DB8040, 0x00DC8040, 0x00DD8040, 0x00DE8040, 0x00DF8040,
+    0x00E08040, 0x00E18040, 0x00E28040, 0x00E38040, 0x00E48040, 0x00E58040, 0x00E68040, 0x00E78040,
+    0x00E88040, 0x00E98040, 0x00EA8040, 0x00EB8040, 0x00EC8040, 0x00ED8040, 0x00EE8040, 0x00EF8040,
+    0x00F08040, 0x00F18040, 0x00F28040, 0x00F38040, 0x00F48040, 0x00F58040, 0x00F68040, 0x00F78040,
+    0x00F88040, 0x00F98040, 0x00FA8040, 0x00FB8040, 0x00FC8040, 0x00FD8040, 0x00FE8040, 0x00FF8040,
+    0x00002000, 0x00030000, 0x00040000, 0x00050000, 0x00060000, 0x00070000, 0x00080000, 0x00090000,
+    0x000A0000, 0x000B0001, 0x000D0001, 0x000F0001, 0x00110001, 0x00130002, 0x00170002, 0x001B0002,
+    0x001F0002, 0x00230003, 0x002B0003, 0x00330003, 0x003B0003, 0x00430004, 0x00530004, 0x00630004,
+    0x00730004, 0x00830005, 0x00A30005, 0x00C30005, 0x00E30005, 0x01020000, 0x00011000, 0x00011000,
+];
+
+static DIST_INFO: [u32; 32] = [
+    0x00010000, 0x00020000, 0x00030000, 0x00040000, 0x00050001, 0x00070001, 0x00090002, 0x000D0002,
+    0x00110003, 0x00190003, 0x00210004, 0x00310004, 0x00410005, 0x00610005, 0x00810006, 0x00C10006,
+    0x01010007, 0x01810007, 0x02010008, 0x03010008, 0x04010009, 0x06010009, 0x0801000A, 0x0C01000A,
+    0x1001000B, 0x1801000B, 0x2001000C, 0x3001000C, 0x4001000D, 0x6001000D, 0x00011000, 0x00011000,
+];
+
+// Code-length symbols: a length (E_LIT), or a repeat with its lowest count in bits 16..31.
+static CL_INFO: [u32; 19] = [
+    0x00008000, 0x00018000, 0x00028000, 0x00038000, 0x00048000, 0x00058000, 0x00068000, 0x00078000,
+    0x00088000, 0x00098000, 0x000A8000, 0x000B8000, 0x000C8000, 0x000D8000, 0x000E8000, 0x000F8000,
+    0x00030002, 0x00030003, 0x000B0007,
+];
+const CL_REPEAT_LAST: u32 = 2; // the extra bits of symbol 16
+
+fn fill_entries(v: &mut [u32], start: usize, step: usize, end: usize, e: u32) {
+    let mut i = start;
+    while i < end {
+        v[i] = e;
+        i = i + step;
+    }
+}
+
+// Copies v[off..off + n] to v[off + n..off + 2n] (n a power of two, at least 2). For n == 2 it writes two
+// slots more, which the next doubling overwrites.
+fn replicate(v: &mut [u32], off: usize, n: usize) {
+    let mut i = off;
+    while i < off + n {
+        u32x4.load(v, i).store(v, i +% n);
+        i = i +% 4;
+    }
+}
+
+// The low `len` bits of code, reversed (len <= 16).
+fn rev_bits(code: u32, len: usize) -> usize {
+    let lo = tables.BIT_REV8[(code & 0xFF) as usize] as u32;
+    let hi = tables.BIT_REV8[((code >> 8) & 0xFF) as usize] as u32;
+    return (((lo << 8) | hi) >>% ((16 - len) as% u32)) as usize;
+}
+
+fn clear16(v: &mut [u32], off: usize) {
+    let zero = u32x4.splat(0);
+    zero.store(v, off);
+    zero.store(v, off + 4);
+    zero.store(v, off + 8);
+    zero.store(v, off + 12);
+}
+
+// The table builder goes through the code lengths 16 at a time, because many blocks are all zeros.
+fn block_end(lengths: &[u8], at: usize) -> usize {
+    return (lengths.len() - at >= 16).select(at + 16, lengths.len());
+}
+
+fn unused_block(lengths: &[u8], at: usize) -> bool {
+    let x = u8x16.load(lengths, at).bitcast::<u64x2>();
+    return (x.extract::<0>() | x.extract::<1>()) == 0;
+}
+
+// Validates code lengths (RFC 1951 rules plus the per-kind completeness rules) and builds the
+// two-level decode table at v[off..]: a main table of 2^main_bits entries, then one subtable per
+// main-table prefix of the codes longer than main_bits. Returns whether the code has no symbols.
+fn build_table(
+    lengths: &[u8],
+    kind: HuffKind,
+    v: &mut [u32],
+    off: usize,
+    size: usize,
+    main_bits: u64,
+) -> Result<bool, error.FlateError> {
+    let n = lengths.len();
+    if n > 288 {
+        return Result.Err(error.FlateError.InvalidHuffman);
+    }
+    clear16(v, COUNT_OFF);
+    let mut all_bits: u8 = 0;
+    let mut at: usize = 0;
+    while at < n {
+        let to = block_end(lengths, at);
+        if to - at == 16 && unused_block(lengths, at) {
+            v[COUNT_OFF] = v[COUNT_OFF] + 16;
+        } else {
+            for i in at..to {
+                let l = lengths[i];
+                all_bits = all_bits | l;
+                let c = COUNT_OFF + ((l & 15) as usize);
+                v[c] = v[c] +% 1;
+            }
+        }
+        at = to;
+    }
+    if (all_bits as usize) > MAX_BITS {
+        return Result.Err(error.FlateError.InvalidHuffman);
+    }
+    let nonzero = n - (v[COUNT_OFF] as usize);
+    let mut left: i32 = 1;
+    for len in 1..=MAX_BITS {
+        left = left << 1;
+        left = left - (v[COUNT_OFF + len] as% i32);
+        if left < 0 {
+            return Result.Err(error.FlateError.InvalidHuffman);
+        }
+    }
+    match kind {
+        HuffKind.CodeLen => {
+            if left != 0 {
+                return Result.Err(error.FlateError.InvalidHuffman);
+            }
+        }
+        HuffKind.LitLen => {
+            if nonzero == 0 {
+                return Result.Err(error.FlateError.InvalidHuffman);
+            }
+            if left > 0 && !(nonzero == 1 && v[COUNT_OFF + 1] == 1) {
+                return Result.Err(error.FlateError.InvalidHuffman);
+            }
+        }
+        HuffKind.Dist => {
+            if nonzero > 0 && left > 0 && !(nonzero == 1 && v[COUNT_OFF + 1] == 1) {
+                return Result.Err(error.FlateError.InvalidHuffman);
+            }
+        }
+    }
+    let info = match kind {
+        HuffKind.CodeLen => &CL_INFO[0..19],
+        HuffKind.LitLen => &LL_INFO[0..288],
+        HuffKind.Dist => &DIST_INFO[0..32],
+    };
+
+    // Symbols sorted by code length (stable): the canonical code order. Unused symbols all go to
+    // one dump slot past the sorted run.
+    let mut next: u32 = 0;
+    v[NEXT_OFF] = 288;
+    for len in 1..=MAX_BITS {
+        v[NEXT_OFF + len] = next;
+        next = next +% v[COUNT_OFF + len];
+    }
+    at = 0;
+    while at < n {
+        let to = block_end(lengths, at);
+        if to - at < 16 || !unused_block(lengths, at) {
+            for sym in at..to {
+                let l = lengths[sym] as usize;
+                let idx = v[NEXT_OFF + l];
+                v[SORT_OFF +% (idx as usize)] = sym as% u32;
+                v[NEXT_OFF + l] = idx +% (l != 0).select(1u32, 0u32);
+            }
+        }
+        at = to;
+    }
+
+    let main_len = main_bits as usize;
+    let main_size = 1usize << main_len;
+    if left != 0 {
+        // Incomplete code: no codes (distance table) or a single 1-bit code `0`.
+        (&mut v[off..off + main_size]).fill(BAD_UNASSIGNED);
+        if nonzero == 1 {
+            let e = info[v[SORT_OFF] as usize] + 0x101;
+            fill_entries(v, off, 2, off + main_size, e);
+        }
+        return Result.Ok(nonzero == 0);
+    }
+
+    // Complete code. Codes of length len fill their slot in v[off..off + 2^len]; the next length
+    // first doubles the filled part (the new bit is "don't care" for the shorter codes). Slots
+    // left over at a length belong to longer codes and are overwritten later.
+    let mut code: u32 = 0;
+    let mut k: usize = 0;
+    let mut filled: usize = 2;
+    for len in 1..=main_len {
+        if len > 1 {
+            replicate(v, off, filled);
+            filled = filled * 2;
+        }
+        let end = k +% (v[COUNT_OFF + len] as usize);
+        let add = (len as% u32) * 0x101;
+        while k < end {
+            let sym = v[SORT_OFF +% k] as usize;
+            v[off +% rev_bits(code, len)] = info[sym] +% add;
+            code = code +% 1;
+            k = k +% 1;
+        }
+        code = code << 1;
+    }
+
+    if k < nonzero {
+        // Long codes, in canonical order: codes sharing a main-table prefix are contiguous. A new
+        // prefix opens a subtable just big enough for the codes left in its subtree.
+        let mut next_sub = main_size;
+        let mut cur_prefix = USIZE_MAX;
+        let mut sub_base: usize = 0;
+        let mut sub_size: usize = 0;
+        for len in (main_len + 1)..=MAX_BITS {
+            let c = v[COUNT_OFF + len];
+            let rel = len - main_len;
+            let add = (rel as% u32) * 0x101;
+            for _i in 0..c {
+                let rev = rev_bits(code, len);
+                let prefix = rev & (main_size - 1);
+                if prefix != cur_prefix {
+                    cur_prefix = prefix;
+                    let mut sub_bits = rel;
+                    let mut used = v[COUNT_OFF + len] as usize;
+                    while used < (1usize << sub_bits) {
+                        sub_bits = sub_bits + 1;
+                        used = (used << 1) + (v[COUNT_OFF + main_len + sub_bits] as usize);
+                    }
+                    sub_base = next_sub;
+                    sub_size = 1usize << sub_bits;
+                    next_sub = next_sub + sub_size;
+                    if next_sub > size {
+                        return Result.Err(error.FlateError.InvalidHuffman);
+                    }
+                    v[off + prefix] = E_SUB | ((sub_base as% u32) << 16) | ((sub_bits as% u32) << 8) | (main_bits as% u32);
+                }
+                let sym = v[SORT_OFF + k] as usize;
+                fill_entries(v, off + sub_base + (rev >>% main_len), 1usize <<% rel, off + sub_base + sub_size, info[sym] + add);
+                v[COUNT_OFF + len] = v[COUNT_OFF + len] - 1;
+                code = code + 1;
+                k = k + 1;
+            }
+            code = code << 1;
+        }
+    }
+    return Result.Ok(false);
+}
+
+// Looks up the next code using only the buffered input bits. Returns the entry with lengths
+// counted from the start of the codeword, or UnexpectedEof when the codeword runs past the end of
+// the input (the table is complete, or the unassigned code is 1 bit long, so a codeword longer
+// than the remaining bits can only be the start of a valid code).
+fn slow_entry(reader: &mut BitReader, v: &[u32], off: usize, main_bits: u64) -> Result<u32, error.FlateError> {
+    if reader.bit_len < 32 {
+        reader.refill();
+    }
+    let avail = reader.bit_len as u32;
+    let mask = (1u64 <<% main_bits) -% 1;
+    let e = v[off + ((reader.bit_buf & mask) as usize)];
+    let mb = main_bits as% u32;
+    if (e & E_SUB) != 0 {
+        if avail < mb {
+            return Result.Err(error.FlateError.UnexpectedEof);
+        }
+        let sub_bits = ((e >> 8) & 0xF) as u64;
+        let sub_idx = ((reader.bit_buf >>% main_bits) & ((1u64 <<% sub_bits) -% 1)) as usize;
+        let se = v[off + ((e >> 16) as usize) + sub_idx];
+        let cl = mb + ((se >> 8) & 0xF);
+        if cl > avail {
+            return Result.Err(error.FlateError.UnexpectedEof);
+        }
+        return Result.Ok((se & 0xFFFF_F000) | (cl << 8) | (mb + (se & 0xFF)));
+    }
+    if ((e >> 8) & 0xF) > avail {
+        return Result.Err(error.FlateError.UnexpectedEof);
+    }
+    return Result.Ok(e);
+}
+
+// The 8 little-endian bytes at data[p..p + 8]; needs p + 16 <= data.len(). One 16-byte load and
+// a lane extract (std.endian.load_u64_le is a byte loop on wasm).
+fn load_u64(data: &[u8], p: usize) -> u64 {
+    return u8x16.load(data, p).bitcast::<u64x2>().extract::<0>();
+}
+
+// Copies a match of len >= 3 bytes from dist back. Writes up to 31 bytes more, 272 in all for the longest match:
+// o needs FAST_OUT bytes past op. Distances below 16 expand the period with a byte shuffle first.
+fn copy_match(o: &mut [u8], op: usize, dist: usize, len: usize) {
+    let end = op +% len;
+    let mut k = op +% 16;
+    if dist >= 16 {
+        u8x16.load(o, op -% dist).store(o, op);
+        while k < end {
+            u8x16.load(o, k -% dist).store(o, k);
+            u8x16.load(o, k +% 16 -% dist).store(o, k +% 16);
+            k = k +% 32;
+        }
+        return;
+    }
+    let v = u8x16.load(o, op -% dist).lookup(u8x16.load(&PATTERN_IDX, dist * 16));
+    v.store(o, op);
+    let mut back = PATTERN_STEP[dist];
+    if back == 16 {
+        while k < end {
+            v.store(o, k);
+            v.store(o, k +% 16);
+            k = k +% 32;
+        }
+        return;
+    }
+    // Reading what the round before wrote is slow: step back further as the pattern grows.
+    while k < end {
+        u8x16.load(o, k -% back).store(o, k);
+        k = k +% 16;
+        back = (k -% op >= back *% 2).select(back *% 2, back);
+    }
+}
+
+// How the fast loop stopped.
+const FAST_ROOM: u32 = 0; // the input or the output room ran out
+const FAST_END: u32 = 1;  // end of the block
+const FAST_BAD: u32 = 2;  // bad code or distance: the slow path reports it
+
+// Fast decode loop: runs while 48 bits of the first `in_len` input bytes and FAST_OUT bytes of output
+// room (below max_out) remain, and stops at a symbol boundary. A refill reads 16 bytes, up to 17 past
+// `in_len`: these must exist in `reader.data`. Returns true at the end of the block.
+//
+// `e` is the entry of the next code. It is looked up before the refill, which only adds bits above the
+// ones that count: a refill leaves 64 real bits in `bb` (bc counts whole bytes only) and one round uses
+// at most 48 of them.
+fn codes_fast(reader: &mut BitReader, in_len: usize, t: &Tables, ob: &mut OutBuf, max_out: usize) -> Result<bool, error.FlateError> {
+    let data = reader.data;
+    let in_bits = (in_len as u64) *| 8;
+    if max_out < FAST_OUT || in_bits < 48 {
+        return Result.Ok(false);
+    }
+    let bit_lim = in_bits - 48;
+    let tv = t.v.as_slice();
+    let ll = &tv[0..DIST_OFF];
+    let dt = &tv[DIST_OFF..CL_OFF];
+    let mut bb = reader.bit_buf;
+    let mut bc = reader.bit_len as u64;
+    let mut ip = reader.pos;
+    let mut op = ob.pos;
+    let mut status = FAST_ROOM;
+    while status == FAST_ROOM && op <= max_out - FAST_OUT {
+        if (((ip as u64) << 3) -% bc) > bit_lim {
+            break;
+        }
+        if op + FAST_OUT > ob.v.len() {
+            ob.pos = op;
+            match ob.reserve(FAST_OUT, max_out) {
+                Result.Ok(_) => {}
+                Result.Err(e) => {
+                    reader.bit_buf = bb;
+                    reader.bit_len = bc as% u8;
+                    reader.pos = ip;
+                    return Result.Err(e);
+                }
+            }
+        }
+        let room = ob.v.len();
+        let o = &mut ob.v[0..(room < max_out).select(room, max_out)];
+        bb = bb | (load_u64(data, ip) <<% bc);
+        ip = ip +% (((bc ^ 63) >> 3) as usize);
+        bc = bc | 56;
+        let mut e = ll[(bb & LL_MASK) as usize];
+        let out_lim = o.len() - FAST_OUT;
+        while op <= out_lim && (((ip as u64) << 3) -% bc) <= bit_lim {
+            bb = bb | (load_u64(data, ip) <<% bc);
+            ip = ip +% (((bc ^ 63) >> 3) as usize);
+            bc = bc | 56;
+            if (e & E_LIT) != 0 {
+                // One or two: both bytes are stored, the entry's count says how many stay.
+                u32x4.splat(e >> 16).bitcast::<u8x16>().store(o, op);
+                let n = (e & 0x3F) as u64;
+                bb = bb >>% n;
+                bc = bc -% n;
+                op = op +% ((e >> 6) & 3) as usize;
+                e = ll[(bb & LL_MASK) as usize];
+                continue;
+            }
+            let bb0 = bb;
+            let bc0 = bc;
+            if (e & E_SUB) != 0 {
+                let sub_mask = (1u64 <<% (((e >> 8) & 0xF) as u64)) -% 1;
+                bb = bb >> LL_BITS;
+                bc = bc -% LL_BITS;
+                e = ll[((e >> 16) as usize) +% ((bb & sub_mask) as usize)];
+            }
+            let tot = (e & 0x3F) as u64;
+            if (e & (E_LIT | E_EOB | E_BAD)) != 0 {
+                if (e & E_BAD) != 0 {
+                    bb = bb0;
+                    bc = bc0;
+                    status = FAST_BAD;
+                    break;
+                }
+                bb = bb >>% tot;
+                bc = bc -% tot;
+                if (e & E_EOB) != 0 {
+                    status = FAST_END;
+                    break;
+                }
+                // A literal with a codeword longer than LL_BITS.
+                o[op] = (e >> 16) as% u8;
+                op = op +% 1;
+                e = ll[(bb & LL_MASK) as usize];
+                continue;
+            }
+            let length = ((e >> 16) as usize) +% (((bb & ((1u64 <<% tot) -% 1)) >>% (((e >> 8) & 0xF) as u64)) as usize);
+            bb = bb >>% tot;
+            bc = bc -% tot;
+            let mut d = dt[(bb & D_MASK) as usize];
+            if (d & E_SUB) != 0 {
+                let sub_mask = (1u64 <<% (((d >> 8) & 0xF) as u64)) -% 1;
+                bb = bb >> D_BITS;
+                bc = bc -% D_BITS;
+                d = dt[((d >> 16) as usize) +% ((bb & sub_mask) as usize)];
+            }
+            let dtot = (d & 0x3F) as u64;
+            let dist = ((d >> 16) as usize) +% (((bb & ((1u64 <<% dtot) -% 1)) >>% (((d >> 8) & 0xF) as u64)) as usize);
+            if (d & E_BAD) != 0 || dist > op {
+                bb = bb0;
+                bc = bc0;
+                status = FAST_BAD;
+                break;
+            }
+            bb = bb >>% dtot;
+            bc = bc -% dtot;
+            e = ll[(bb & LL_MASK) as usize];
+            if dist >= 16 && length <= 32 {
+                u8x16.load(o, op -% dist).store(o, op);
+                u8x16.load(o, op +% 16 -% dist).store(o, op +% 16);
+            } else {
+                copy_match(o, op, dist, length);
+            }
+            op = op +% length;
+        }
+    }
+    reader.bit_buf = bb;
+    reader.bit_len = bc as% u8;
+    reader.pos = ip;
+    ob.pos = op;
+    return Result.Ok(status == FAST_END);
+}
+
+// Slow decode loop to the end of the block, with the exact behavior of a bit-by-bit decoder at
+// the end of the input, at invalid codes and distances, and at the output limit.
+fn codes_slow(reader: &mut BitReader, t: &Tables, ob: &mut OutBuf, max_out: usize) -> Result<(), error.FlateError> {
+    let tv = t.v.as_slice();
+    loop {
+        let e = slow_entry(reader, tv, 0, LL_BITS)?;
+        if (e & E_BAD) != 0 {
+            return Result.Err(error.FlateError.InvalidHuffman);
+        }
+        let cl = (e >> 8) & 0xF;
+        reader.consume(cl);
+        if (e & E_LIT) != 0 {
+            if ob.pos >= max_out {
+                return Result.Err(error.FlateError.OutputLimit);
+            }
+            ob.reserve(1, max_out)?;
+            ob.v[ob.pos] = (e >> 16) as% u8;
+            ob.pos = ob.pos + 1;
+            continue;
+        }
+        if (e & E_EOB) != 0 {
+            return Result.Ok(());
+        }
+        let match_len = ((e >> 16) as usize) + (reader.read_bits(((e & 0xFF) - cl) as% u8)? as usize);
+
+        if t.dist_empty {
+            return Result.Err(error.FlateError.InvalidHuffman);
+        }
+        let de = slow_entry(reader, tv, DIST_OFF, D_BITS)?;
+        if (de & E_BAD) != 0 {
+            if (de >> 16) != 0 {
+                return Result.Err(error.FlateError.InvalidDistance);
+            }
+            return Result.Err(error.FlateError.InvalidHuffman);
+        }
+        let dcl = (de >> 8) & 0xF;
+        reader.consume(dcl);
+        let dist = ((de >> 16) as usize) + (reader.read_bits(((de & 0xFF) - dcl) as% u8)? as usize);
+        if dist == 0 || dist > ob.pos {
+            return Result.Err(error.FlateError.InvalidDistance);
+        }
+        if ob.pos > max_out || match_len > max_out - ob.pos {
+            return Result.Err(error.FlateError.OutputLimit);
+        }
+        ob.reserve(match_len, max_out)?;
+        let o = ob.v.as_mut_slice();
+        let op = ob.pos;
+        for k in 0..match_len {
+            o[op + k] = o[op + k - dist];
+        }
+        ob.pos = op + match_len;
+    }
+}
+
+// The entry at index i, with the next code's literal added when both codes are literals that fit the index.
+fn paired(ll: &[u32], i: usize) -> u32 {
+    let e = ll[i];
+    let e2 = ll[i >>% ((e & 31) as usize)];
+    let bits = (e & 0x3F) +% (e2 & 0x3F);
+    let both = ((e & e2 & E_LIT) != 0) & (bits <= LL_BITS as% u32);
+    return both.select((e & 0xFF_8F00) | ((e2 & 0xFF_0000) << 8) | 0x80 | bits, e);
+}
+
+// Makes one lookup give two literals where that is often possible (photos, screenshots). An entry's share of
+// the table is the probability of its code, so a sample tells whether it pays.
+fn pair_literals(ll: &mut [u32]) {
+    let mut found: u32 = 0;
+    for k in 0..64usize {
+        let i = (k * 67) & (LL_SIZE - 1);
+        found = found +% (paired(&*ll, i) != ll[i]).select(1u32, 0u32);
+    }
+    if found < 10 {
+        return;
+    }
+    // Downwards: the second code is looked up at a lower index, still unpaired.
+    for k in 0..LL_SIZE {
+        let i = LL_SIZE - 1 - k;
+        ll[i] = paired(&*ll, i);
+    }
+}
+
+fn inflate_codes(reader: &mut BitReader, t: &Tables, ob: &mut OutBuf, max_out: usize) -> Result<(), error.FlateError> {
+    if reader.bit_len > 63 {
+        // A full bit buffer: hand its top byte back to the input (its bits stay above bit_len, as the
+        // next input bits), so the branchless refill has a free byte.
+        reader.bit_len = 56;
+        reader.pos = reader.pos - 1;
+    }
+    let data = reader.data;
+    let n = data.len();
+    if n > TAIL_LEN && codes_fast(reader, n - 18, t, ob, max_out)? {
+        return Result.Ok(());
+    }
+    // The last bytes, from a copy with zeros behind them: the refill needs no other bounds.
+    let start = (n > TAIL_LEN).select(n -% TAIL_LEN, 0usize);
+    if reader.pos >= start {
+        let mut buf: [u8; 64] = [0; 64];
+        let len = n - start;
+        (&mut buf[0..len]).copy_from(&data[start..n]);
+        let mut end = BitReader.{ data: &buf, pos: reader.pos - start, bit_buf: reader.bit_buf, bit_len: reader.bit_len };
+        let ended = codes_fast(&mut end, len, t, ob, max_out)?;
+        // Give back the zeros the refill loaded: they are above bit_len.
+        let over = (end.pos > len).select(end.pos -% len, 0usize);
+        reader.pos = start + end.pos - over;
+        reader.bit_buf = end.bit_buf;
+        reader.bit_len = end.bit_len - ((over * 8) as% u8);
+        if ended {
+            return Result.Ok(());
+        }
+    }
+    return codes_slow(reader, t, ob, max_out);
+}
+
+// Codewords of `len` bits for `count` symbols from `sym` on, the first one `code`, in a table of 512 entries.
+fn fixed_codes(v: &mut [u32], sym: usize, count: usize, code: u32, len: usize) {
+    let add = (len as% u32) * 0x101;
+    for i in 0..count {
+        fill_entries(v, rev_bits(code +% (i as% u32), len), 1usize << len, 512, LL_INFO[sym +% i] +% add);
+    }
+}
+
+// The fixed codes (RFC 1951 section 3.2.6), written directly: small streams use them, and there building the
+// tables from code lengths takes most of the time.
+fn build_fixed(t: &mut Tables) {
+    let v = t.v.as_mut_slice();
+    fixed_codes(v, 0, 144, 0x30, 8);
+    fixed_codes(v, 144, 112, 0x190, 9);
+    fixed_codes(v, 256, 24, 0, 7);
+    fixed_codes(v, 280, 8, 0xC0, 8);
+    replicate(v, 0, 512);
+    replicate(v, 0, 1024);
+    for i in 0..32u32 {
+        v[DIST_OFF + rev_bits(i, 5)] = DIST_INFO[i as usize] + 5 * 0x101;
+    }
+    replicate(v, DIST_OFF, 32);
+    replicate(v, DIST_OFF, 64);
+    replicate(v, DIST_OFF, 128);
+    t.dist_empty = false;
+    t.fixed = true;
+}
+
+fn read_dynamic_tables(reader: &mut BitReader, t: &mut Tables) -> Result<(), error.FlateError> {
+    let hlit = (reader.read_bits(5)? as usize) + 257;
+    let hdist = (reader.read_bits(5)? as usize) + 1;
+    let hclen = (reader.read_bits(4)? as usize) + 4;
+    if hlit > 286 || hdist > 30 {
+        return Result.Err(error.FlateError.InvalidHuffman);
+    }
+
+    let mut cl_lengths: [u8; 19] = [0; 19];
+    for i in 0..hclen {
+        cl_lengths[tables.CL_ORDER[i]] = reader.read_bits(3)? as% u8;
+    }
+
+    t.fixed = false;
+    let _ = build_table(&cl_lengths, HuffKind.CodeLen, t.v.as_mut_slice(), CL_OFF, SORT_OFF - CL_OFF, CL_BITS)?;
+    let total = hlit + hdist;
+    let mut lengths: [u8; 320] = [0; 320];
+    let mut i: usize = 0;
+    while i < total {
+        if reader.bit_len < 14 {
+            reader.refill();
+        }
+        let avail = reader.bit_len as u32;
+        let e = t.v[CL_OFF + ((reader.bit_buf & CL_MASK) as usize)];
+        let cl = (e >> 8) & 0xF;
+        if cl > avail {
+            return Result.Err(error.FlateError.UnexpectedEof);
+        }
+        if (e & E_LIT) != 0 {
+            reader.consume(cl);
+            lengths[i] = (e >> 16) as% u8;
+            i = i + 1;
+            continue;
+        }
+        let bits = e & 0xFF;
+        let mut value: u8 = 0;
+        if bits - cl == CL_REPEAT_LAST {
+            if i == 0 {
+                return Result.Err(error.FlateError.InvalidHuffman);
+            }
+            value = lengths[i - 1];
+        }
+        if bits > avail {
+            return Result.Err(error.FlateError.UnexpectedEof);
+        }
+        let end = i + ((e >> 16) as usize) + (((reader.bit_buf & ((1u64 <<% (bits as u64)) -% 1)) >>% (cl as u64)) as usize);
+        reader.consume(bits);
+        if end > total {
+            return Result.Err(error.FlateError.InvalidHuffman);
+        }
+        // `lengths` starts out as zeros.
+        if value != 0 {
+            (&mut lengths[i..end]).fill(value);
+        }
+        i = end;
+    }
+
+    if lengths[256] == 0 {
+        return Result.Err(error.FlateError.InvalidHuffman);
+    }
+
+    let tv = t.v.as_mut_slice();
+    let _ = build_table(&lengths[0..hlit], HuffKind.LitLen, tv, 0, DIST_OFF, LL_BITS)?;
+    t.dist_empty = build_table(&lengths[hlit..total], HuffKind.Dist, tv, DIST_OFF, CL_OFF - DIST_OFF, D_BITS)?;
+    return Result.Ok(());
+}
+
+fn copy_stored(reader: &mut BitReader, len: usize, ob: &mut OutBuf, max_out: usize) -> Result<(), error.FlateError> {
+    if ob.pos > max_out || len > max_out - ob.pos {
+        return Result.Err(error.FlateError.OutputLimit);
+    }
+    let data = reader.data;
+    let p = reader.pos;
+    // A stream cut inside the block still gives the bytes that are there.
+    let have = if len < data.len() - p then len else data.len() - p;
+    let op = ob.pos;
+    if ob.v.len() - op >= have {
+        (&mut ob.v[op..op + have]).copy_from(&data[p..p + have]);
+    } else {
+        // Append without zeroing first: the bytes past `pos` are scratch.
+        ob.v.truncate(op);
+        ob.grow_capacity(op + have)?;
+        ob.v.extend_from_slice(&data[p..p + have]);
+    }
+    ob.pos = op + have;
+    reader.pos = p + have;
+    if have < len {
+        return Result.Err(error.FlateError.UnexpectedEof);
+    }
+    return Result.Ok(());
+}
+
+// Block loop: decodes into `ob` until the final block; returns the input bytes consumed.
+// On error, `ob` keeps everything decoded before it (see `zlib_decompress_partial_with_limit`).
+fn inflate_blocks(
+    reader: &mut BitReader,
+    t: &mut Tables,
+    ob: &mut OutBuf,
+    eff_max: usize,
+) -> Result<usize, error.FlateError> {
+    // Pairing literals costs a pass over the table, which a short block does not win back. Blocks of one stream tend
+    // to be alike, so the last one tells.
+    let mut long_blocks = true;
+    loop {
+        let bfinal = reader.read_bits(1)?;
+        let btype = reader.read_bits(2)?;
+        if btype == 0 {
+            reader.align_to_byte();
+            let len = reader.read_aligned_u16()?;
+            let nlen = reader.read_aligned_u16()?;
+            if ((~len) & 0xFFFF) != nlen {
+                return Result.Err(error.FlateError.InvalidStoredLength);
+            }
+            copy_stored(reader, len as usize, ob, eff_max)?;
+        } else if btype == 1 {
+            if !t.fixed {
+                build_fixed(t);
+            }
+            inflate_codes(reader, &*t, ob, eff_max)?;
+        } else if btype == 2 {
+            read_dynamic_tables(reader, t)?;
+            if long_blocks && reader.data.len() - reader.pos >= 4096 {
+                pair_literals(&mut t.v[0..LL_SIZE]);
+            }
+            let start = ob.pos;
+            inflate_codes(reader, &*t, ob, eff_max)?;
+            long_blocks = ob.pos - start >= 4096;
+        } else {
+            return Result.Err(error.FlateError.InvalidBlockType);
+        }
+        if bfinal == 1 {
+            reader.align_to_byte();
+            return Result.Ok(reader.bytes_consumed());
+        }
+    }
+}
+
+// Decodes a raw deflate stream; the output buffer comes back even when decoding fails.
+fn inflate_stream_keep(data: &[u8], max_out: usize) -> (OutBuf, Result<usize, error.FlateError>) {
+    return inflate_stream_up_to(data, if max_out < MAX_OUTPUT_LEN then max_out else MAX_OUTPUT_LEN);
+}
+
+fn inflate_stream_up_to(data: &[u8], eff_max: usize) -> (OutBuf, Result<usize, error.FlateError>) {
+    let n = data.len();
+    // The output buffer is allocated last so that it stays at the top of the heap, where growing
+    // it can extend in place instead of moving it.
+    let mut t = Tables.new();
+    let mut reader = BitReader.new(data);
+    // Capacity hint only (nothing is zeroed up front): small streams are usually text that
+    // expands several times; large ones grow geometrically.
+    let guess = (if n < 65536 then n * 4 else n *| 2) +| MIN_OUT;
+    let first = if guess < eff_max +| FAST_OUT then guess else eff_max +| FAST_OUT;
+    let mut ob = OutBuf.new(first);
+    let res = inflate_blocks(&mut reader, &mut t, &mut ob, eff_max);
+    return (ob, res);
+}
+
+fn inflate_stream(data: &[u8], max_out: usize) -> Result<(vec.Vec<u8>, usize), error.FlateError> {
+    let (ob, res) = inflate_stream_keep(data, max_out);
+    let consumed = res?;
+    return Result.Ok((ob.finish(), consumed));
+}
+
+pub fn raw_inflate_with_limit(data: &[u8], max_out: usize) -> Result<vec.Vec<u8>, error.FlateError> {
+    let (out, _consumed) = inflate_stream(data, max_out)?;
+    return Result.Ok(out);
+}
+
+pub fn raw_inflate(data: &[u8]) -> Result<vec.Vec<u8>, error.FlateError> {
+    return raw_inflate_with_limit(data, MAX_OUTPUT_LEN);
+}
+
+fn validate_zlib_header(data: &[u8]) -> Result<(), error.FlateError> {
+    if data.len() < 2 {
+        return Result.Err(error.FlateError.UnexpectedEof);
+    }
+    let cmf = data[0] as u32;
+    let flg = data[1] as u32;
+    if (cmf & 0x0F) != 8 {
+        return Result.Err(error.FlateError.InvalidHeader);
+    }
+    if (cmf >> 4) > 7 {
+        return Result.Err(error.FlateError.InvalidHeader);
+    }
+    if ((cmf * 256 + flg) % 31) != 0 {
+        return Result.Err(error.FlateError.InvalidHeader);
+    }
+    if (flg & 0x20) != 0 {
+        return Result.Err(error.FlateError.UnsupportedDict);
+    }
+    return Result.Ok(());
+}
+
+pub fn zlib_decompress_with_limit(data: &[u8], max_out: usize) -> Result<vec.Vec<u8>, error.FlateError> {
+    validate_zlib_header(data)?;
+    let (out, consumed) = inflate_stream(&data[2..data.len()], max_out)?;
+    let trailer_off = 2 + consumed;
+    if data.len() - trailer_off < 4 {
+        return Result.Err(error.FlateError.UnexpectedEof);
+    }
+    let expected = ((data[trailer_off] as u32) << 24)
+        | ((data[trailer_off + 1] as u32) << 16)
+        | ((data[trailer_off + 2] as u32) << 8)
+        | (data[trailer_off + 3] as u32);
+    if checksum.adler32(out.as_slice()) != expected {
+        return Result.Err(error.FlateError.ChecksumMismatch);
+    }
+    return Result.Ok(out);
+}
+
+pub fn zlib_decompress(data: &[u8]) -> Result<vec.Vec<u8>, error.FlateError> {
+    return zlib_decompress_with_limit(data, MAX_OUTPUT_LEN);
+}
+
+pub fn zlib_decompress_lenient_with_limit(data: &[u8], max_out: usize) -> Result<vec.Vec<u8>, error.FlateError> {
+    validate_zlib_header(data)?;
+    let (out, _consumed) = inflate_stream(&data[2..data.len()], max_out)?;
+    return Result.Ok(out);
+}
+
+// Most tolerant variant, for PDF streams (pdf.js and MuPDF behave the same way): no checksum, a
+// missing or broken zlib header falls back to raw deflate, and a stream that breaks off midway
+// (truncated, corrupt block) yields the bytes decoded before the damage. Errors only when nothing
+// at all could be decoded, or when the output limit is hit.
+pub fn zlib_decompress_partial_with_limit(data: &[u8], max_out: usize) -> Result<vec.Vec<u8>, error.FlateError> {
+    let body = if validate_zlib_header(data).is_ok() then &data[2..data.len()] else data;
+    let (ob, res) = inflate_stream_keep(body, max_out);
+    match res {
+        Result.Ok(_) => {
+            return Result.Ok(ob.finish());
+        }
+        Result.Err(error.FlateError.OutputLimit) => {
+            return Result.Err(error.FlateError.OutputLimit);
+        }
+        Result.Err(e) => {
+            if ob.pos == 0 {
+                return Result.Err(e);
+            }
+            return Result.Ok(ob.finish());
+        }
+    }
+}
+
+/// The first `max_out` bytes of a zlib stream; what follows them is ignored. For callers that know the size:
+/// `max_out` may exceed the 256 MiB cap of the other functions. A stream that ends early or is damaged gives
+/// the bytes before the damage (no checksum), and an error only when there are none.
+pub fn zlib_decompress_up_to(data: &[u8], max_out: usize) -> Result<vec.Vec<u8>, error.FlateError> {
+    validate_zlib_header(data)?;
+    // Room for the longest single step (a stored block), so that the step crossing `max_out` still fits.
+    let (ob, res) = inflate_stream_up_to(&data[2..data.len()], max_out +| 65536);
+    let pos = ob.pos;
+    match res {
+        Result.Ok(_) => {}
+        Result.Err(error.FlateError.OutputLimit) => {
+            if pos < max_out {
+                return Result.Err(error.FlateError.OutputLimit);
+            }
+        }
+        Result.Err(e) => {
+            if pos == 0 {
+                return Result.Err(e);
+            }
+        }
+    }
+    let mut out = ob.finish();
+    out.truncate(max_out);
+    return Result.Ok(out);
+}
+
+pub fn zlib_decompress_lenient(data: &[u8]) -> Result<vec.Vec<u8>, error.FlateError> {
+    return zlib_decompress_lenient_with_limit(data, MAX_OUTPUT_LEN);
+}
+
+fn assert_bytes_eq(got: &[u8], expected: &[u8], msg: &str) {
+    debug.assert(got.eq(expected), msg);
+}
+
+test fn inflate_stored_block() {
+    // python3: c = zlib.compressobj(level=0); c.compress(b"Hello, stored block!") + c.flush()
+    let data: [u8; 31] = [
+        0x78, 0x01, 0x01, 0x14, 0x00, 0xEB, 0xFF, 0x48,
+        0x65, 0x6C, 0x6C, 0x6F, 0x2C, 0x20, 0x73, 0x74,
+        0x6F, 0x72, 0x65, 0x64, 0x20, 0x62, 0x6C, 0x6F,
+        0x63, 0x6B, 0x21, 0x4B, 0x8C, 0x07, 0x1E,
+    ];
+    let out = zlib_decompress(&data).unwrap();
+    assert_bytes_eq(out.as_slice(), mem.str_bytes("Hello, stored block!"), "stored block");
+}
+
+test fn inflate_fixed_huffman() {
+    // python3: zlib.compressobj(level=6, wbits=-15, strategy=zlib.Z_FIXED) on b"ABRACADABRA ABRACADABRA!"
+    let data: [u8; 16] = [
+        0x73, 0x74, 0x0A, 0x72, 0x74, 0x76, 0x74, 0x71,
+        0x04, 0x52, 0x0A, 0x8E, 0x08, 0xB6, 0x22, 0x00,
+    ];
+    let out = raw_inflate(&data).unwrap();
+    assert_bytes_eq(out.as_slice(), mem.str_bytes("ABRACADABRA ABRACADABRA!"), "fixed huffman");
+}
+
+test fn inflate_dynamic_huffman() {
+    // python3: zlib.compress(b"aaaabbbb...9999" * 3, level=9) -> BTYPE=2
+    let data: [u8; 76] = [
+        0x78, 0xDA, 0xED, 0xCE, 0x81, 0x01, 0x81, 0x00,
+        0x10, 0x00, 0xC0, 0x95, 0x08, 0xA9, 0x71, 0x5E,
+        0x85, 0x54, 0x48, 0xA2, 0x4C, 0xDF, 0x4D, 0xD0,
+        0x04, 0x6E, 0x82, 0x8B, 0x88, 0x38, 0x51, 0x50,
+        0x52, 0x71, 0xE6, 0xC2, 0x95, 0x9A, 0x1B, 0x0D,
+        0x2D, 0x1D, 0x77, 0x1E, 0x3C, 0xE9, 0x79, 0x31,
+        0xF0, 0x66, 0xE4, 0xC3, 0x97, 0x89, 0x99, 0x1F,
+        0x1B, 0xB6, 0x24, 0xEC, 0xD8, 0x73, 0x20, 0xE5,
+        0x48, 0x46, 0x4E, 0xFC, 0x3F, 0xAB, 0x9F, 0x05,
+        0x01, 0xFE, 0x9E, 0x11,
+    ];
+    let out = zlib_decompress(&data).unwrap();
+    let unit = mem.str_bytes("aaaabbbbccccddddeeeeffffgggghhhhiiiijjjjkkkkllllmmmmnnnnooooppppqqqqrrrrssssttttuuuuvvvvwwwwxxxxyyyyzzzz0000111122223333444455556666777788889999");
+    let mut expected = vec.Vec::<u8>.with_capacity(unit.len() * 3);
+    expected.extend_from_slice(unit);
+    expected.extend_from_slice(unit);
+    expected.extend_from_slice(unit);
+    assert_bytes_eq(out.as_slice(), expected.as_slice(), "dynamic huffman");
+}
+
+test fn inflate_overlapping_rle() {
+    // distance=1: b"A" * 40
+    let d1: [u8; 12] = [0x78, 0xDA, 0x73, 0x74, 0x24, 0x0E, 0x00, 0x00, 0xD0, 0x5C, 0x0A, 0x29];
+    let out1 = zlib_decompress(&d1).unwrap();
+    debug.assert(out1.len() == 40, "rle d1 len");
+    for i in 0..40usize {
+        debug.assert(out1[i] == 65, "rle d1 byte");
+    }
+
+    // distance=2: b"AB" * 20
+    let d2: [u8; 13] = [0x78, 0xDA, 0x73, 0x74, 0x72, 0x24, 0x0A, 0x02, 0x00, 0xD1, 0xEC, 0x0A, 0x3D];
+    let out2 = zlib_decompress(&d2).unwrap();
+    debug.assert(out2.len() == 40, "rle d2 len");
+    for i in 0..40usize {
+        let exp = if (i % 2) == 0 then 65u8 else 66u8;
+        debug.assert(out2[i] == exp, "rle d2 byte");
+    }
+
+    // distance=3: b"XYZ" * 15
+    let d3: [u8; 14] = [0x78, 0xDA, 0x8B, 0x88, 0x8C, 0x8A, 0x20, 0x1A, 0x01, 0x00, 0x67, 0xF1, 0x0F, 0xA6];
+    let out3 = zlib_decompress(&d3).unwrap();
+    debug.assert(out3.len() == 45, "rle d3 len");
+    for i in 0..45usize {
+        let m = i % 3;
+        let exp = if m == 0 then 88u8 else if m == 1usize then 89 else 90;
+        debug.assert(out3[i] == exp, "rle d3 byte");
+    }
+}
+
+test fn inflate_multi_block() {
+    let data: [u8; 55] = [
+        0x78, 0x9C, 0x72, 0xCB, 0x2C, 0x2A, 0x2E, 0x51,
+        0x48, 0xCA, 0xC9, 0x4F, 0xCE, 0x56, 0xC8, 0x48,
+        0xCD, 0xC9, 0xC9, 0x47, 0x26, 0x15, 0x15, 0x00,
+        0x00, 0x00, 0x00, 0xFF, 0xFF, 0x0B, 0x4E, 0x4D,
+        0xCE, 0xCF, 0x4B, 0x51, 0x48, 0xCA, 0xC9, 0x4F,
+        0xCE, 0x56, 0x28, 0xCF, 0x2F, 0xCA, 0x49, 0x41,
+        0x26, 0x15, 0x01, 0xC7, 0x2E, 0x16, 0x91,
+    ];
+    let out = zlib_decompress(&data).unwrap();
+    assert_bytes_eq(
+        out.as_slice(),
+        mem.str_bytes("First block hello hello hello! Second block world world world!"),
+        "multi block zlib",
+    );
+}
+
+test fn inflate_errors_and_lenient() {
+    // Corrupted checksum on rle_d1
+    let mut bad_crc: [u8; 12] = [0x78, 0xDA, 0x73, 0x74, 0x24, 0x0E, 0x00, 0x00, 0xD0, 0x5C, 0x0A, 0x28];
+    match zlib_decompress(&bad_crc) {
+        Result.Err(error.FlateError.ChecksumMismatch) => {}
+        _ => { debug.assert(false, "expected ChecksumMismatch"); }
+    }
+    // Lenient succeeds on corrupted checksum
+    let lenient_out = zlib_decompress_lenient(&bad_crc).unwrap();
+    debug.assert(lenient_out.len() == 40, "lenient bad checksum succeeds");
+
+    // Lenient succeeds with trailing garbage and missing checksum
+    let with_trailing: [u8; 11] = [0x78, 0xDA, 0x73, 0x74, 0x24, 0x0E, 0x00, 0x00, 0x0D, 0x0A, 0xFF];
+    let lenient_trail = zlib_decompress_lenient(&with_trailing).unwrap();
+    debug.assert(lenient_trail.len() == 40, "lenient trailing succeeds");
+
+    // Truncated stream
+    match zlib_decompress(&bad_crc[0..5usize]) {
+        Result.Err(error.FlateError.UnexpectedEof) => {}
+        _ => { debug.assert(false, "expected UnexpectedEof"); }
+    }
+
+    // Invalid header
+    let bad_hdr: [u8; 6] = [0x78, 0x9D, 0x03, 0x00, 0x00, 0x01];
+    match zlib_decompress(&bad_hdr) {
+        Result.Err(error.FlateError.InvalidHeader) => {}
+        _ => { debug.assert(false, "expected InvalidHeader"); }
+    }
+
+    // FDICT rejected
+    let dict_hdr: [u8; 6] = [0x78, 0xBB, 0x03, 0x00, 0x00, 0x01];
+    match zlib_decompress(&dict_hdr) {
+        Result.Err(error.FlateError.UnsupportedDict) => {}
+        _ => { debug.assert(false, "expected UnsupportedDict"); }
+    }
+
+    // Invalid block type (BTYPE=3)
+    let bad_btype: [u8; 1] = [0x07];
+    match raw_inflate(&bad_btype) {
+        Result.Err(error.FlateError.InvalidBlockType) => {}
+        _ => { debug.assert(false, "expected InvalidBlockType"); }
+    }
+
+    // Invalid stored length (LEN != ~NLEN)
+    let bad_stored: [u8; 5] = [0x01, 0x05, 0x00, 0x00, 0x00];
+    match raw_inflate(&bad_stored) {
+        Result.Err(error.FlateError.InvalidStoredLength) => {}
+        _ => { debug.assert(false, "expected InvalidStoredLength"); }
+    }
+
+    // Invalid distance (dist > out.len())
+    let bad_dist: [u8; 3] = [0x03, 0x02, 0x00];
+    match raw_inflate(&bad_dist) {
+        Result.Err(error.FlateError.InvalidDistance) => {}
+        _ => { debug.assert(false, "expected InvalidDistance"); }
+    }
+
+    // Invalid Huffman symbol (sym=286 in fixed Huffman)
+    let bad_sym: [u8; 3] = [0x1B, 0x03, 0x00];
+    match raw_inflate(&bad_sym) {
+        Result.Err(error.FlateError.InvalidHuffman) => {}
+        _ => { debug.assert(false, "expected InvalidHuffman"); }
+    }
+
+    // Over-subscribed Huffman tree rejected by build_table
+    let mut tbls = Tables.new();
+    let tv = tbls.v.as_mut_slice();
+    let oversub_lens: [u8; 3] = [1, 1, 1];
+    match build_table(&oversub_lens, HuffKind.LitLen, tv, 0, DIST_OFF, LL_BITS) {
+        Result.Err(error.FlateError.InvalidHuffman) => {}
+        _ => { debug.assert(false, "expected InvalidHuffman for oversubscribed tree"); }
+    }
+
+    // Incomplete CodeLen tree and empty LitLen tree rejected; 1-symbol Dist/LitLen allowed only at len 1
+    let incomplete_cl: [u8; 3] = [1, 0, 0];
+    match build_table(&incomplete_cl, HuffKind.CodeLen, tv, CL_OFF, SORT_OFF - CL_OFF, CL_BITS) {
+        Result.Err(error.FlateError.InvalidHuffman) => {}
+        _ => { debug.assert(false, "expected InvalidHuffman for incomplete CodeLen tree"); }
+    }
+    let empty_ll: [u8; 3] = [0, 0, 0];
+    match build_table(&empty_ll, HuffKind.LitLen, tv, 0, DIST_OFF, LL_BITS) {
+        Result.Err(error.FlateError.InvalidHuffman) => {}
+        _ => { debug.assert(false, "expected InvalidHuffman for empty LitLen tree"); }
+    }
+    let single_len2: [u8; 2] = [2, 0];
+    match build_table(&single_len2, HuffKind.Dist, tv, DIST_OFF, CL_OFF - DIST_OFF, D_BITS) {
+        Result.Err(error.FlateError.InvalidHuffman) => {}
+        _ => { debug.assert(false, "expected InvalidHuffman for 1-symbol tree with len > 1"); }
+    }
+    let empty_dist: [u8; 2] = [0, 0];
+    debug.assert(build_table(&empty_dist, HuffKind.Dist, tv, DIST_OFF, CL_OFF - DIST_OFF, D_BITS).unwrap(), "empty distance table allowed");
+    // 1-symbol LitLen table rejecting unassigned bit '1' near EOF without over-reading
+    let single_ll: [u8; 2] = [1, 0];
+    debug.assert(!build_table(&single_ll, HuffKind.LitLen, tv, 0, DIST_OFF, LL_BITS).unwrap(), "1-symbol LitLen table");
+    let bad_bit_bytes: [u8; 1] = [0x01];
+    let mut bad_bit_reader = BitReader.new(&bad_bit_bytes);
+    debug.assert(slow_entry(&mut bad_bit_reader, tv, 0, LL_BITS).unwrap() == BAD_UNASSIGNED, "unassigned bit in 1-symbol table");
+    let no_bits: [u8; 0] = [];
+    let mut empty_reader = BitReader.new(&no_bits);
+    match slow_entry(&mut empty_reader, tv, 0, LL_BITS) {
+        Result.Err(error.FlateError.UnexpectedEof) => {}
+        _ => { debug.assert(false, "expected UnexpectedEof for 1-symbol table without input"); }
+    }
+
+    // hlit > 286 in dynamic header rejected
+    // Bits LSB-first: BFINAL=1 (1), BTYPE=2 (01 -> 0x05), HLIT=30 (257+30=287, 5 bits = 11110)
+    // Byte 0: 0b11110_10_1 = 0xF5, Byte 1: 0x00, Byte 2: 0x00
+    let bad_hlit: [u8; 4] = [0xF5, 0x00, 0x00, 0x00];
+    match raw_inflate(&bad_hlit) {
+        Result.Err(error.FlateError.InvalidHuffman) => {}
+        _ => { debug.assert(false, "expected InvalidHuffman for hlit > 286"); }
+    }
+
+    // Bounded decompression aborts cleanly on OutputLimit
+    let d1_bomb: [u8; 12] = [0x78, 0xDA, 0x73, 0x74, 0x24, 0x0E, 0x00, 0x00, 0xD0, 0x5C, 0x0A, 0x29];
+    match zlib_decompress_with_limit(&d1_bomb, 20) {
+        Result.Err(error.FlateError.OutputLimit) => {}
+        _ => { debug.assert(false, "expected OutputLimit when exceeding max_out"); }
+    }
+
+    // Empty input -> UnexpectedEof; empty stored block -> empty output
+    let empty: [u8; 0] = [];
+    match raw_inflate(&empty) {
+        Result.Err(error.FlateError.UnexpectedEof) => {}
+        _ => { debug.assert(false, "expected UnexpectedEof on empty"); }
+    }
+    let empty_stored: [u8; 5] = [0x01, 0x00, 0x00, 0xFF, 0xFF];
+    let empty_out = raw_inflate(&empty_stored).unwrap();
+    debug.assert(empty_out.len() == 0, "empty stored block");
+}
+
+fn verify_match_case(dist: usize, match_len: usize) {
+    let seed_len: usize = 64;
+    let mut got = vec.Vec::<u8>.filled(seed_len + match_len + 32, 0xEE);
+    let mut expected = vec.Vec::<u8>.with_capacity(seed_len + match_len);
+    for i in 0..seed_len {
+        let b = ((i * 37 + 11) & 0xFF) as% u8;
+        got[i] = b;
+        expected.push(b);
+    }
+    let start = expected.len() - dist;
+    for k in 0..match_len {
+        let b = expected[start + k];
+        expected.push(b);
+    }
+    copy_match(got.as_mut_slice(), seed_len, dist, match_len);
+    assert_bytes_eq(&got.as_slice()[0..seed_len + match_len], expected.as_slice(), "lz77 match copy");
+}
+
+test fn fixed_tables_match_the_code_lengths() {
+    let mut fixed = Tables.new();
+    build_fixed(&mut fixed);
+    let mut lengths: [u8; 288] = [8; 288];
+    (&mut lengths[144..256usize]).fill(9);
+    (&mut lengths[256..280usize]).fill(7);
+    let dist_lengths: [u8; 32] = [5; 32];
+    let mut built = Tables.new();
+    let v = built.v.as_mut_slice();
+    let _ = build_table(&lengths, HuffKind.LitLen, v, 0, DIST_OFF, LL_BITS).unwrap();
+    let _ = build_table(&dist_lengths, HuffKind.Dist, v, DIST_OFF, CL_OFF - DIST_OFF, D_BITS).unwrap();
+    for i in 0..LL_SIZE {
+        debug.assert(fixed.v[i] == v[i], "fixed literal/length table");
+    }
+    for i in DIST_OFF..DIST_OFF + 256 {
+        debug.assert(fixed.v[i] == v[i], "fixed distance table");
+    }
+}
+
+test fn paired_literals_are_two_lookups() {
+    // Three 2-bit codes, one each of 3, 4 and 5 bits, and 128 codes too long for the main table.
+    let mut lengths: [u8; 288] = [0; 288];
+    lengths[0] = 2;
+    lengths[1] = 2;
+    lengths[2] = 2;
+    lengths[3] = 3;
+    lengths[256] = 4;
+    lengths[4] = 5;
+    for i in 0..128usize {
+        lengths[100 + i] = 12;
+    }
+    let mut t = Tables.new();
+    let _ = build_table(&lengths, HuffKind.LitLen, t.v.as_mut_slice(), 0, DIST_OFF, LL_BITS).unwrap();
+    let mut single = vec.Vec::<u32>.with_capacity(LL_SIZE);
+    single.extend_from_slice(&t.v[0..LL_SIZE]);
+    pair_literals(&mut t.v[0..LL_SIZE]);
+    let mut pairs: usize = 0;
+    for i in 0..LL_SIZE {
+        let e = t.v[i];
+        let first = single[i];
+        if e == first {
+            continue;
+        }
+        pairs = pairs + 1;
+        let n = first & 0x3F;
+        let second = single[i >> (n as usize)];
+        debug.assert((first & second & E_LIT) != 0 && ((e >> 6) & 3) == 2, "a pair is two literals");
+        debug.assert((e & 0x3F) == n + (second & 0x3F) && (e & 0x3F) <= 11, "length of both codes");
+        debug.assert(((e >> 16) & 0xFF) == first >> 16 && e >> 24 == second >> 16, "bytes in order");
+        debug.assert(((e >> 8) & 0xF) == n, "length of the first code");
+    }
+    debug.assert(pairs > LL_SIZE / 2, "short codes pair up");
+}
+
+test fn copy_match_all_short_distances() {
+    for dist in 1..=40usize {
+        for len in 3..=40usize {
+            verify_match_case(dist, len);
+        }
+        verify_match_case(dist, 257);
+        verify_match_case(dist, 258);
+    }
+}
+
+test fn copy_match_distances() {
+    let dists: [usize; 7] = [2, 3, 7, 15, 16, 17, 32];
+    let lens: [usize; 11] = [
+        3, 7, 15, 16, 17, 31, 32, 33, 64, 257, 258,
+    ];
+    for d_ref in &dists {
+        for l_ref in &lens {
+            verify_match_case(*d_ref, *l_ref);
+        }
+    }
+}

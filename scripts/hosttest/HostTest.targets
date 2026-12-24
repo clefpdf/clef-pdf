@@ -1,0 +1,12 @@
+<!-- Turns one test project into a program that runs its own tests, so that the other computer needs no .NET SDK. make.sh passes
+     HostTestProject and GenerateProgramFile=false (the empty Main of Microsoft.NET.Test.Sdk). -->
+<Project>
+    <PropertyGroup Condition="'$(MSBuildProjectName)' == '$(HostTestProject)'">
+        <UseAppHost>true</UseAppHost>
+    </PropertyGroup>
+    <ItemGroup Condition="'$(MSBuildProjectName)' == '$(HostTestProject)'">
+        <PackageReference Update="NUnit" Version="3.13.3" />
+        <PackageReference Include="NUnitLite" Version="3.13.3" />
+        <Compile Include="$(MSBuildThisFileDirectory)Program.cs" LinkBase="HostTest" />
+    </ItemGroup>
+</Project>

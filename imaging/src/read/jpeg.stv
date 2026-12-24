@@ -1,0 +1,802 @@
+// JPEG (T.81) with 8 bits: baseline, extended and progressive, Huffman or arithmetic coded. The pixels are those of libjpeg-turbo with its
+// default settings, which Skia uses. clef's own `jpeg` package reads baseline only and rounds differently.
+
+import exif;
+import image;
+import jpeg_tables as tables;
+import read.icc;
+import read.jpeg_arith as arith;
+import read.jpeg_bits as coded;
+import read.jpeg_math as math;
+import std.mem;
+import std.vec;
+
+const MAX_SIDE: usize = 65500;
+// As in Skia. Without it, a small file could ask for a pass over a large image again and again.
+const MAX_SCANS: usize = 100;
+
+enum Colors {
+    Gray,
+    Rgb,
+    Ycc,
+    Cmyk,
+    Ycck,
+}
+
+impl Copy for Colors {}
+
+struct Component {
+    id: u8,
+    h: usize,
+    v: usize,
+    table: usize,
+    // Samples that belong to the image, and blocks with those that fill up the last unit.
+    width: usize,
+    height: usize,
+    columns: usize,
+    rows: usize,
+    quant: [i16; 64],
+    has_quant: bool,
+    // Rows of blocks that have data.
+    ready: usize,
+}
+
+impl Copy for Component {}
+
+struct Scan {
+    count: usize,
+    index: [usize; 4],
+    dc: [usize; 4],
+    ac: [usize; 4],
+    first: usize,
+    last: usize,
+    high: u32,
+    low: u32,
+}
+
+impl Copy for Scan {}
+
+enum Next {
+    Scan,
+    End,
+    // Also a file that ends too early.
+    Damaged,
+}
+
+impl Copy for Next {}
+
+pub struct Head {
+    pub width: usize,
+    pub height: usize,
+    progressive: bool,
+    multiscan: bool,
+    arithmetic: bool,
+    has_frame: bool,
+    count: usize,
+    comps: [Component; 4],
+    h: usize,
+    v: usize,
+    quant: [[i16; 64]; 4],
+    has_quant: [bool; 4],
+    dc: [coded.Huffman; 4],
+    ac: [coded.Huffman; 4],
+    conditions: arith.Conditions,
+    restart: usize,
+    // Transform of the Adobe marker, NONE without one.
+    adobe: u32,
+    jfif: bool,
+    orientation: u32,
+    // The parts of a color profile in APP2 markers: number, how many there are, start, end.
+    profile: vec.Vec<(u8, u8, usize, usize)>,
+    scan: Scan,
+    at: usize,
+}
+
+const NONE: u32 = 999;
+
+pub fn is_jpeg(file: &[u8]) -> bool {
+    return image.has(file, 0, &[0xFFu8, 0xD8, 0xFF]);
+}
+
+fn new_head() -> Head {
+    let c = Component.{
+        id: 0,
+        h: 1,
+        v: 1,
+        table: 0,
+        width: 0,
+        height: 0,
+        columns: 0,
+        rows: 0,
+        quant: [0; 64],
+        has_quant: false,
+        ready: 0,
+    };
+    return Head.{
+        width: 0,
+        height: 0,
+        progressive: false,
+        multiscan: false,
+        arithmetic: false,
+        has_frame: false,
+        count: 0,
+        comps: [c; 4],
+        h: 1,
+        v: 1,
+        quant: [[0; 64]; 4],
+        has_quant: [false; 4],
+        dc: [coded.Huffman.empty(); 4],
+        ac: [coded.Huffman.empty(); 4],
+        conditions: arith.Conditions.new(),
+        restart: 0,
+        adobe: NONE,
+        jfif: false,
+        orientation: 0,
+        profile: vec.Vec::<(u8, u8, usize, usize)>.new(),
+        scan: Scan.{ count: 0, index: [0; 4], dc: [0; 4], ac: [0; 4], first: 0, last: 0, high: 0, low: 0 },
+        at: 2,
+    };
+}
+
+// Everything before the data of the first scan. None when that is damaged: then the file is not an image.
+pub fn read_head(file: &[u8]) -> Option<Head> {
+    if !is_jpeg(file) {
+        return Option.None;
+    }
+    let mut h = new_head();
+    if h.read_markers(file, 0) != Next.Scan {
+        return Option.None;
+    }
+    h.multiscan = h.progressive || h.scan.count < h.count;
+    return Option.Some(h);
+}
+
+impl Head {
+    // Goes on to the next scan. `pending`: a marker that is read already, 0 for none.
+    fn read_markers(&mut self, file: &[u8], pending: u8) -> Next {
+        let mut marker = pending;
+        loop {
+            if marker == 0 {
+                while self.at < file.len() && file[self.at] != 0xFF {
+                    self.at += 1;
+                }
+                while self.at < file.len() && file[self.at] == 0xFF {
+                    self.at += 1;
+                }
+                if self.at >= file.len() {
+                    return Next.Damaged;
+                }
+                marker = file[self.at];
+                self.at += 1;
+                if marker == 0 {
+                    continue;
+                }
+            }
+            if marker == 0xD9 {
+                return Next.End;
+            }
+            if marker == 0x01 || (marker >= 0xD0 && marker <= 0xD7) {
+                marker = 0;
+                continue;
+            }
+            let other = marker == 0xFE || marker == 0xDC || (marker >= 0xE0 && marker <= 0xEF);
+            let mut n = image.be16(file, self.at);
+            if n < 2 && other {
+                n = 2;
+            }
+            if n < 2 || file.len() - self.at < n {
+                return Next.Damaged;
+            }
+            let b = &file[self.at + 2..self.at + n];
+            self.at += n;
+            let good = if marker == 0xDA then self.set_scan(b)
+                else if marker == 0xC4 then self.set_huffman(b)
+                else if marker == 0xDB then self.set_quant(b)
+                else if marker == 0xCC then self.conditions.set(b)
+                else if marker == 0xDD then self.set_restart(b)
+                else if marker >= 0xC0 && marker <= 0xCF then self.set_frame(marker, b)
+                else other && self.set_app(marker, b);
+            if !good {
+                return Next.Damaged;
+            }
+            if marker == 0xDA {
+                return Next.Scan;
+            }
+            marker = 0;
+        }
+    }
+
+    fn set_app(&mut self, marker: u8, b: &[u8]) -> bool {
+        if marker == 0xE0 && b.len() >= 14 && image.has(b, 0, mem.str_bytes("JFIF\0")) {
+            self.jfif = true;
+        } else if marker == 0xEE && b.len() >= 12 && image.has(b, 0, mem.str_bytes("Adobe")) {
+            self.adobe = b[11] as u32;
+        } else if marker == 0xE2 && b.len() > 14 && image.has(b, 0, mem.str_bytes("ICC_PROFILE\0")) {
+            self.profile.push((b[12], b[13], self.at - b.len() + 14, self.at));
+        } else if marker == 0xE1 && self.orientation == 0 && b.len() > 6 && image.has(b, 0, mem.str_bytes("Exif\0")) {
+            self.orientation = exif.orientation(&b[6..b.len()]).unwrap_or(0);
+        }
+        return true;
+    }
+
+    fn set_restart(&mut self, b: &[u8]) -> bool {
+        self.restart = image.be16(b, 0);
+        return b.len() == 2;
+    }
+
+    fn set_quant(&mut self, b: &[u8]) -> bool {
+        let mut at: usize = 0;
+        while at < b.len() {
+            let wide = (b[at] >> 4) != 0;
+            let t = (b[at] & 15) as usize;
+            let n: usize = if wide then 128 else 64;
+            if t > 3 || b.len() - at - 1 < n {
+                return false;
+            }
+            for i in 0..64usize {
+                let v = if wide then image.be16(b, at + 1 + i * 2) else b[at + 1 + i] as usize;
+                self.quant[t][coded.ZIGZAG[i] as usize] = v as% i16;
+            }
+            self.has_quant[t] = true;
+            at += n + 1;
+        }
+        return true;
+    }
+
+    fn set_huffman(&mut self, b: &[u8]) -> bool {
+        let mut at: usize = 0;
+        while at < b.len() {
+            if b.len() - at < 17 {
+                return false;
+            }
+            let t = b[at] as usize;
+            let mut n: usize = 0;
+            for i in 1..17usize {
+                n += b[at + i] as usize;
+            }
+            if n > 256 || b.len() - at - 17 < n || (t & 0xEF) > 3 {
+                return false;
+            }
+            let counts = &b[at + 1..at + 17];
+            let symbols = &b[at + 17..at + 17 + n];
+            if t >= 16 {
+                self.ac[t - 16].set(counts, symbols);
+            } else {
+                self.dc[t].set(counts, symbols);
+            }
+            at += n + 17;
+        }
+        return true;
+    }
+
+    fn set_frame(&mut self, marker: u8, b: &[u8]) -> bool {
+        let kind = marker & 15;
+        if self.has_frame || kind == 8 || (kind & 3) == 3 || (kind & 7) > 2 || b.len() < 6 {
+            return false;
+        }
+        self.has_frame = true;
+        self.progressive = (kind & 7) == 2;
+        self.arithmetic = kind > 8;
+        self.height = image.be16(b, 1);
+        self.width = image.be16(b, 3);
+        self.count = b[5] as usize;
+        if self.width == 0 || self.height == 0 || b.len() != 6 + self.count * 3 || (self.count != 1 && self.count != 3 && self.count != 4) {
+            return false;
+        }
+        if b[0] != 8 || self.width > MAX_SIDE || self.height > MAX_SIDE {
+            return false;
+        }
+        for i in 0..self.count {
+            let c = &mut self.comps[i];
+            c.id = b[6 + i * 3];
+            c.h = (b[7 + i * 3] >> 4) as usize;
+            c.v = (b[7 + i * 3] & 15) as usize;
+            c.table = b[8 + i * 3] as usize;
+            if c.h < 1 || c.h > 4 || c.v < 1 || c.v > 4 {
+                return false;
+            }
+            self.h = self.h.max(c.h);
+            self.v = self.v.max(c.v);
+        }
+        for i in 0..self.count {
+            let c = &mut self.comps[i];
+            c.width = (self.width * c.h).div_ceil(self.h);
+            c.height = (self.height * c.v).div_ceil(self.v);
+            c.columns = self.width.div_ceil(self.h * 8) * c.h;
+            c.rows = self.height.div_ceil(self.v * 8) * c.v;
+        }
+        return true;
+    }
+
+    fn set_scan(&mut self, b: &[u8]) -> bool {
+        let n = image.at(b, 0);
+        if !self.has_frame || n < 1 || n > 4 || b.len() != n * 2 + 4 {
+            return false;
+        }
+        let s = &mut self.scan;
+        s.count = n;
+        for i in 0..n {
+            // Two components may have the same number. Like libjpeg, this takes scans in the order of the frame only.
+            let mut found = self.count;
+            for k in i..self.count {
+                if self.comps[k].id == b[1 + i * 2] && found == self.count {
+                    found = k;
+                }
+            }
+            if found == self.count {
+                return false;
+            }
+            for before in 0..i {
+                if s.index[before] == found {
+                    return false;
+                }
+            }
+            s.index[i] = found;
+            s.dc[i] = (b[2 + i * 2] >> 4) as usize;
+            s.ac[i] = (b[2 + i * 2] & 15) as usize;
+        }
+        s.first = b[1 + n * 2] as usize;
+        s.last = b[2 + n * 2] as usize;
+        s.high = (b[3 + n * 2] >> 4) as u32;
+        s.low = (b[3 + n * 2] & 15) as u32;
+        return true;
+    }
+
+    fn colors(&self) -> Colors {
+        let id = [self.comps[0].id, self.comps[1].id, self.comps[2].id];
+        return match self.count {
+            1 => Colors.Gray,
+            3 => if self.jfif then Colors.Ycc
+                else if self.adobe != NONE then (if self.adobe == 0 then Colors.Rgb else Colors.Ycc)
+                else if id[0] == 82 && id[1] == 71 && id[2] == 66 then Colors.Rgb
+                else Colors.Ycc,
+            _ => if self.adobe == NONE || self.adobe == 0 then Colors.Cmyk else Colors.Ycck,
+        };
+    }
+
+    // The profile of an image with four channels. None as well when parts are missing.
+    fn read_profile(&self, file: &[u8]) -> Option<icc.Profile> {
+        let n = self.profile.len();
+        if n == 0 || self.count != 4 {
+            return Option.None;
+        }
+        let mut all = vec.Vec::<u8>.new();
+        for number in 1..=n {
+            let mut found = false;
+            for part in &self.profile {
+                let (own, count, start, end) = *part;
+                if (count as usize) != n {
+                    return Option.None;
+                }
+                if (own as usize) == number {
+                    if found {
+                        return Option.None;
+                    }
+                    found = true;
+                    all.extend_from_slice(&file[start..end]);
+                }
+            }
+            if !found {
+                return Option.None;
+            }
+        }
+        return icc.read(all.as_slice());
+    }
+
+    // `file` may be only the first bytes of a file of `length` bytes, if that ends with the end marker.
+    pub fn info(&self, file: &[u8], length: usize) -> image.Info {
+        let mut i = image.info(image.Format.Jpeg, self.width, self.height);
+        i.orientation = self.orientation.max(1);
+        i.channels = self.count as% u32;
+        // A viewer would show the inks of CMYK in its own way, and clef-pdf does not read arithmetic coding.
+        i.embeddable = self.count != 4 && !self.arithmetic;
+        i.multiscan = self.multiscan;
+        // Normally the last two bytes.
+        let mut end = length;
+        while file.len() == length && end >= self.at + 2 && !(file[end - 2] == 0xFF && file[end - 1] == 0xD9) {
+            end -= 1;
+        }
+        i.cut = end < self.at + 2;
+        return i;
+    }
+
+    // Checks the tables of a scan and keeps the quantization of components that appear for the first time.
+    fn prepare_scan(&mut self) -> bool {
+        let s = self.scan;
+        let mut units: usize = 0;
+        for i in 0..s.count {
+            let c = &mut self.comps[s.index[i]];
+            units += c.h * c.v;
+            if !c.has_quant {
+                if c.table > 3 || !self.has_quant[c.table] {
+                    return false;
+                }
+                c.quant = self.quant[c.table];
+                c.has_quant = true;
+            }
+        }
+        if s.count > 1 && units > 10 {
+            return false;
+        }
+        let mut needs_dc = true;
+        let mut needs_ac = true;
+        if self.progressive {
+            if s.low > 13 || (s.high != 0 && s.low + 1 != s.high) {
+                return false;
+            }
+            if s.first == 0 && s.last != 0 {
+                return false;
+            }
+            if s.first != 0 && (s.first > s.last || s.last > 63 || s.count != 1) {
+                return false;
+            }
+            needs_dc = s.first == 0 && s.high == 0;
+            needs_ac = s.first != 0;
+        }
+        for i in 0..(if self.arithmetic then 0 else s.count) {
+            if needs_dc && (s.dc[i] > 3 || !is_usable(&mut self.dc[s.dc[i]], s.dc[i], false)) {
+                return false;
+            }
+            if needs_ac && (s.ac[i] > 3 || !is_usable(&mut self.ac[s.ac[i]], s.ac[i], true)) {
+                return false;
+            }
+        }
+        return true;
+    }
+}
+
+// Motion JPEG from cameras comes without tables and means those of the standard.
+fn is_usable(t: &mut coded.Huffman, number: usize, ac: bool) -> bool {
+    if !t.defined && number < 2 {
+        match (ac, number) {
+            (false, 0) => {
+                t.set(&tables.LUMA_DC_COUNTS, &tables.LUMA_DC_SYMBOLS);
+            }
+            (false, _) => {
+                t.set(&tables.CHROMA_DC_COUNTS, &tables.CHROMA_DC_SYMBOLS);
+            }
+            (true, 0) => {
+                t.set(&tables.LUMA_AC_COUNTS, &tables.LUMA_AC_SYMBOLS);
+            }
+            (true, _) => {
+                t.set(&tables.CHROMA_AC_COUNTS, &tables.CHROMA_AC_SYMBOLS);
+            }
+        }
+    }
+    return t.defined && t.valid && (ac || t.largest < 16);
+}
+
+// Coefficients (64 per block) or samples of each component.
+struct Planes {
+    coefs: [vec.Vec<i16>; 4],
+    samples: [vec.Vec<u8>; 4],
+}
+
+// Finds the restart marker with number `expected`, by the rules of libjpeg when it is another one: a marker that comes too
+// early stays pending, and the data up to it counts as zeros.
+fn pass_restart(b: &mut coded.Bits, file: &[u8], expected: u8) {
+    b.clear();
+    if b.marker == 0 {
+        find_marker(b, file);
+    }
+    loop {
+        if b.cut {
+            return;
+        }
+        let m = b.marker;
+        let ahead = (m -% 0xD0 -% expected) & 7;
+        if m >= 0xC0 && (m < 0xD0 || m > 0xD7 || ahead == 1 || ahead == 2) {
+            return;
+        }
+        if m >= 0xC0 && ahead != 6 && ahead != 7 {
+            b.marker = 0;
+            b.starved = false;
+            return;
+        }
+        find_marker(b, file);
+    }
+}
+
+fn find_marker(b: &mut coded.Bits, file: &[u8]) {
+    let mut at = b.at;
+    loop {
+        while at < file.len() && file[at] != 0xFF {
+            at += 1;
+        }
+        while at < file.len() && file[at] == 0xFF {
+            at += 1;
+        }
+        if at >= file.len() {
+            b.at = file.len();
+            b.marker = 0;
+            b.cut = true;
+            return;
+        }
+        at += 1;
+        if file[at - 1] != 0 {
+            b.at = at;
+            b.marker = file[at - 1];
+            return;
+        }
+    }
+}
+
+// The pass over the data of a block of the component that is number `i` in the scan.
+fn arithmetic_block(a: &mut arith.Decoder, b: &mut coded.Bits, file: &[u8], progressive: bool, s: &Scan, i: usize, band: coded.Band, out: &mut [i16]) {
+    // Of an earlier block of the same unit.
+    if a.failed {
+        return;
+    }
+    if !progressive {
+        let Option.Some(v) = a.dc(b, file, i, s.dc[i]) else {
+            return;
+        };
+        out[0] = v as% i16;
+        a.ac(b, file, s.ac[i], coded.Band.{ first: 1, last: 63, low: 0 }, out);
+    } else if s.first == 0 && s.high == 0 {
+        let Option.Some(v) = a.dc(b, file, i, s.dc[i]) else {
+            return;
+        };
+        out[0] = (v <<% (s.low as% i32)) as% i16;
+    } else if s.first == 0 {
+        a.next_dc(b, file, s.low, out);
+    } else if s.high == 0 {
+        a.ac(b, file, s.ac[i], band, out);
+    } else {
+        a.next_ac(b, file, s.ac[i], band, out);
+    }
+}
+
+// Decodes the data of one scan, to samples when it is the only one.
+fn decode_scan(h: &mut Head, file: &[u8], b: &mut coded.Bits, planes: &mut Planes, direct: bool) {
+    let s = h.scan;
+    let single = s.count == 1;
+    let one = h.comps[s.index[0]];
+    let columns = if single then one.width.div_ceil(8) else h.width.div_ceil(h.h * 8);
+    let rows = if single then one.height.div_ceil(8) else h.height.div_ceil(h.v * 8);
+    let band = coded.Band.{ first: s.first, last: s.last, low: s.low };
+    let can_skip = !h.arithmetic && h.progressive && s.first != 0 && s.high == 0;
+    let mut last_dc: [i32; 4] = [0; 4];
+    let mut a = arith.Decoder.new(h.conditions);
+    let mut skip: u32 = 0;
+    let mut left = h.restart;
+    let mut number: u8 = 0;
+    let mut done: usize = 0;
+    while done < rows {
+        let mut x: usize = 0;
+        while x < columns {
+            // Blocks that get nothing more. A small file can have such a run in each of 100 scans over a large image.
+            if can_skip && skip != 0 && !b.starved && (h.restart == 0 || left != 0) {
+                let mut n = (skip as usize).min(columns - x);
+                if h.restart != 0 {
+                    n = n.min(left);
+                    left -= n;
+                }
+                skip -= n as% u32;
+                x += n;
+                continue;
+            }
+            if h.restart != 0 {
+                if left == 0 {
+                    pass_restart(b, file, number);
+                    number = (number + 1) & 7;
+                    left = h.restart;
+                    last_dc = [0; 4];
+                    skip = 0;
+                    a.restart();
+                }
+                left -= 1;
+            }
+            // As in libjpeg, a unit in which the data ends goes on with zeros; the ones after it stay empty.
+            let empty = b.starved || a.failed;
+            if !empty || direct {
+                for i in 0..s.count {
+                    let c = &h.comps[s.index[i]];
+                    let (across, down) = if single then (1usize, 1usize) else (c.h, c.v);
+                    for part in 0..across * down {
+                        let column = x * across + part % across;
+                        let row = done * down + part / across;
+                        if direct {
+                            let mut block: [i16; 64] = [0; 64];
+                            if !empty && h.arithmetic {
+                                arithmetic_block(&mut a, b, file, h.progressive, &s, i, band, &mut block);
+                            } else if !empty {
+                                coded.sequential_block(b, file, &h.dc[s.dc[i]], &h.ac[s.ac[i]], &mut last_dc[i], &mut block);
+                            }
+                            let stride = c.columns * 8;
+                            let out = planes.samples[s.index[i]].as_mut_slice();
+                            math.inverse_dct(&block, &c.quant, out, (row * stride + column) * 8, stride);
+                            continue;
+                        }
+                        let at = (row * c.columns + column) * 64;
+                        let block = &mut planes.coefs[s.index[i]][at..at + 64];
+                        if h.arithmetic {
+                            arithmetic_block(&mut a, b, file, h.progressive, &s, i, band, block);
+                        } else if !h.progressive {
+                            coded.sequential_block(b, file, &h.dc[s.dc[i]], &h.ac[s.ac[i]], &mut last_dc[i], block);
+                        } else if s.first == 0 && s.high == 0 {
+                            coded.first_dc(b, file, &h.dc[s.dc[i]], s.low, &mut last_dc[i], block);
+                        } else if s.first == 0 {
+                            if b.take(file, 1) == 1 {
+                                block[0] = block[0] | (1i16 << (s.low as% i16));
+                            }
+                        } else if s.high == 0 {
+                            coded.first_ac(b, file, &h.ac[s.ac[i]], band, &mut skip, block);
+                        } else {
+                            coded.next_ac(b, file, &h.ac[s.ac[i]], band, &mut skip, block);
+                        }
+                    }
+                }
+            }
+            if b.cut {
+                break;
+            }
+            x += 1;
+        }
+        if b.cut {
+            break;
+        }
+        done += 1;
+    }
+    if !h.progressive || s.first == 0 {
+        for i in 0..s.count {
+            let c = &mut h.comps[s.index[i]];
+            c.ready = c.ready.max(if done == rows then c.rows else if single then done else done * c.v);
+        }
+    }
+}
+
+fn decode_planes(h: &mut Head, file: &[u8]) -> Result<Planes, image.Fail> {
+    let mut planes = Planes.{
+        coefs: [vec.Vec::<i16>.new(), vec.Vec::<i16>.new(), vec.Vec::<i16>.new(), vec.Vec::<i16>.new()],
+        samples: [vec.Vec::<u8>.new(), vec.Vec::<u8>.new(), vec.Vec::<u8>.new(), vec.Vec::<u8>.new()],
+    };
+    if !h.prepare_scan() {
+        return Result.Err(image.Fail.Format);
+    }
+    if !h.multiscan {
+        for i in 0..h.count {
+            planes.samples[i] = image.zeroed(h.comps[i].columns * h.comps[i].rows * 64)?;
+        }
+        let mut b = coded.Bits.new(h.at);
+        decode_scan(h, file, &mut b, &mut planes, true);
+        return Result.Ok(planes);
+    }
+    for i in 0..h.count {
+        match vec.Vec::<i16>.try_zeroed(h.comps[i].columns * h.comps[i].rows * 64) {
+            Result.Ok(v) => {
+                planes.coefs[i] = v;
+            }
+            Result.Err(_) => {
+                return Result.Err(image.Fail.Memory);
+            }
+        }
+    }
+    for _scan in 0..MAX_SCANS {
+        let mut b = coded.Bits.new(h.at);
+        decode_scan(h, file, &mut b, &mut planes, false);
+        h.at = b.at;
+        if b.cut {
+            break;
+        }
+        let next = h.read_markers(file, b.marker);
+        if next == Next.End {
+            // A component without data is 128 everywhere.
+            for i in 0..h.count {
+                h.comps[i].ready = h.comps[i].rows;
+            }
+        }
+        if next != Next.Scan || !h.prepare_scan() {
+            break;
+        }
+    }
+    for i in 0..h.count {
+        let c = &h.comps[i];
+        let coefs = mem.replace(&mut planes.coefs[i], vec.Vec::<i16>.new());
+        planes.samples[i] = image.zeroed(coefs.len())?;
+        let stride = c.columns * 8;
+        for row in 0..c.rows {
+            for column in 0..c.columns {
+                let at = (row * c.columns + column) * 64;
+                math.inverse_dct(&coefs[at..at + 64], &c.quant, planes.samples[i].as_mut_slice(), (row * stride + column) * 8, stride);
+            }
+        }
+    }
+    return Result.Ok(planes);
+}
+
+// Row `y` of the image from the samples of one component.
+fn scale_row(h: &Head, c: &Component, samples: &[u8], y: usize, out: &mut [u8]) {
+    let across = h.h / c.h;
+    let down = h.v / c.v;
+    let stride = c.columns * 8;
+    let n = c.width;
+    let row = y / down;
+    let near = &samples[row * stride..row * stride + n];
+    let below = (row + 1).min(c.height.min(if h.multiscan then c.height else c.ready * 8) - 1);
+    let other = if y % 2 == 0 then row -| 1 else below;
+    let far = &samples[other * stride..other * stride + n];
+    if across == 1 && down == 2 {
+        math.blend_down(near, far, n, if y % 2 == 0 then 1 else 2, out);
+    } else if across == 2 && down == 1 && n > 2 {
+        math.double_across(near, n, out);
+    } else if across == 2 && down == 2 && n > 2 {
+        math.double_both(near, far, n, out);
+    } else if across == 1 {
+        out[0..n].copy_from(near);
+    } else {
+        for x in 0..n {
+            out[x * across..(x + 1) * across].fill(near[x]);
+        }
+    }
+}
+
+pub fn decode(file: &[u8]) -> Result<image.Pixels, image.Fail> {
+    let mut h = read_head(file).ok_or(image.Fail.Format)?;
+    if h.width > image.MAX_PIXELS / h.height {
+        return Result.Err(image.Fail.Limit);
+    }
+    for i in 0..h.count {
+        if h.h % h.comps[i].h != 0 || h.v % h.comps[i].v != 0 {
+            return Result.Err(image.Fail.Format);
+        }
+    }
+    let colors = h.colors();
+    let profile = h.read_profile(file);
+    let planes = decode_planes(&mut h, file)?;
+    // Without the scans for the colors, the picture is gray.
+    let mut good = h.height;
+    for i in 0..(if colors == Colors.Ycc && h.multiscan then 1 else h.count) {
+        good = good.min(h.comps[i].ready * 8 * (h.v / h.comps[i].v));
+    }
+    if good == 0 && h.multiscan {
+        return Result.Err(image.Fail.Format);
+    }
+    let mut img = image.blank(h.width, h.height)?;
+    let n = h.width;
+    let mut rows = [image.zeroed(n + 8)?, image.zeroed(n + 8)?, image.zeroed(n + 8)?, image.zeroed(n + 8)?];
+    for y in 0..good {
+        for i in 0..h.count {
+            scale_row(&h, &h.comps[i], planes.samples[i].as_slice(), y, rows[i].as_mut_slice());
+        }
+        let out = &mut img.bytes()[y * n * 4..(y + 1) * n * 4];
+        paint_row(colors, &rows, n, profile.is_none(), out);
+        match &profile {
+            Option.Some(p) => {
+                p.convert_row(out, rows[3].as_slice());
+            }
+            Option.None => {}
+        }
+    }
+    return Result.Ok(img);
+}
+
+// With `mix`, four channels become R, G, B; else the first three stay inks.
+fn paint_row(colors: Colors, rows: &[vec.Vec<u8>; 4], n: usize, mix: bool, out: &mut [u8]) {
+    let (a, b, c) = (rows[0].as_slice(), rows[1].as_slice(), rows[2].as_slice());
+    match colors {
+        Colors.Gray => {
+            for x in 0..n {
+                out[x * 4..x * 4 + 4].copy_from(&[a[x], a[x], a[x], 255]);
+            }
+        }
+        Colors.Rgb | Colors.Cmyk => {
+            for x in 0..n {
+                out[x * 4..x * 4 + 4].copy_from(&[a[x], b[x], c[x], 255]);
+            }
+        }
+        Colors.Ycc | Colors.Ycck => {
+            math.from_ycc(a, b, c, n, out);
+        }
+    }
+    // CMYK is taken as stored inverted, as Adobe does it: 255 is no ink.
+    if colors == Colors.Cmyk || colors == Colors.Ycck {
+        for x in 0..n {
+            let k = if mix then rows[3][x] as u32 else 255;
+            for i in x * 4..x * 4 + 3 {
+                let v = if colors == Colors.Ycck then 255 - out[i] else out[i];
+                out[i] = image.mul255(v as u32, k) as% u8;
+            }
+        }
+    }
+}

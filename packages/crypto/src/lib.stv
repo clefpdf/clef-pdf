@@ -1,0 +1,20 @@
+//~ CHECK-ONLY
+
+import md5;
+import rc4;
+import sha256;
+import std.debug;
+import std.mem;
+
+test fn crypto_lib_smoke() {
+    let digest = md5.md5(mem.str_bytes("abc"));
+    debug.assert(digest[0] == 0x90 && digest[15] == 0x72, "lib md5");
+
+    let sha = sha256.sha256(mem.str_bytes("abc"));
+    debug.assert(sha[0] == 0xBA && sha[31] == 0xAD, "lib sha256");
+
+    let key: [u8; 5] = [0x01, 0x02, 0x03, 0x04, 0x05];
+    let pt = mem.str_bytes("smoke");
+    let ct = rc4.rc4_crypt(&key, pt);
+    debug.assert(rc4.rc4_crypt(&key, ct.as_slice()).as_slice().eq(pt), "lib rc4");
+}

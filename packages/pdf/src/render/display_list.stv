@@ -1,0 +1,1367 @@
+// PDF 1.7 Display List, flat binary serializer (`CLDL` v1), and exact page-space hit-testing.
+
+import std.debug;
+import std.mem;
+import std.string;
+import std.vec;
+
+const FNV1A_OFFSET_BASIS: u64 = 0xCBF2_9CE4_8422_2325;
+const FNV1A_PRIME: u64 = 0x0000_0100_0000_01B3;
+
+// ---- Core geometry & color types ----
+
+// 2D affine matrix:
+// x' = a * x + c * y + e
+// y' = b * x + d * y + f
+pub struct Affine2D {
+    pub a: f32,
+    pub b: f32,
+    pub c: f32,
+    pub d: f32,
+    pub e: f32,
+    pub f: f32,
+}
+
+impl Copy for Affine2D {}
+
+impl Affine2D {
+    pub fn identity() -> Affine2D {
+        return Affine2D.{ a: 1.0, b: 0.0, c: 0.0, d: 1.0, e: 0.0, f: 0.0 };
+    }
+
+    pub fn mul(lhs: Affine2D, rhs: Affine2D) -> Affine2D {
+        // Applies rhs first, then lhs: (lhs * rhs)(p) = lhs(rhs(p))
+        return Affine2D.{
+            a: lhs.a * rhs.a + lhs.c * rhs.b,
+            b: lhs.b * rhs.a + lhs.d * rhs.b,
+            c: lhs.a * rhs.c + lhs.c * rhs.d,
+            d: lhs.b * rhs.c + lhs.d * rhs.d,
+            e: lhs.a * rhs.e + lhs.c * rhs.f + lhs.e,
+            f: lhs.b * rhs.e + lhs.d * rhs.f + lhs.f,
+        };
+    }
+
+    pub fn apply(self, x: f32, y: f32) -> (f32, f32) {
+        return (self.a * x + self.c * y + self.e, self.b * x + self.d * y + self.f);
+    }
+
+    pub fn invert(self) -> Option<Affine2D> {
+        let det = self.a * self.d - self.b * self.c;
+        if det.abs() < 1.0e-12 {
+            return Option.None;
+        }
+        let inv_det = 1.0 / det;
+        let na = self.d * inv_det;
+        let nb = -self.b * inv_det;
+        let nc = -self.c * inv_det;
+        let nd = self.a * inv_det;
+        let ne = -(na * self.e + nc * self.f);
+        let nf = -(nb * self.e + nd * self.f);
+        return Option.Some(Affine2D.{ a: na, b: nb, c: nc, d: nd, e: ne, f: nf });
+    }
+
+    pub fn scale_factor(self) -> f32 {
+        let sx = (self.a * self.a + self.b * self.b).sqrt();
+        let sy = (self.c * self.c + self.d * self.d).sqrt();
+        return (sx + sy) * 0.5;
+    }
+}
+
+pub struct BBoxF {
+    pub min_x: f32,
+    pub min_y: f32,
+    pub max_x: f32,
+    pub max_y: f32,
+}
+
+impl Copy for BBoxF {}
+
+impl BBoxF {
+    pub fn empty() -> BBoxF {
+        return BBoxF.{
+            min_x: 1.0e30,
+            min_y: 1.0e30,
+            max_x: -1.0e30,
+            max_y: -1.0e30,
+        };
+    }
+
+    pub fn from_rect(llx: f32, lly: f32, urx: f32, ury: f32) -> BBoxF {
+        return BBoxF.{
+            min_x: llx.min(urx),
+            min_y: lly.min(ury),
+            max_x: llx.max(urx),
+            max_y: lly.max(ury),
+        };
+    }
+
+    pub fn is_valid(self) -> bool {
+        return self.min_x <= self.max_x && self.min_y <= self.max_y;
+    }
+
+    pub fn include_point(&mut self, x: f32, y: f32) {
+        if x < self.min_x {
+            self.min_x = x;
+        }
+        if y < self.min_y {
+            self.min_y = y;
+        }
+        if x > self.max_x {
+            self.max_x = x;
+        }
+        if y > self.max_y {
+            self.max_y = y;
+        }
+    }
+
+    pub fn expand(&mut self, pad: f32) {
+        if self.is_valid() {
+            self.min_x = self.min_x - pad;
+            self.min_y = self.min_y - pad;
+            self.max_x = self.max_x + pad;
+            self.max_y = self.max_y + pad;
+        }
+    }
+
+    pub fn contains(self, x: f32, y: f32) -> bool {
+        if !self.is_valid() {
+            return false;
+        }
+        return x >= self.min_x && x <= self.max_x && y >= self.min_y && y <= self.max_y;
+    }
+
+    pub fn intersect(self, other: BBoxF) -> BBoxF {
+        if !self.is_valid() || !other.is_valid() {
+            return BBoxF.empty();
+        }
+        return BBoxF.{
+            min_x: self.min_x.max(other.min_x),
+            min_y: self.min_y.max(other.min_y),
+            max_x: self.max_x.min(other.max_x),
+            max_y: self.max_y.min(other.max_y),
+        };
+    }
+
+    pub fn transform(self, m: Affine2D) -> BBoxF {
+        if !self.is_valid() {
+            return BBoxF.empty();
+        }
+        let mut out = BBoxF.empty();
+        let (x0, y0) = m.apply(self.min_x, self.min_y);
+        let (x1, y1) = m.apply(self.max_x, self.min_y);
+        let (x2, y2) = m.apply(self.max_x, self.max_y);
+        let (x3, y3) = m.apply(self.min_x, self.max_y);
+        out.include_point(x0, y0);
+        out.include_point(x1, y1);
+        out.include_point(x2, y2);
+        out.include_point(x3, y3);
+        return out;
+    }
+}
+
+pub struct Rgba8 {
+    pub r: u8,
+    pub g: u8,
+    pub b: u8,
+    pub a: u8,
+}
+
+impl Copy for Rgba8 {}
+
+pub fn float01_to_u8(v: f32) -> u8 {
+    let clamped = v.clamp(0.0, 1.0);
+    return (clamped * 255.0 + 0.5) as| u8;
+}
+
+impl Rgba8 {
+    pub fn new(r: u8, g: u8, b: u8, a: u8) -> Rgba8 {
+        return Rgba8.{ r: r, g: g, b: b, a: a };
+    }
+
+    pub fn from_rgb_f32(r: f32, g: f32, b: f32, a: f32) -> Rgba8 {
+        return Rgba8.{
+            r: float01_to_u8(r),
+            g: float01_to_u8(g),
+            b: float01_to_u8(b),
+            a: float01_to_u8(a),
+        };
+    }
+
+    pub fn from_gray_f32(g: f32, a: f32) -> Rgba8 {
+        let v = float01_to_u8(g);
+        return Rgba8.{ r: v, g: v, b: v, a: float01_to_u8(a) };
+    }
+
+    pub fn from_cmyk_f32(c: f32, m: f32, y: f32, k: f32, a: f32) -> Rgba8 {
+        let cc = c.clamp(0.0, 1.0);
+        let mm = m.clamp(0.0, 1.0);
+        let yy = y.clamp(0.0, 1.0);
+        let kk = k.clamp(0.0, 1.0);
+        let r = (1.0 - cc) * (1.0 - kk);
+        let g = (1.0 - mm) * (1.0 - kk);
+        let b = (1.0 - yy) * (1.0 - kk);
+        return Rgba8.from_rgb_f32(r, g, b, a);
+    }
+
+    pub fn pack_u32(self) -> u32 {
+        return (self.r as u32)
+            | ((self.g as u32) << 8)
+            | ((self.b as u32) << 16)
+            | ((self.a as u32) << 24);
+    }
+}
+
+pub enum FillRule {
+    NonZero,
+    EvenOdd,
+}
+
+impl Copy for FillRule {}
+
+pub enum LineCap {
+    Butt,
+    Round,
+    Square,
+}
+
+impl Copy for LineCap {}
+
+pub enum LineJoin {
+    Miter,
+    Round,
+    Bevel,
+}
+
+impl Copy for LineJoin {}
+
+pub enum PathVerb {
+    MoveTo,
+    LineTo,
+    QuadTo,
+    CubicTo,
+    Close,
+}
+
+impl Copy for PathVerb {}
+
+pub struct PathCmd {
+    pub verb: PathVerb,
+    pub x1: f32,
+    pub y1: f32,
+    pub x2: f32,
+    pub y2: f32,
+    pub x3: f32,
+    pub y3: f32,
+}
+
+impl Copy for PathCmd {}
+
+pub struct StrokeStyle {
+    pub width: f32,
+    pub cap: LineCap,
+    pub join: LineJoin,
+    pub miter_limit: f32,
+    pub dash_start: u32,
+    pub dash_len: u32,
+    pub dash_phase: f32,
+    /// The thinnest the line is drawn, in device pixels.
+    pub min_px: f32,
+}
+
+impl Copy for StrokeStyle {}
+
+impl StrokeStyle {
+    pub fn default() -> StrokeStyle {
+        return StrokeStyle.{
+            width: 1.0,
+            cap: LineCap.Butt,
+            join: LineJoin.Miter,
+            miter_limit: 10.0,
+            dash_start: 0,
+            dash_len: 0,
+            dash_phase: 0.0,
+            min_px: 0.9,
+        };
+    }
+}
+
+pub enum BlendMode {
+    Normal,
+    Multiply,
+    Screen,
+    Darken,
+    Lighten,
+    Overlay,
+    ColorDodge,
+    ColorBurn,
+    HardLight,
+    SoftLight,
+    Difference,
+    Exclusion,
+    Hue,
+    Saturation,
+    Color,
+    Luminosity,
+}
+
+impl Copy for BlendMode {}
+
+impl BlendMode {
+    pub fn is_normal(self) -> bool {
+        return match self {
+            BlendMode.Normal => true,
+            _ => false,
+        };
+    }
+
+    pub fn mode_code(self) -> u32 {
+        return match self {
+            BlendMode.Normal => 0,
+            BlendMode.Multiply => 1,
+            BlendMode.Screen => 2,
+            BlendMode.Darken => 3,
+            BlendMode.Lighten => 4,
+            BlendMode.Overlay => 5,
+            BlendMode.ColorDodge => 6,
+            BlendMode.ColorBurn => 7,
+            BlendMode.HardLight => 8,
+            BlendMode.SoftLight => 9,
+            BlendMode.Difference => 10,
+            BlendMode.Exclusion => 11,
+            BlendMode.Hue => 12,
+            BlendMode.Saturation => 13,
+            BlendMode.Color => 14,
+            BlendMode.Luminosity => 15,
+        };
+    }
+}
+
+pub enum ShadingKind {
+    Axial,
+    Radial,
+}
+
+impl Copy for ShadingKind {}
+
+pub struct ShadingStop {
+    pub t: f32,
+    pub color: Rgba8,
+}
+
+impl Copy for ShadingStop {}
+
+pub struct ShadingDef {
+    pub kind: ShadingKind,
+    pub x0: f32,
+    pub y0: f32,
+    pub r0: f32,
+    pub x1: f32,
+    pub y1: f32,
+    pub r1: f32,
+    pub extend0: bool,
+    pub extend1: bool,
+    pub ctm: Affine2D,
+    pub stop_start: u32,
+    pub stop_len: u32,
+}
+
+impl Copy for ShadingDef {}
+
+pub enum DrawOpKind {
+    FillPath,
+    StrokePath,
+    PushClip,
+    PopClip,
+    DrawImage,
+    DrawTextRun,
+    DrawShading,
+    PushGroup,
+    PopGroup,
+    PushSMask,
+    EndSMaskContent,
+    PopSMask,
+}
+
+impl Copy for DrawOpKind {}
+
+impl DrawOpKind {
+    pub fn kind_code(self) -> u32 {
+        return draw_op_kind_u32(self);
+    }
+}
+
+pub struct DrawItem {
+    pub id: u32,
+    pub kind: DrawOpKind,
+    pub color: Rgba8,
+    pub fill_rule: FillRule,
+    pub stroke: StrokeStyle,
+    pub path_start: u32,
+    pub path_len: u32,
+    pub image_idx: u32,
+    pub text_idx: u32,
+    pub transform: Affine2D,
+    pub bbox: BBoxF,
+    pub blend_mode: BlendMode,
+}
+
+impl Copy for DrawItem {}
+
+pub struct DecodedImage {
+    pub width: u32,
+    pub height: u32,
+    pub rgba: vec.Vec<u8>,
+}
+
+pub struct GlyphInstance {
+    pub gid: u16,
+    pub codepoint: u32,
+    pub x: f32,
+    pub y: f32,
+    pub advance: f32,
+}
+
+impl Copy for GlyphInstance {}
+
+pub struct TextRun {
+    pub font_idx: u32,
+    pub font_name: string.String,
+    pub font_size: f32,
+    pub ctm: Affine2D,
+    pub bbox: BBoxF,
+    pub glyph_start: u32,
+    pub glyph_len: u32,
+    pub text: string.String,
+}
+
+pub fn hash_font_bytes(bytes: &[u8]) -> u64 {
+    let mut h: u64 = FNV1A_OFFSET_BASIS ^ (bytes.len() as u64);
+    for b in bytes {
+        h = (h ^ (*b as u64)) *% FNV1A_PRIME;
+    }
+    if h == 0 {
+        return 1;
+    }
+    return h;
+}
+
+pub struct EmbeddedFontData {
+    pub sfnt_bytes: vec.Vec<u8>,
+    pub units_per_em: u16,
+    pub font_hash: u64,
+}
+
+pub struct HitResult {
+    pub item_id: u32,
+    pub kind: DrawOpKind,
+    pub text_idx: u32,
+    pub bbox: BBoxF,
+}
+
+impl Copy for HitResult {}
+
+pub struct DisplayListBaseMarks {
+    pub items_len: usize,
+    pub path_cmds_len: usize,
+    pub dash_values_len: usize,
+    pub images_len: usize,
+    pub text_runs_len: usize,
+    pub glyphs_len: usize,
+    pub fonts_len: usize,
+    pub shadings_len: usize,
+    pub shading_stops_len: usize,
+    pub next_item_id: u32,
+}
+
+impl Copy for DisplayListBaseMarks {}
+
+impl DisplayListBaseMarks {
+    pub fn empty() -> DisplayListBaseMarks {
+        return DisplayListBaseMarks.{
+            items_len: 0,
+            path_cmds_len: 0,
+            dash_values_len: 0,
+            images_len: 0,
+            text_runs_len: 0,
+            glyphs_len: 0,
+            fonts_len: 0,
+            shadings_len: 0,
+            shading_stops_len: 0,
+            next_item_id: 1,
+        };
+    }
+}
+
+/// `ImageLod.reduce` sentinel: pixels not decoded yet (`images[image_idx]` is an empty 0x0 placeholder).
+pub const IMAGE_LOD_PENDING: u8 = 255;
+
+/// Level-of-detail record for a lazily / reduced-resolution decoded image XObject.
+/// The engine resolves these against the source document right before rasterizing at a known scale.
+pub struct ImageLod {
+    pub image_idx: u32,
+    pub src_num: u32,
+    pub src_gen: u16,
+    /// Full-resolution `/Width` x `/Height`.
+    pub full_w: u32,
+    pub full_h: u32,
+    /// Resolution levels discarded in the currently decoded pixels, or `IMAGE_LOD_PENDING`.
+    pub reduce: u8,
+    /// Smallest `reduce` worth asking for: large images are never decoded finer.
+    pub finest: u8,
+}
+
+impl Copy for ImageLod {}
+
+pub struct DisplayList {
+    pub page_index: u32,
+    pub media_box: BBoxF,
+    pub crop_box: BBoxF,
+    pub rotation: i32,
+    pub items: vec.Vec<DrawItem>,
+    pub path_cmds: vec.Vec<PathCmd>,
+    pub dash_values: vec.Vec<f32>,
+    pub images: vec.Vec<DecodedImage>,
+    pub text_runs: vec.Vec<TextRun>,
+    pub glyphs: vec.Vec<GlyphInstance>,
+    pub fonts: vec.Vec<EmbeddedFontData>,
+    pub shadings: vec.Vec<ShadingDef>,
+    pub shading_stops: vec.Vec<ShadingStop>,
+    pub image_lods: vec.Vec<ImageLod>,
+}
+
+impl DisplayList {
+    pub fn new(page_index: u32, media_box: BBoxF, crop_box: BBoxF, rotation: i32) -> DisplayList {
+        return DisplayList.{
+            page_index: page_index,
+            media_box: media_box,
+            crop_box: crop_box,
+            rotation: rotation,
+            items: vec.Vec::<DrawItem>.new(),
+            path_cmds: vec.Vec::<PathCmd>.new(),
+            dash_values: vec.Vec::<f32>.new(),
+            images: vec.Vec::<DecodedImage>.new(),
+            text_runs: vec.Vec::<TextRun>.new(),
+            glyphs: vec.Vec::<GlyphInstance>.new(),
+            fonts: vec.Vec::<EmbeddedFontData>.new(),
+            shadings: vec.Vec::<ShadingDef>.new(),
+            shading_stops: vec.Vec::<ShadingStop>.new(),
+            image_lods: vec.Vec::<ImageLod>.new(),
+        };
+    }
+
+    pub fn snapshot_marks(&self, next_item_id: u32) -> DisplayListBaseMarks {
+        return DisplayListBaseMarks.{
+            items_len: self.items.len(),
+            path_cmds_len: self.path_cmds.len(),
+            dash_values_len: self.dash_values.len(),
+            images_len: self.images.len(),
+            text_runs_len: self.text_runs.len(),
+            glyphs_len: self.glyphs.len(),
+            fonts_len: self.fonts.len(),
+            shadings_len: self.shadings.len(),
+            shading_stops_len: self.shading_stops.len(),
+            next_item_id: next_item_id,
+        };
+    }
+
+    pub fn truncate_to(&mut self, marks: DisplayListBaseMarks) {
+        self.items.truncate(marks.items_len);
+        self.path_cmds.truncate(marks.path_cmds_len);
+        self.dash_values.truncate(marks.dash_values_len);
+        self.images.truncate(marks.images_len);
+        self.text_runs.truncate(marks.text_runs_len);
+        self.glyphs.truncate(marks.glyphs_len);
+        self.fonts.truncate(marks.fonts_len);
+        self.shadings.truncate(marks.shadings_len);
+        self.shading_stops.truncate(marks.shading_stops_len);
+        let mut k = 0usize;
+        while k < self.image_lods.len() {
+            if (self.image_lods[k].image_idx as usize) >= marks.images_len {
+                let _ = self.image_lods.swap_remove(k);
+            } else {
+                k = k + 1;
+            }
+        }
+    }
+
+    pub fn clone(&self) -> DisplayList {
+        let items = vec.Vec.from_slice(self.items.as_slice());
+        let path_cmds = vec.Vec.from_slice(self.path_cmds.as_slice());
+        let dash_values = vec.Vec.from_slice(self.dash_values.as_slice());
+
+        let mut images = vec.Vec::<DecodedImage>.with_capacity(self.images.len());
+        for im in &self.images {
+            images.push(
+                DecodedImage.{
+                    width: im.width,
+                    height: im.height,
+                    rgba: vec.Vec.from_slice(im.rgba.as_slice()),
+                },
+            );
+        }
+
+        let mut text_runs = vec.Vec::<TextRun>.with_capacity(self.text_runs.len());
+        for tr in &self.text_runs {
+            text_runs.push(
+                TextRun.{
+                    font_idx: tr.font_idx,
+                    font_name: string.String.from_str(tr.font_name.as_str()),
+                    font_size: tr.font_size,
+                    ctm: tr.ctm,
+                    bbox: tr.bbox,
+                    glyph_start: tr.glyph_start,
+                    glyph_len: tr.glyph_len,
+                    text: string.String.from_str(tr.text.as_str()),
+                },
+            );
+        }
+
+        let glyphs = vec.Vec.from_slice(self.glyphs.as_slice());
+
+        let mut fonts = vec.Vec::<EmbeddedFontData>.with_capacity(self.fonts.len());
+        for f in &self.fonts {
+            fonts.push(
+                EmbeddedFontData.{
+                    sfnt_bytes: vec.Vec.from_slice(f.sfnt_bytes.as_slice()),
+                    units_per_em: f.units_per_em,
+                    font_hash: f.font_hash,
+                },
+            );
+        }
+
+        let shadings = vec.Vec.from_slice(self.shadings.as_slice());
+        let shading_stops = vec.Vec.from_slice(self.shading_stops.as_slice());
+
+        return DisplayList.{
+            page_index: self.page_index,
+            media_box: self.media_box,
+            crop_box: self.crop_box,
+            rotation: self.rotation,
+            items: items,
+            path_cmds: path_cmds,
+            dash_values: dash_values,
+            images: images,
+            text_runs: text_runs,
+            glyphs: glyphs,
+            fonts: fonts,
+            shadings: shadings,
+            shading_stops: shading_stops,
+            image_lods: vec.Vec.from_slice(self.image_lods.as_slice()),
+        };
+    }
+
+    pub fn pixel_dimensions(&self, scale: f32) -> (u32, u32) {
+        let s = if scale > 0.01 then scale else 1.0;
+        let cw = (self.crop_box.max_x - self.crop_box.min_x).max(1.0);
+        let ch = (self.crop_box.max_y - self.crop_box.min_y).max(1.0);
+        let rot = ((self.rotation % 360) + 360) % 360;
+        let pw = if rot == 90 || rot == 270 then ch else cw;
+        let ph = if rot == 90 || rot == 270 then cw else ch;
+        let w_px = (pw * s).ceil() as| u32;
+        let h_px = (ph * s).ceil() as| u32;
+        return (if w_px == 0 then 1 else w_px, if h_px == 0 then 1 else h_px);
+    }
+
+    pub fn page_to_pixel_transform(&self, scale: f32, tile_x_px: i32, tile_y_px: i32) -> Affine2D {
+        let s = if scale > 0.01 then scale else 1.0;
+        let x0 = self.crop_box.min_x;
+        let y0 = self.crop_box.min_y;
+        let x1 = self.crop_box.max_x;
+        let y1 = self.crop_box.max_y;
+        let rot = ((self.rotation % 360) + 360) % 360;
+
+        // PDF page space is bottom-up (+Y up); pixel space is top-down (+Y down).
+        let mut base = Affine2D.{ a: s, b: 0.0, c: 0.0, d: -s, e: -x0 * s, f: y1 * s };
+        if rot == 90 {
+            base = Affine2D.{ a: 0.0, b: s, c: s, d: 0.0, e: -y0 * s, f: -x0 * s };
+        } else if rot == 180 {
+            base = Affine2D.{ a: -s, b: 0.0, c: 0.0, d: s, e: x1 * s, f: -y0 * s };
+        } else if rot == 270 {
+            base = Affine2D.{ a: 0.0, b: -s, c: -s, d: 0.0, e: y1 * s, f: x1 * s };
+        }
+
+        return Affine2D.{
+            a: base.a,
+            b: base.b,
+            c: base.c,
+            d: base.d,
+            e: base.e - (tile_x_px as~ f32),
+            f: base.f - (tile_y_px as~ f32),
+        };
+    }
+
+    pub fn encode_binary(&self) -> vec.Vec<u8> {
+        return self.encode_binary_opts(false);
+    }
+
+    /// Encode `CLDL` v1. With `omit_image_pixels`, every image entry keeps its `width`/`height` but is
+    /// written with `byte_len = 0` and no RGBA payload — UI/search callers never read decoded pixels, and
+    /// a single full-page scan would otherwise ship ~25 MB to the main thread per page.
+    pub fn encode_binary_opts(&self, omit_image_pixels: bool) -> vec.Vec<u8> {
+        let mut img_bytes: usize = 0;
+        for im in &self.images {
+            img_bytes = img_bytes + 12 + (if omit_image_pixels then 0 else im.rgba.len());
+        }
+        let mut text_bytes: usize = 0;
+        for tr in &self.text_runs {
+            text_bytes = text_bytes + 64 + tr.text.as_bytes().len() + tr.font_name.as_bytes().len();
+        }
+        let cap = 72
+            + self.items.len() * 100
+            + self.path_cmds.len() * 28
+            + self.dash_values.len() * 4
+            + img_bytes
+            + text_bytes
+            + self.glyphs.len() * 20;
+        // Exact size: every record goes straight into its slot, 16 bytes per store, with no per-word
+        // `extend_from_slice` (capacity check + copy call per 4 bytes).
+        let mut out = vec.Vec::<u8>.filled(cap, 0);
+        let mut o: usize = 0;
+        {
+            let buf = out.as_mut_slice();
+            let mb = self.media_box;
+            let cb = self.crop_box;
+            let hdr: [u32; 18] = [
+                0x4C444C43, // "CLDL"
+                1,
+                self.page_index,
+                self.rotation as% u32,
+                mem.f32_bits(mb.min_x), mem.f32_bits(mb.min_y), mem.f32_bits(mb.max_x), mem.f32_bits(mb.max_y),
+                mem.f32_bits(cb.min_x), mem.f32_bits(cb.min_y), mem.f32_bits(cb.max_x), mem.f32_bits(cb.max_y),
+                self.items.len() as% u32,
+                self.path_cmds.len() as% u32,
+                self.dash_values.len() as% u32,
+                self.images.len() as% u32,
+                self.text_runs.len() as% u32,
+                self.glyphs.len() as% u32,
+            ];
+            o = put_words_le(buf, o, &hdr);
+
+            // 1. Items (100 bytes each)
+            for it in &self.items {
+                let t = it.transform;
+                let b = it.bbox;
+                let ws: [u32; 25] = [
+                    it.id,
+                    draw_op_kind_u32(it.kind),
+                    it.color.pack_u32(),
+                    fill_rule_u32(it.fill_rule),
+                    line_cap_u32(it.stroke.cap),
+                    line_join_u32(it.stroke.join),
+                    mem.f32_bits(it.stroke.width),
+                    mem.f32_bits(it.stroke.miter_limit),
+                    it.stroke.dash_start,
+                    it.stroke.dash_len,
+                    mem.f32_bits(it.stroke.dash_phase),
+                    it.path_start,
+                    it.path_len,
+                    it.image_idx,
+                    it.text_idx,
+                    mem.f32_bits(t.a), mem.f32_bits(t.b), mem.f32_bits(t.c), mem.f32_bits(t.d), mem.f32_bits(t.e), mem.f32_bits(t.f),
+                    mem.f32_bits(b.min_x), mem.f32_bits(b.min_y), mem.f32_bits(b.max_x), mem.f32_bits(b.max_y),
+                ];
+                o = put_words_le(buf, o, &ws);
+            }
+
+            // 2. Path commands (28 bytes each)
+            for cmd in &self.path_cmds {
+                let ws: [u32; 7] = [
+                    path_verb_u32(cmd.verb),
+                    mem.f32_bits(cmd.x1), mem.f32_bits(cmd.y1),
+                    mem.f32_bits(cmd.x2), mem.f32_bits(cmd.y2),
+                    mem.f32_bits(cmd.x3), mem.f32_bits(cmd.y3),
+                ];
+                o = put_words_le(buf, o, &ws);
+            }
+
+            // 3. Dash values
+            for dv in &self.dash_values {
+                let ws: [u32; 1] = [mem.f32_bits(*dv)];
+                o = put_words_le(buf, o, &ws);
+            }
+
+            // 4. Images
+            for im in &self.images {
+                if omit_image_pixels {
+                    let ws: [u32; 3] = [im.width, im.height, 0];
+                    o = put_words_le(buf, o, &ws);
+                } else {
+                    let px = im.rgba.as_slice();
+                    let ws: [u32; 3] = [im.width, im.height, px.len() as% u32];
+                    o = put_words_le(buf, o, &ws);
+                    buf[o..(o + px.len())].copy_from(px);
+                    o = o + px.len();
+                }
+            }
+
+            // 5. Text runs
+            for tr in &self.text_runs {
+                let m = tr.ctm;
+                let b = tr.bbox;
+                let tb = tr.text.as_bytes();
+                let fb = tr.font_name.as_bytes();
+                let ws: [u32; 15] = [
+                    tr.font_idx,
+                    mem.f32_bits(tr.font_size),
+                    mem.f32_bits(m.a), mem.f32_bits(m.b), mem.f32_bits(m.c), mem.f32_bits(m.d), mem.f32_bits(m.e), mem.f32_bits(m.f),
+                    mem.f32_bits(b.min_x), mem.f32_bits(b.min_y), mem.f32_bits(b.max_x), mem.f32_bits(b.max_y),
+                    tr.glyph_start,
+                    tr.glyph_len,
+                    tb.len() as% u32,
+                ];
+                o = put_words_le(buf, o, &ws);
+                buf[o..(o + tb.len())].copy_from(tb);
+                o = o + tb.len();
+                let fl: [u32; 1] = [fb.len() as% u32];
+                o = put_words_le(buf, o, &fl);
+                buf[o..(o + fb.len())].copy_from(fb);
+                o = o + fb.len();
+            }
+
+            // 6. Glyphs (20 bytes each)
+            for g in &self.glyphs {
+                let ws: [u32; 5] = [g.gid as u32, g.codepoint, mem.f32_bits(g.x), mem.f32_bits(g.y), mem.f32_bits(g.advance)];
+                o = put_words_le(buf, o, &ws);
+            }
+        }
+        out.truncate(o);
+        return out;
+    }
+
+    /// The per-word `push_*_le` encoder that `encode_binary_opts` replaced (test oracle).
+    pub fn encode_binary_opts_ref(&self, omit_image_pixels: bool) -> vec.Vec<u8> {
+        let mut img_bytes: usize = 0;
+        for im in &self.images {
+            img_bytes = img_bytes + 12 + (if omit_image_pixels then 0 else im.rgba.len());
+        }
+        let mut text_bytes: usize = 0;
+        for tr in &self.text_runs {
+            text_bytes = text_bytes + 72 + tr.text.as_bytes().len() + tr.font_name.as_bytes().len();
+        }
+        let cap = 72
+            + self.items.len() * 100
+            + self.path_cmds.len() * 28
+            + self.dash_values.len() * 4
+            + img_bytes
+            + text_bytes
+            + self.glyphs.len() * 20;
+        let mut out = vec.Vec::<u8>.with_capacity(cap);
+        // Header (72 bytes)
+        push_u32_le(&mut out, 0x4C444C43); // "CLDL"
+        push_u32_le(&mut out, 1);
+        push_u32_le(&mut out, self.page_index);
+        push_i32_le(&mut out, self.rotation);
+        push_bbox_le(&mut out, self.media_box);
+        push_bbox_le(&mut out, self.crop_box);
+        push_u32_le(&mut out, self.items.len() as% u32);
+        push_u32_le(&mut out, self.path_cmds.len() as% u32);
+        push_u32_le(&mut out, self.dash_values.len() as% u32);
+        push_u32_le(&mut out, self.images.len() as% u32);
+        push_u32_le(&mut out, self.text_runs.len() as% u32);
+        push_u32_le(&mut out, self.glyphs.len() as% u32);
+
+        // 1. Items (100 bytes each)
+        for it in &self.items {
+            push_u32_le(&mut out, it.id);
+            push_u32_le(&mut out, draw_op_kind_u32(it.kind));
+            push_u32_le(&mut out, it.color.pack_u32());
+            push_u32_le(&mut out, fill_rule_u32(it.fill_rule));
+            push_u32_le(&mut out, line_cap_u32(it.stroke.cap));
+            push_u32_le(&mut out, line_join_u32(it.stroke.join));
+            push_f32_le(&mut out, it.stroke.width);
+            push_f32_le(&mut out, it.stroke.miter_limit);
+            push_u32_le(&mut out, it.stroke.dash_start);
+            push_u32_le(&mut out, it.stroke.dash_len);
+            push_f32_le(&mut out, it.stroke.dash_phase);
+            push_u32_le(&mut out, it.path_start);
+            push_u32_le(&mut out, it.path_len);
+            push_u32_le(&mut out, it.image_idx);
+            push_u32_le(&mut out, it.text_idx);
+            push_affine_le(&mut out, it.transform);
+            push_bbox_le(&mut out, it.bbox);
+        }
+
+        // 2. Path commands (28 bytes each)
+        for cmd in &self.path_cmds {
+            push_u32_le(&mut out, path_verb_u32(cmd.verb));
+            push_f32_le(&mut out, cmd.x1);
+            push_f32_le(&mut out, cmd.y1);
+            push_f32_le(&mut out, cmd.x2);
+            push_f32_le(&mut out, cmd.y2);
+            push_f32_le(&mut out, cmd.x3);
+            push_f32_le(&mut out, cmd.y3);
+        }
+
+        // 3. Dash values
+        for dv in &self.dash_values {
+            push_f32_le(&mut out, *dv);
+        }
+
+        // 4. Images
+        for im in &self.images {
+            push_u32_le(&mut out, im.width);
+            push_u32_le(&mut out, im.height);
+            if omit_image_pixels {
+                push_u32_le(&mut out, 0);
+            } else {
+                push_u32_le(&mut out, im.rgba.len() as% u32);
+                out.extend_from_slice(im.rgba.as_slice());
+            }
+        }
+
+        // 5. Text runs
+        for tr in &self.text_runs {
+            push_u32_le(&mut out, tr.font_idx);
+            push_f32_le(&mut out, tr.font_size);
+            push_affine_le(&mut out, tr.ctm);
+            push_bbox_le(&mut out, tr.bbox);
+            push_u32_le(&mut out, tr.glyph_start);
+            push_u32_le(&mut out, tr.glyph_len);
+            let tb = tr.text.as_bytes();
+            push_u32_le(&mut out, tb.len() as% u32);
+            out.extend_from_slice(tb);
+            let fb = tr.font_name.as_bytes();
+            push_u32_le(&mut out, fb.len() as% u32);
+            out.extend_from_slice(fb);
+        }
+
+        // 6. Glyphs (20 bytes each)
+        for g in &self.glyphs {
+            push_u32_le(&mut out, g.gid as u32);
+            push_u32_le(&mut out, g.codepoint);
+            push_f32_le(&mut out, g.x);
+            push_f32_le(&mut out, g.y);
+            push_f32_le(&mut out, g.advance);
+        }
+
+        return out;
+    }
+
+    pub fn hit_test(&self, x_pt: f32, y_pt: f32) -> vec.Vec<HitResult> {
+        let mut hits = vec.Vec::<HitResult>.new();
+        let mut idx = self.items.len();
+        while idx > 0 {
+            idx = idx - 1;
+            let it = self.items[idx];
+            let paintable = match it.kind {
+                DrawOpKind.PushClip => false,
+                DrawOpKind.PopClip => false,
+                DrawOpKind.DrawShading => false,
+                DrawOpKind.PushGroup => false,
+                DrawOpKind.PopGroup => false,
+                DrawOpKind.PushSMask => false,
+                DrawOpKind.EndSMaskContent => false,
+                DrawOpKind.PopSMask => false,
+                _ => true,
+            };
+            if !paintable {
+                continue;
+            }
+            let tol = match it.kind {
+                DrawOpKind.StrokePath => (it.stroke.width * 0.5).max(2.0),
+                _ => 0.0,
+            };
+            if x_pt < it.bbox.min_x - tol
+                || x_pt > it.bbox.max_x + tol
+                || y_pt < it.bbox.min_y - tol
+                || y_pt > it.bbox.max_y + tol {
+                continue;
+            }
+
+            let matched = match it.kind {
+                DrawOpKind.FillPath => hit_test_fill_path(
+                    self.path_cmds.as_slice(),
+                    it.path_start as usize,
+                    it.path_len as usize,
+                    it.fill_rule,
+                    x_pt,
+                    y_pt,
+                ),
+                DrawOpKind.StrokePath => hit_test_stroke_path(
+                    self.path_cmds.as_slice(),
+                    it.path_start as usize,
+                    it.path_len as usize,
+                    tol,
+                    x_pt,
+                    y_pt,
+                ),
+                DrawOpKind.DrawImage => hit_test_unit_square(it.transform, x_pt, y_pt),
+                DrawOpKind.DrawTextRun => it.bbox.contains(x_pt, y_pt),
+                _ => false,
+            };
+            if matched {
+                hits.push(HitResult.{
+                    item_id: it.id,
+                    kind: it.kind,
+                    text_idx: it.text_idx,
+                    bbox: it.bbox,
+                });
+            }
+        }
+        return hits;
+    }
+}
+
+pub fn encode_hit_results_binary(hits: &[HitResult]) -> vec.Vec<u8> {
+    let mut out = vec.Vec::<u8>.with_capacity(12 + hits.len() * 28);
+    push_u32_le(&mut out, 0x54484C43); // "CLHT"
+    push_u32_le(&mut out, 1);
+    push_u32_le(&mut out, hits.len() as% u32);
+    for h in hits {
+        push_u32_le(&mut out, h.item_id);
+        push_u32_le(&mut out, draw_op_kind_u32(h.kind));
+        push_u32_le(&mut out, h.text_idx);
+        push_bbox_le(&mut out, h.bbox);
+    }
+    return out;
+}
+
+// ---- Geometry flattening & hit-testing helpers ----
+
+struct PolySeg {
+    x0: f32,
+    y0: f32,
+    x1: f32,
+    y1: f32,
+}
+
+impl Copy for PolySeg {}
+
+rec fn flatten_quad_segs(
+    x0: f32,
+    y0: f32,
+    x1: f32,
+    y1: f32,
+    x2: f32,
+    y2: f32,
+    out: &mut vec.Vec<PolySeg>,
+    depth: u32,
+) {
+    let mx = (x0 + x2) * 0.5;
+    let my = (y0 + y2) * 0.5;
+    let dist = (x1 - mx).abs() + (y1 - my).abs();
+    if depth >= 6 || dist <= 0.35 {
+        out.push(PolySeg.{ x0: x0, y0: y0, x1: x2, y1: y2 });
+        return;
+    }
+    let ax = (x0 + x1) * 0.5;
+    let ay = (y0 + y1) * 0.5;
+    let bx = (x1 + x2) * 0.5;
+    let by = (y1 + y2) * 0.5;
+    let cx = (ax + bx) * 0.5;
+    let cy = (ay + by) * 0.5;
+    flatten_quad_segs(x0, y0, ax, ay, cx, cy, out, depth + 1);
+    flatten_quad_segs(cx, cy, bx, by, x2, y2, out, depth + 1);
+}
+
+rec fn flatten_cubic_segs(
+    x0: f32,
+    y0: f32,
+    x1: f32,
+    y1: f32,
+    x2: f32,
+    y2: f32,
+    x3: f32,
+    y3: f32,
+    out: &mut vec.Vec<PolySeg>,
+    depth: u32,
+) {
+    let d1 = (x1 - (x0 * 0.6666667 + x3 * 0.3333333)).abs()
+        + (y1 - (y0 * 0.6666667 + y3 * 0.3333333)).abs();
+    let d2 = (x2 - (x0 * 0.3333333 + x3 * 0.6666667)).abs()
+        + (y2 - (y0 * 0.3333333 + y3 * 0.6666667)).abs();
+    if depth >= 6 || d1.max(d2) <= 0.35 {
+        out.push(PolySeg.{ x0: x0, y0: y0, x1: x3, y1: y3 });
+        return;
+    }
+    let x01 = (x0 + x1) * 0.5;
+    let y01 = (y0 + y1) * 0.5;
+    let x12 = (x1 + x2) * 0.5;
+    let y12 = (y1 + y2) * 0.5;
+    let x23 = (x2 + x3) * 0.5;
+    let y23 = (y2 + y3) * 0.5;
+    let x012 = (x01 + x12) * 0.5;
+    let y012 = (y01 + y12) * 0.5;
+    let x123 = (x12 + x23) * 0.5;
+    let y123 = (y12 + y23) * 0.5;
+    let x0123 = (x012 + x123) * 0.5;
+    let y0123 = (y012 + y123) * 0.5;
+    flatten_cubic_segs(x0, y0, x01, y01, x012, y012, x0123, y0123, out, depth + 1);
+    flatten_cubic_segs(x0123, y0123, x123, y123, x23, y23, x3, y3, out, depth + 1);
+}
+
+fn flatten_path_cmds(cmds: &[PathCmd], start: usize, len: usize, close_subpaths: bool) -> vec.Vec<PolySeg> {
+    let mut segs = vec.Vec::<PolySeg>.new();
+    let end = start + len;
+    if start >= cmds.len() || end > cmds.len() {
+        return segs;
+    }
+    let mut sx: f32 = 0.0;
+    let mut sy: f32 = 0.0;
+    let mut cx: f32 = 0.0;
+    let mut cy: f32 = 0.0;
+    let mut has_cur = false;
+    let mut sub_closed = true;
+
+    for i in start..end {
+        let cmd = cmds[i];
+        match cmd.verb {
+            PathVerb.MoveTo => {
+                if close_subpaths && has_cur && !sub_closed {
+                    segs.push(PolySeg.{ x0: cx, y0: cy, x1: sx, y1: sy });
+                }
+                sx = cmd.x1;
+                sy = cmd.y1;
+                cx = cmd.x1;
+                cy = cmd.y1;
+                has_cur = true;
+                sub_closed = false;
+            }
+            PathVerb.LineTo => {
+                if has_cur {
+                    segs.push(PolySeg.{ x0: cx, y0: cy, x1: cmd.x1, y1: cmd.y1 });
+                    cx = cmd.x1;
+                    cy = cmd.y1;
+                    sub_closed = false;
+                }
+            }
+            PathVerb.QuadTo => {
+                if has_cur {
+                    flatten_quad_segs(cx, cy, cmd.x1, cmd.y1, cmd.x2, cmd.y2, &mut segs, 0);
+                    cx = cmd.x2;
+                    cy = cmd.y2;
+                    sub_closed = false;
+                }
+            }
+            PathVerb.CubicTo => {
+                if has_cur {
+                    flatten_cubic_segs(cx, cy, cmd.x1, cmd.y1, cmd.x2, cmd.y2, cmd.x3, cmd.y3, &mut segs, 0);
+                    cx = cmd.x3;
+                    cy = cmd.y3;
+                    sub_closed = false;
+                }
+            }
+            PathVerb.Close => {
+                if has_cur {
+                    segs.push(PolySeg.{ x0: cx, y0: cy, x1: sx, y1: sy });
+                    cx = sx;
+                    cy = sy;
+                    sub_closed = true;
+                }
+            }
+        }
+    }
+    if close_subpaths && has_cur && !sub_closed {
+        segs.push(PolySeg.{ x0: cx, y0: cy, x1: sx, y1: sy });
+    }
+    return segs;
+}
+
+fn hit_test_fill_path(
+    cmds: &[PathCmd],
+    start: usize,
+    len: usize,
+    rule: FillRule,
+    px: f32,
+    py: f32,
+) -> bool {
+    let segs = flatten_path_cmds(cmds, start, len, true);
+    let mut winding: i32 = 0;
+    let mut crossings: i32 = 0;
+    for s in &segs {
+        let cond_up = s.y0 <= py && s.y1 > py;
+        let cond_dn = s.y1 <= py && s.y0 > py;
+        if cond_up || cond_dn {
+            let t = (py - s.y0) / (s.y1 - s.y0);
+            let x_int = s.x0 + t * (s.x1 - s.x0);
+            if x_int > px {
+                crossings = crossings + 1;
+                if cond_up {
+                    winding = winding + 1;
+                } else {
+                    winding = winding - 1;
+                }
+            }
+        }
+    }
+    return match rule {
+        FillRule.NonZero => winding != 0,
+        FillRule.EvenOdd => (crossings & 1) != 0,
+    };
+}
+
+fn point_to_seg_dist_sq(px: f32, py: f32, s: PolySeg) -> f32 {
+    let dx = s.x1 - s.x0;
+    let dy = s.y1 - s.y0;
+    let len_sq = dx * dx + dy * dy;
+    let mut t: f32 = 0.0;
+    if len_sq > 1.0e-12 {
+        t = (((px - s.x0) * dx + (py - s.y0) * dy) / len_sq).clamp(0.0, 1.0);
+    }
+    let qx = s.x0 + t * dx - px;
+    let qy = s.y0 + t * dy - py;
+    return qx * qx + qy * qy;
+}
+
+fn hit_test_stroke_path(
+    cmds: &[PathCmd],
+    start: usize,
+    len: usize,
+    tol: f32,
+    px: f32,
+    py: f32,
+) -> bool {
+    let segs = flatten_path_cmds(cmds, start, len, false);
+    let tol_sq = tol * tol;
+    for s in &segs {
+        if point_to_seg_dist_sq(px, py, *s) <= tol_sq {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn hit_test_unit_square(m: Affine2D, px: f32, py: f32) -> bool {
+    let Option.Some(inv) = m.invert() else {
+        return false;
+    };
+    let (u, v) = inv.apply(px, py);
+    return u >= 0.0 && u <= 1.0 && v >= 0.0 && v <= 1.0;
+}
+
+// ---- Little-endian binary serialization helpers ----
+
+pub fn read_u32_le(b: &[u8], off: usize) -> u32 {
+    return (b[off] as u32)
+        | ((b[off + 1] as u32) << 8)
+        | ((b[off + 2] as u32) << 16)
+        | ((b[off + 3] as u32) << 24);
+}
+
+pub fn push_u32_le(out: &mut vec.Vec<u8>, v: u32) {
+    out.extend_from_slice(&[(v & 0xFF) as% u8, ((v >> 8) & 0xFF) as% u8, ((v >> 16) & 0xFF) as% u8, ((v >> 24) & 0xFF) as% u8]);
+}
+
+pub fn push_i32_le(out: &mut vec.Vec<u8>, v: i32) {
+    push_u32_le(out, v as% u32);
+}
+
+pub fn push_f32_le(out: &mut vec.Vec<u8>, v: f32) {
+    push_u32_le(out, mem.f32_bits(v));
+}
+
+/// Writes `ws` little-endian at `dst[o..o + 4 * ws.len()]` (16 bytes per vector store) and returns the end offset.
+pub fn put_words_le(dst: &mut [u8], o: usize, ws: &[u32]) -> usize {
+    let n = ws.len();
+    let d = &mut dst[o..(o + n * 4)];
+    let mut k: usize = 0;
+    while k + 4 <= n {
+        u32x4.load(ws, k).bitcast::<u8x16>().store(d, k * 4);
+        k = k + 4;
+    }
+    while k < n {
+        let v = ws[k];
+        let b = k * 4;
+        let e = &mut d[b..(b + 4)];
+        e[0] = (v & 0xFF) as% u8;
+        e[1] = ((v >> 8) & 0xFF) as% u8;
+        e[2] = ((v >> 16) & 0xFF) as% u8;
+        e[3] = ((v >> 24) & 0xFF) as% u8;
+        k = k + 1;
+    }
+    return o + n * 4;
+}
+
+fn push_bbox_le(out: &mut vec.Vec<u8>, b: BBoxF) {
+    push_f32_le(out, b.min_x);
+    push_f32_le(out, b.min_y);
+    push_f32_le(out, b.max_x);
+    push_f32_le(out, b.max_y);
+}
+
+fn push_affine_le(out: &mut vec.Vec<u8>, m: Affine2D) {
+    push_f32_le(out, m.a);
+    push_f32_le(out, m.b);
+    push_f32_le(out, m.c);
+    push_f32_le(out, m.d);
+    push_f32_le(out, m.e);
+    push_f32_le(out, m.f);
+}
+
+pub fn draw_op_kind_u32(k: DrawOpKind) -> u32 {
+    return match k {
+        DrawOpKind.FillPath => 0,
+        DrawOpKind.StrokePath => 1,
+        DrawOpKind.PushClip => 2,
+        DrawOpKind.PopClip => 3,
+        DrawOpKind.DrawImage => 4,
+        DrawOpKind.DrawTextRun => 5,
+        DrawOpKind.DrawShading => 6,
+        DrawOpKind.PushGroup => 7,
+        DrawOpKind.PopGroup => 8,
+        DrawOpKind.PushSMask => 9,
+        DrawOpKind.EndSMaskContent => 10,
+        DrawOpKind.PopSMask => 11,
+    };
+}
+
+fn fill_rule_u32(r: FillRule) -> u32 {
+    return match r {
+        FillRule.NonZero => 0,
+        FillRule.EvenOdd => 1,
+    };
+}
+
+fn line_cap_u32(c: LineCap) -> u32 {
+    return match c {
+        LineCap.Butt => 0,
+        LineCap.Round => 1,
+        LineCap.Square => 2,
+    };
+}
+
+fn line_join_u32(j: LineJoin) -> u32 {
+    return match j {
+        LineJoin.Miter => 0,
+        LineJoin.Round => 1,
+        LineJoin.Bevel => 2,
+    };
+}
+
+fn path_verb_u32(v: PathVerb) -> u32 {
+    return match v {
+        PathVerb.MoveTo => 0,
+        PathVerb.LineTo => 1,
+        PathVerb.QuadTo => 2,
+        PathVerb.CubicTo => 3,
+        PathVerb.Close => 4,
+    };
+}
+
+test fn page_to_pixel_transform_rotations_preserve_orientation() {
+    let crop = BBoxF.from_rect(10.0, 20.0, 610.0, 820.0);
+    // 1) All rotations preserve orientation relative to down-Y pixels (det < 0)
+    let rots: [i32; 4] = [0i32, 90i32, 180i32, 270i32];
+    for r in &rots {
+        let list = DisplayList.new(0, crop, crop, *r);
+        let m = list.page_to_pixel_transform(1.0, 0, 0);
+        let det = m.a * m.d - m.b * m.c;
+        debug.assert(det < 0.0, "rotation matrix must preserve orientation (det < 0)");
+    }
+
+    // 2) rot == 90 CW: PDF top-left (10, 820) -> pixel top-right (800, 0); bottom-left (10, 20) -> (0, 0)
+    let dl90 = DisplayList.new(0, crop, crop, 90);
+    let m90 = dl90.page_to_pixel_transform(1.0, 0, 0);
+    let tl90 = m90.apply(10.0, 820.0);
+    let bl90 = m90.apply(10.0, 20.0);
+    debug.assert(tl90.0 == 800.0 && tl90.1 == 0.0, "rot 90 top-left maps to (H, 0)");
+    debug.assert(bl90.0 == 0.0 && bl90.1 == 0.0, "rot 90 bottom-left maps to (0, 0)");
+
+    // 3) rot == 270 CCW: PDF top-left (10, 820) -> pixel bottom-left (0, 600); top-right (610, 820) -> (0, 0)
+    let dl270 = DisplayList.new(0, crop, crop, 270);
+    let m270 = dl270.page_to_pixel_transform(1.0, 0, 0);
+    let tl270 = m270.apply(10.0, 820.0);
+    let tr270 = m270.apply(610.0, 820.0);
+    debug.assert(tl270.0 == 0.0 && tl270.1 == 600.0, "rot 270 top-left maps to (0, W)");
+    debug.assert(tr270.0 == 0.0 && tr270.1 == 0.0, "rot 270 top-right maps to (0, 0)");
+}

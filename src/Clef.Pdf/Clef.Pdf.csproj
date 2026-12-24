@@ -1,0 +1,99 @@
+<Project Sdk="Microsoft.NET.Sdk">
+    <PropertyGroup>
+        <TargetFrameworks>netstandard2.0;net8.0;net10.0</TargetFrameworks>
+        <RootNamespace>Clef.Pdf</RootNamespace>
+        <LangVersion>12</LangVersion>
+        <Nullable>enable</Nullable>
+        <ImplicitUsings>disable</ImplicitUsings>
+        <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+        <GenerateDocumentationFile>true</GenerateDocumentationFile>
+        <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+        <AnalysisLevel>8.0</AnalysisLevel>
+        <CheckEolTargetFramework>false</CheckEolTargetFramework>
+        <!-- Turns on the analyzers for trimming, single files and AOT. -->
+        <IsAotCompatible Condition="'$(TargetFramework)' != 'netstandard2.0'">true</IsAotCompatible>
+    </PropertyGroup>
+
+    <PropertyGroup>
+        <PackageId>Clef.Pdf</PackageId>
+        <Version>0.1.55</Version>
+        <Authors>Clef PDF contributors</Authors>
+        <PackageLicenseExpression>MIT</PackageLicenseExpression>
+        <Description>Writes PDF files: pages, text, shapes, pictures and fonts, fast and almost without managed memory. The writer is native code; there is no layout engine.</Description>
+        <PackageTags>pdf writer text fonts native aot</PackageTags>
+        <PackageReadmeFile>README.md</PackageReadmeFile>
+        <RepositoryUrl>https://github.com/clefpdf/clef-pdf</RepositoryUrl>
+        <PackageProjectUrl>https://github.com/clefpdf/clef-pdf</PackageProjectUrl>
+        <Copyright>Copyright (c) 2026 The Clef PDF contributors. See THIRD_PARTY_NOTICES.md.</Copyright>
+        <IncludeSymbols>true</IncludeSymbols>
+        <SymbolPackageFormat>snupkg</SymbolPackageFormat>
+    </PropertyGroup>
+
+    <!-- PathMap: no paths of the computer that builds in the assembly and its symbols. -->
+    <PropertyGroup>
+        <ClefRepository>$([MSBuild]::GetDirectoryNameOfFileAbove('$(MSBuildThisFileDirectory)', 'native/include/clef_writer.h'))</ClefRepository>
+        <PathMap Condition="'$(Configuration)' == 'Release'">$([System.IO.Path]::GetFullPath('$(MSBuildThisFileDirectory)..'))=/_,$(ClefRepository)=/_</PathMap>
+        <!-- In a git repository with a remote, the SDK would write the path of the repository into the symbols. -->
+        <EnableSourceLink>false</EnableSourceLink>
+        <!-- Can be set to try another build of the native library. -->
+        <ClefNativeDirectory Condition="'$(ClefNativeDirectory)' == ''">$(ClefRepository)/native/bin</ClefNativeDirectory>
+        <ClefTargetRuntime Condition="'$(ClefTargetRuntime)' == ''">$(NETCoreSdkRuntimeIdentifier)</ClefTargetRuntime>
+        <ClefPackageRuntimes Condition="'$(ClefPackageRuntimes)' == ''">linux-x64;linux-musl-x64</ClefPackageRuntimes>
+    </PropertyGroup>
+
+    <ItemGroup Condition="'$(TargetFramework)' == 'netstandard2.0'">
+        <PackageReference Include="System.Memory" Version="4.5.5" />
+        <PackageReference Include="System.Numerics.Vectors" Version="4.5.0" />
+    </ItemGroup>
+
+    <!-- One list of imports: netstandard2.0 has no LibraryImport, so there it becomes DllImport. -->
+    <ItemGroup Condition="'$(TargetFramework)' == 'netstandard2.0'">
+        <Compile Remove="Native/NativeMethods.Imports.cs" />
+        <Compile Include="$(IntermediateOutputPath)NativeMethods.DllImports.cs" />
+    </ItemGroup>
+    <Target Name="WriteDllImports" BeforeTargets="CoreCompile" Condition="'$(TargetFramework)' == 'netstandard2.0'"
+            Inputs="Native/NativeMethods.Imports.cs;$(MSBuildProjectFullPath)" Outputs="$(IntermediateOutputPath)NativeMethods.DllImports.cs">
+        <PropertyGroup>
+            <ClefImports>$([System.IO.File]::ReadAllText('$(MSBuildProjectDirectory)/Native/NativeMethods.Imports.cs'))</ClefImports>
+            <ClefImports>$(ClefImports.Replace('[LibraryImport(Library)]', '[DllImport(Library, ExactSpelling = true)]').Replace('static partial', 'static extern'))</ClefImports>
+        </PropertyGroup>
+        <WriteLinesToFile File="$(IntermediateOutputPath)NativeMethods.DllImports.cs" Lines="$([MSBuild]::Escape($(ClefImports)))" Overwrite="true" />
+        <Error Condition="$(ClefImports.Contains('[LibraryImport'))" Text="WriteDllImports left an untransformed [LibraryImport] attribute in NativeMethods.Imports.cs." />
+    </Target>
+
+    <!--
+        For projects that reference this one: the library for the computer that builds, or for ClefTargetRuntime. Without Pack="false", which would
+        keep the same file out of the package below too.
+    -->
+    <PropertyGroup>
+        <ClefTargetLibraryFile>libclef_writer.so</ClefTargetLibraryFile>
+        <ClefTargetLibraryFile Condition="$(ClefTargetRuntime.StartsWith('osx-'))">libclef_writer.dylib</ClefTargetLibraryFile>
+        <ClefTargetLibraryFile Condition="$(ClefTargetRuntime.StartsWith('win-'))">clef_writer.dll</ClefTargetLibraryFile>
+    </PropertyGroup>
+    <ItemGroup Condition="Exists('$(ClefNativeDirectory)/$(ClefTargetRuntime)/$(ClefTargetLibraryFile)')">
+        <None Include="$(ClefNativeDirectory)/$(ClefTargetRuntime)/$(ClefTargetLibraryFile)" Link="$(ClefTargetLibraryFile)" CopyToOutputDirectory="PreserveNewest" Visible="false" />
+    </ItemGroup>
+
+    <!-- The package: every platform, and the licences of what is inside. -->
+    <ItemGroup>
+        <ClefRuntime Include="$(ClefPackageRuntimes)" />
+        <ClefRuntime Update="@(ClefRuntime)" Runtime="%(Identity)" File="libclef_writer.so" />
+        <ClefRuntime Update="osx-arm64" File="libclef_writer.dylib" />
+        <ClefRuntime Update="win-x64" File="clef_writer.dll" />
+        <None Include="@(ClefRuntime->'$(ClefNativeDirectory)/%(Identity)/%(File)')" Pack="true" PackagePath="runtimes/%(Runtime)/native/" Visible="false" />
+        <None Include="README.md" Pack="true" PackagePath="/" />
+        <None Include="$(ClefRepository)/LICENSE" Pack="true" PackagePath="/" Visible="false" />
+        <None Include="$(ClefRepository)/THIRD_PARTY_NOTICES.md" Pack="true" PackagePath="/" Visible="false" />
+        <None Include="$(ClefRepository)/native/licenses/*.txt" Exclude="$(ClefRepository)/native/licenses/mingw-w64-COPYING.txt" Pack="true" PackagePath="licenses/" Visible="false" />
+        <None Condition="$(ClefPackageRuntimes.Contains('win-'))" Include="$(ClefRepository)/native/licenses/mingw-w64-COPYING.txt" Pack="true" PackagePath="licenses/" Visible="false" />
+        <None Include="build/Clef.Pdf.targets" Pack="true" PackagePath="build/;buildTransitive/" />
+    </ItemGroup>
+    <Target Name="CheckNativeLibraries" BeforeTargets="GenerateNuspec">
+        <Error Condition="!Exists('$(ClefNativeDirectory)/%(ClefRuntime.Identity)/%(ClefRuntime.File)')"
+               Text="The package needs $(ClefNativeDirectory)/%(ClefRuntime.Identity)/%(ClefRuntime.File). Run scripts/native/build.sh first." />
+    </Target>
+
+    <ItemGroup>
+        <InternalsVisibleTo Include="Clef.Pdf.Tests" />
+    </ItemGroup>
+</Project>

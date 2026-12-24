@@ -1,0 +1,522 @@
+// PDF 1.7 COS direct and indirect object parser.
+
+import chars;
+import cos.lexer;
+import cos.types;
+import error;
+import std.debug;
+import std.idx;
+import std.mem;
+import std.vec;
+
+const MAX_PARSE_DEPTH: u32 = 128;
+
+// After an integer token: reads ` gen R` and returns the generation, or leaves `lex` where it was.
+pub fn try_read_indirect_ref_tail(lex: &mut lexer.Lexer) -> Option<u16> {
+    let saved_pos = lex.pos;
+    lex.skip_ws_and_comments();
+    let src = lex.src();
+    let n = src.len();
+    if lex.pos >= n {
+        lex.pos = saved_pos;
+        return Option.None;
+    }
+    let b0 = src[lex.pos];
+    if b0 < 0x30 || b0 > 0x39 {
+        lex.pos = saved_pos;
+        return Option.None;
+    }
+    let mut gen: u32 = 0;
+    while lex.pos < n {
+        let b = src[lex.pos];
+        if b < 0x30 || b > 0x39 {
+            break;
+        }
+        gen = gen * 10 + ((b - 0x30) as u32);
+        if gen > 65535 {
+            lex.pos = saved_pos;
+            return Option.None;
+        }
+        lex.pos = lex.pos + 1;
+    }
+    if lex.pos < n && !chars.is_ws_or_delim(src[lex.pos]) {
+        lex.pos = saved_pos;
+        return Option.None;
+    }
+    lex.skip_ws_and_comments();
+    let src2 = lex.src();
+    let n2 = src2.len();
+    if lex.pos >= n2 || src2[lex.pos] != 0x52 {
+        lex.pos = saved_pos;
+        return Option.None;
+    }
+    lex.pos = lex.pos + 1;
+    if lex.pos < n2 && !chars.is_ws_or_delim(src2[lex.pos]) {
+        lex.pos = saved_pos;
+        return Option.None;
+    }
+    return Option.Some(gen as% u16);
+}
+
+pub rec fn parse_object_from_token(
+    tok: lexer.Token,
+    lex: &mut lexer.Lexer,
+    store: &mut types.CosStore,
+    depth: u32,
+    allow_refs: bool,
+) -> Result<idx.Id<types.ObjSlot>, error.PdfError> {
+    if depth > MAX_PARSE_DEPTH {
+        return Result.Err(error.PdfError.RecursionLimit);
+    }
+
+    match tok {
+        lexer.Token.Null => {
+            return Result.Ok(store.add_null());
+        }
+        lexer.Token.Bool(b) => {
+            return Result.Ok(store.add_bool(b));
+        }
+        lexer.Token.Real(r) => {
+            return Result.Ok(store.add_real(r));
+        }
+        lexer.Token.Name(s) => {
+            return Result.Ok(store.add_name_string(s));
+        }
+        lexer.Token.Str(b) => {
+            return Result.Ok(store.add_str_vec(b));
+        }
+        lexer.Token.Int(n) => {
+            if allow_refs {
+                match n as? u32 {
+                    Option.Some(obj_num) => {
+                        match try_read_indirect_ref_tail(lex) {
+                            Option.Some(g) => {
+                                return Result.Ok(store.add_ref(types.ObjRef.{ num: obj_num, gen: g }));
+                            }
+                            Option.None => {}
+                        }
+                    }
+                    Option.None => {}
+                }
+            }
+            return Result.Ok(store.add_int(n));
+        }
+        lexer.Token.ArrayStart => {
+            let mut items = vec.Vec::<idx.Id<types.ObjSlot>>.new();
+            loop {
+                lex.skip_ws_and_comments();
+                let src_a = lex.src();
+                if lex.pos >= src_a.len() {
+                    return Result.Err(error.PdfError.UnexpectedEof);
+                }
+                if src_a[lex.pos] == 0x5D {
+                    lex.pos = lex.pos + 1;
+                    return Result.Ok(store.add_array(items));
+                }
+                let etok = lex.next_token()?;
+                let elem = parse_object_from_token(etok, lex, store, depth + 1, allow_refs)?;
+                items.push(elem);
+            }
+        }
+        lexer.Token.DictStart => {
+            let mut entries = vec.Vec::<types.DictEntry>.with_capacity(4);
+            loop {
+                let ktok = lex.next_token()?;
+                match ktok {
+                    lexer.Token.DictEnd => {
+                        return Result.Ok(store.add_dict(entries));
+                    }
+                    lexer.Token.Eof => {
+                        return Result.Err(error.PdfError.UnexpectedEof);
+                    }
+                    lexer.Token.Name(key) => {
+                        let vtok = lex.next_token()?;
+                        let val = parse_object_from_token(vtok, lex, store, depth + 1, allow_refs)?;
+                        entries.push(types.DictEntry.{ key: key, val: val });
+                    }
+                    _ => {
+                        return Result.Err(error.PdfError.InvalidSyntax);
+                    }
+                }
+            }
+        }
+        lexer.Token.Eof => {
+            return Result.Err(error.PdfError.UnexpectedEof);
+        }
+        lexer.Token.ArrayEnd | lexer.Token.DictEnd | lexer.Token.Keyword(_) => {
+            return Result.Err(error.PdfError.InvalidSyntax);
+        }
+    }
+}
+
+pub fn parse_object(
+    lex: &mut lexer.Lexer,
+    store: &mut types.CosStore,
+    depth: u32,
+) -> Result<idx.Id<types.ObjSlot>, error.PdfError> {
+    if depth > MAX_PARSE_DEPTH {
+        return Result.Err(error.PdfError.RecursionLimit);
+    }
+    let tok = lex.next_token()?;
+    return parse_object_from_token(tok, lex, store, depth, true);
+}
+
+fn endobj_follows(src: &[u8], pos: usize) -> bool {
+    let p = lexer.skip_ws_at(src, pos);
+    if p >= src.len() {
+        return true;
+    }
+    let kw = mem.str_bytes("endobj");
+    return p + kw.len() <= src.len() && (&src[p..(p + kw.len())]).eq(kw);
+}
+
+fn scan_for_endstream(src: &[u8], data_start: usize) -> Option<(usize, usize)> {
+    let n = src.len();
+    if data_start + 9 > n {
+        return Option.None;
+    }
+    let marker = mem.str_bytes("endstream");
+    let limit = n - 9;
+    let mut i = data_start;
+    while i <= limit {
+        let rel = (&src[i..(limit + 1)]).find_byte(0x65)?;
+        let cand = i + rel;
+        if src[cand..(cand + 9)].eq(marker) {
+            let before_ok = cand == data_start || chars.is_whitespace(src[cand - 1]);
+            let after_ok = (cand + 9 == n) || chars.is_whitespace(src[cand + 9]) || chars.is_delimiter(src[cand + 9]);
+            // pdfTeX and Quartz write `<data>endstream` with no EOL and an indirect `/Length`. Accept
+            // a glued marker when `endobj` (or EOF) follows it, so the payload does not swallow the
+            // rest of the file.
+            if after_ok && (before_ok || endobj_follows(src, cand + 9)) {
+                let mut d_end = cand;
+                if d_end >= data_start + 2 && src[d_end - 2] == chars.CR && src[d_end - 1] == chars.LF {
+                    d_end = d_end - 2;
+                } else if d_end >= data_start + 1 && (src[d_end - 1] == chars.LF || src[d_end - 1] == chars.CR) {
+                    d_end = d_end - 1;
+                }
+                return Option.Some((d_end, cand + 9));
+            }
+        }
+        i = cand + 1;
+    }
+    return Option.None;
+}
+
+fn expect_keyword(lex: &mut lexer.Lexer, kw: &str, err: error.PdfError) -> Result<(), error.PdfError> {
+    let word = lex.read_word_bytes();
+    if word.len() == 0 {
+        if lex.pos >= lex.src().len() {
+            return Result.Err(error.PdfError.UnexpectedEof);
+        }
+        return Result.Err(err);
+    }
+    if word.eq(mem.str_bytes(kw)) {
+        return Result.Ok(());
+    }
+    return Result.Err(err);
+}
+
+fn parse_indirect_object_impl(
+    src: &[u8],
+    offset: usize,
+    store: &mut types.CosStore,
+    copy_stream_data: bool,
+) -> Result<(types.ObjRef, idx.Id<types.ObjSlot>), error.PdfError> {
+    let mut lex = lexer.at(src, offset);
+
+    let obj_num: u32;
+    match lex.next_token()? {
+        lexer.Token.Int(n) => {
+            obj_num = (n as? u32).ok_or(error.PdfError.InvalidSyntax)?;
+        }
+        lexer.Token.Eof => { return Result.Err(error.PdfError.UnexpectedEof); }
+        _ => { return Result.Err(error.PdfError.InvalidSyntax); }
+    }
+
+    let obj_gen: u16;
+    match lex.next_token()? {
+        lexer.Token.Int(g) => {
+            obj_gen = (g as? u16).ok_or(error.PdfError.InvalidSyntax)?;
+        }
+        lexer.Token.Eof => { return Result.Err(error.PdfError.UnexpectedEof); }
+        _ => { return Result.Err(error.PdfError.InvalidSyntax); }
+    }
+
+    expect_keyword(&mut lex, "obj", error.PdfError.InvalidSyntax)?;
+    let obj_ref = types.ObjRef.{ num: obj_num, gen: obj_gen };
+    let val_id = parse_object(&mut lex, store, 0)?;
+
+    // `endobj` is optional: tolerant readers accept a missing or misspelled one, so only a
+    // following `stream` keyword changes how the object is read.
+    let next_kw = lex.read_word_bytes();
+    if !next_kw.eq(mem.str_bytes("stream")) {
+        return Result.Ok((obj_ref, val_id));
+    }
+
+    // Stream object: verify preceding object is a Dict.
+    if !store.is_dict(val_id) {
+        return Result.Err(error.PdfError.InvalidStream);
+    }
+
+    // PDF 1.7 §7.3.8.1 wants CRLF or LF after `stream`; a bare CR (classic Mac line endings) is
+    // accepted like pdf.js and MuPDF do. Anything else: data starts right after the keyword.
+    let n = src.len();
+    let mut data_start = lex.pos;
+    if lex.pos < n {
+        if src[lex.pos] == chars.LF {
+            data_start = lex.pos + 1;
+        } else if src[lex.pos] == chars.CR {
+            data_start = if lex.pos + 1 < n && src[lex.pos + 1] == chars.LF then lex.pos + 2 else lex.pos + 1;
+        }
+    }
+
+    let mut direct_len: Option<usize> = Option.None;
+    match store.dict_get(val_id, "Length") {
+        Option.Some(len_id) => {
+            match store.get(len_id) {
+                types.CosObj.Int(lv) => {
+                    match (*lv) as? usize {
+                        Option.Some(dl_u) => {
+                            if dl_u <= n - data_start {
+                                direct_len = Option.Some(dl_u);
+                            }
+                        }
+                        Option.None => {}
+                    }
+                }
+                _ => {}
+            }
+        }
+        Option.None => {}
+    }
+
+    // Trust `/Length` only when `endstream` follows it; otherwise (wrong, indirect, or missing
+    // `/Length`) scan for `endstream`. A file truncated inside the payload keeps what is there.
+    let endstream_kw = mem.str_bytes("endstream");
+    let mut data_end: usize = n;
+    let mut after_pos: usize = n;
+    let mut resolved = false;
+    match direct_len {
+        Option.Some(dl) => {
+            let p = lexer.skip_ws_at(src, data_start + dl);
+            if p + endstream_kw.len() <= n && (&src[p..(p + endstream_kw.len())]).eq(endstream_kw) {
+                data_end = data_start + dl;
+                after_pos = p + endstream_kw.len();
+                resolved = true;
+            }
+        }
+        Option.None => {}
+    }
+    if !resolved {
+        match scan_for_endstream(src, data_start) {
+            Option.Some((d_end, a_pos)) => {
+                data_end = d_end;
+                after_pos = a_pos;
+            }
+            Option.None => {
+                match direct_len {
+                    Option.Some(dl) => {
+                        data_end = data_start + dl;
+                        after_pos = data_end;
+                    }
+                    Option.None => {}
+                }
+            }
+        }
+    }
+    lex.pos = after_pos;
+
+    let types.CosObj.Dict(dict_entries) = mem.replace(store.get_mut(val_id), types.CosObj.Null) else {
+        return Result.Err(error.PdfError.InvalidStream);
+    };
+    if copy_stream_data {
+        let data = vec.Vec::<u8>.from_slice(&src[data_start..data_end]);
+        *store.get_mut(val_id) = types.CosObj.Stream(
+            types.StreamObj.{
+                dict: dict_entries,
+                data: data,
+                src_off: 0,
+                src_len: 0,
+            },
+        );
+    } else {
+        *store.get_mut(val_id) = types.CosObj.Stream(
+            types.StreamObj.{
+                dict: dict_entries,
+                data: vec.Vec::<u8>.new(),
+                src_off: data_start,
+                src_len: data_end - data_start,
+            },
+        );
+    }
+    return Result.Ok((obj_ref, val_id));
+}
+
+pub fn parse_indirect_object(
+    src: &[u8],
+    offset: usize,
+    store: &mut types.CosStore,
+) -> Result<(types.ObjRef, idx.Id<types.ObjSlot>), error.PdfError> {
+    return parse_indirect_object_impl(src, offset, store, true);
+}
+
+pub fn parse_indirect_object_ref_stream(
+    src: &[u8],
+    offset: usize,
+    store: &mut types.CosStore,
+) -> Result<(types.ObjRef, idx.Id<types.ObjSlot>), error.PdfError> {
+    return parse_indirect_object_impl(src, offset, store, false);
+}
+
+test fn parse_nested_dict_array_and_refs() {
+    let input = mem.str_bytes("<< /Type /Catalog /Pages 2 0 R /Nums [1 2 3 0 R] /Sub << /Ok true /Ratio -.5 >> >>");
+    let mut lex = lexer.new(input);
+    let mut store = types.CosStore.new();
+    let root_id = parse_object(&mut lex, &mut store, 0).unwrap();
+
+    debug.assert(mem.str_bytes(store.dict_get_name(root_id, "Type").unwrap()).eq(mem.str_bytes("Catalog")), "/Type");
+    let pages_ref = store.dict_get_ref(root_id, "Pages").unwrap();
+    debug.assert(pages_ref.num == 2 && pages_ref.gen == 0, "/Pages 2 0 R");
+
+    let nums_id = store.dict_get(root_id, "Nums").unwrap();
+    match store.get(nums_id) {
+        types.CosObj.Array(items) => {
+            debug.assert(items.len() == 3, "[1 2 3 0 R] has 3 elements");
+            match store.get(items[0]) {
+                types.CosObj.Int(v) => { debug.assert(*v == 1, "elem 0 is 1"); }
+                _ => { debug.assert(false, "elem 0"); }
+            }
+            match store.get(items[1]) {
+                types.CosObj.Int(v) => { debug.assert(*v == 2, "elem 1 is 2"); }
+                _ => { debug.assert(false, "elem 1"); }
+            }
+            match store.get(items[2]) {
+                types.CosObj.Ref(r) => { debug.assert(r.num == 3 && r.gen == 0, "elem 2 is 3 0 R"); }
+                _ => { debug.assert(false, "elem 2"); }
+            }
+        }
+        _ => { debug.assert(false, "expected Array"); }
+    }
+
+    let plain_arr_bytes = mem.str_bytes("[1 2 3]");
+    let mut lex2 = lexer.new(plain_arr_bytes);
+    let arr2_id = parse_object(&mut lex2, &mut store, 0).unwrap();
+    match store.get(arr2_id) {
+        types.CosObj.Array(items) => {
+            debug.assert(items.len() == 3, "[1 2 3] has 3 elements");
+            match store.get(items[0]) {
+                types.CosObj.Int(v) => { debug.assert(*v == 1, "a0"); }
+                _ => { debug.assert(false, "a0"); }
+            }
+            match store.get(items[1]) {
+                types.CosObj.Int(v) => { debug.assert(*v == 2, "a1"); }
+                _ => { debug.assert(false, "a1"); }
+            }
+            match store.get(items[2]) {
+                types.CosObj.Int(v) => { debug.assert(*v == 3, "a2"); }
+                _ => { debug.assert(false, "a2"); }
+            }
+        }
+        _ => { debug.assert(false, "expected Array 2"); }
+    }
+}
+
+test fn parse_recursion_limit() {
+    let mut deep = vec.Vec::<u8>.new();
+    for _ in 0..135usize {
+        deep.push(0x5B);
+    }
+    deep.push(0x31);
+    for _ in 0..135usize {
+        deep.push(0x5D);
+    }
+    let mut lex = lexer.new(deep.as_slice());
+    let mut store = types.CosStore.new();
+    let res = parse_object(&mut lex, &mut store, 0);
+    match res {
+        Result.Err(error.PdfError.RecursionLimit) => {}
+        _ => { debug.assert(false, "expected RecursionLimit"); }
+    }
+}
+
+test fn parse_indirect_and_streams() {
+    // Direct /Length stream with CRLF after `stream`.
+    let src1 = mem.str_bytes("  10 0 obj\n<< /Length 5 >>\nstream\r\nhello\nendstream\nendobj");
+    let mut store = types.CosStore.new();
+    let (r1, id1) = parse_indirect_object(src1, 0, &mut store).unwrap();
+    debug.assert(r1.num == 10 && r1.gen == 0, "obj ref 10 0");
+    match store.get(id1) {
+        types.CosObj.Stream(st) => {
+            debug.assert(st.data.as_slice().eq(mem.str_bytes("hello")), "direct stream payload");
+        }
+        _ => { debug.assert(false, "expected Stream 1"); }
+    }
+
+    // Indirect /Length stream scanning forward for endstream.
+    let src2 = mem.str_bytes("4 1 obj\n<< /Length 5 0 R >>\nstream\nabcdef\r\nendstream\nendobj");
+    let (r2, id2) = parse_indirect_object(src2, 0, &mut store).unwrap();
+    debug.assert(r2.num == 4 && r2.gen == 1, "obj ref 4 1");
+    match store.get(id2) {
+        types.CosObj.Stream(st) => {
+            debug.assert(st.data.as_slice().eq(mem.str_bytes("abcdef")), "indirect length stream payload");
+        }
+        _ => { debug.assert(false, "expected Stream 2"); }
+    }
+
+    // Bare CR after `stream` (classic Mac line endings) is tolerated.
+    let cr_stream = mem.str_bytes("1 0 obj\n<< /Length 3 >>\nstream\rabc\nendstream\nendobj");
+    let (_, id3) = parse_indirect_object(cr_stream, 0, &mut store).unwrap();
+    match store.get(id3) {
+        types.CosObj.Stream(st) => {
+            debug.assert(st.data.as_slice().eq(mem.str_bytes("abc")), "bare CR stream payload");
+        }
+        _ => { debug.assert(false, "expected Stream 3"); }
+    }
+
+    // pdfTeX / Quartz: indirect /Length and `endstream` glued to the payload (no EOL). The
+    // payload must stop there, not run on into the next object.
+    let glued = mem.str_bytes(
+        "5 0 obj\n<< /Length 6 0 R >>\nstream\nx\x01abcendstream\nendobj\n6 0 obj\n<< /Length 9 0 R >>\nstream\nmoreendstream\nendobj\n",
+    );
+    let (_, id4) = parse_indirect_object(glued, 0, &mut store).unwrap();
+    match store.get(id4) {
+        types.CosObj.Stream(st) => {
+            debug.assert(st.data.as_slice().eq(mem.str_bytes("x\x01abc")), "glued endstream payload");
+        }
+        _ => { debug.assert(false, "expected Stream 4"); }
+    }
+}
+
+test fn parse_indirect_stream_scan_endstream_simd() {
+    let mut payload = vec.Vec::<u8>.new();
+    for _ in 0..90usize {
+        payload.push(0x41); // 'A'
+    }
+    payload.extend_from_slice(mem.str_bytes("e_decoy_eeee "));
+    payload.extend_from_slice(mem.str_bytes("xendstream "));
+    payload.extend_from_slice(mem.str_bytes("endstream_not_yet"));
+    for _ in 0..160usize {
+        payload.push(0x42); // 'B'
+    }
+    payload.extend_from_slice(mem.str_bytes(" tail_e"));
+    debug.assert(payload.len() > 256, "stream payload > 256 bytes");
+
+    let mut src = vec.Vec::<u8>.new();
+    src.extend_from_slice(mem.str_bytes("7 0 obj\n<< /Length 8 0 R >>\nstream\n"));
+    src.extend_from_slice(payload.as_slice());
+    src.extend_from_slice(mem.str_bytes("\r\nendstream\nendobj"));
+
+    let mut store = types.CosStore.new();
+    let (r, obj_id) = parse_indirect_object(src.as_slice(), 0, &mut store).unwrap();
+    debug.assert(r.num == 7 && r.gen == 0, "obj ref 7 0");
+    match store.get(obj_id) {
+        types.CosObj.Stream(st) => {
+            debug.assert(st.data.as_slice().eq(payload.as_slice()), "indirect stream payload with decoys");
+        }
+        _ => { debug.assert(false, "expected Stream"); }
+    }
+
+    // Also verify direct scan_for_endstream with missing marker containing 'e' returns None.
+    let no_end = mem.str_bytes("eeeeeeee_endstream_not_yet_more_bytes");
+    debug.assert(scan_for_endstream(no_end, 0).is_none(), "missing endstream returns None");
+}

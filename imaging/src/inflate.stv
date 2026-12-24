@@ -1,0 +1,587 @@
+// A zlib stream (RFC 1950, 1951) that lies in several pieces of a file, decoded piece by piece. `flate` needs the whole
+// stream and the whole output in memory, stops at 256 MiB, and does not say what was good before the damage.
+
+import flate.tables;
+import image;
+import std.endian;
+import std.vec;
+
+const LIT_BITS: usize = 10;
+const DIST_BITS: usize = 9;
+const MAX_BITS: usize = 15;
+const WINDOW: usize = 32768;
+const BUFFER: usize = 131072;
+// Output of one symbol.
+const ROOM: usize = 258;
+
+// Code lengths of the fixed literal code (RFC 1951, 3.2.6). All 32 distance codes have 5 bits.
+fn fixed_lit_lengths() -> [u8; 288] {
+    let mut n: [u8; 288] = [8; 288];
+    (&mut n[144..256usize]).fill(9);
+    (&mut n[256..280usize]).fill(7);
+    return n;
+}
+
+// Entries of a lookup table: symbol << 8 | code length. 0 is not a code.
+const LIT_SIZE: usize = 1024;
+const DIST_SIZE: usize = 512;
+
+pub enum State {
+    More,
+    // The checksum was right.
+    Done,
+    // The input ended.
+    Cut,
+    Damaged,
+}
+
+impl Copy for State {}
+
+struct Codes {
+    fast: vec.Vec<u32>,
+    bits: usize,
+    // Codes of each length, and the symbols in code order.
+    count: [u32; 16],
+    symbols: vec.Vec<u32>,
+}
+
+impl Codes {
+    fn new(bits: usize, symbols: usize) -> Codes {
+        return Codes.{
+            fast: vec.Vec::<u32>.zeroed(1 << bits),
+            bits: bits,
+            count: [0; 16],
+            symbols: vec.Vec::<u32>.zeroed(symbols),
+        };
+    }
+
+    // False for a set of lengths that is over-subscribed, or incomplete with more than one code. zlib refuses the same.
+    fn build(&mut self, lengths: &[u8], single: bool) -> bool {
+        self.count = [0; 16];
+        for l in lengths {
+            self.count[*l as usize] += 1;
+        }
+        self.count[0] = 0;
+        self.fast.as_mut_slice().fill(0);
+        let mut left: i64 = 1;
+        let mut longest: usize = 0;
+        let mut start: [usize; 17] = [0; 17];
+        for n in 1..16usize {
+            left = left * 2 - (self.count[n] as i64);
+            if left < 0 {
+                return false;
+            }
+            if self.count[n] != 0 {
+                longest = n;
+            }
+            start[n + 1] = start[n] + (self.count[n] as usize);
+        }
+        if left > 0 && longest != 0 && !(single && longest == 1) {
+            return false;
+        }
+        if longest == 0 && !single {
+            return false;
+        }
+        let mut next = start;
+        for i in 0..lengths.len() {
+            let n = lengths[i] as usize;
+            if n != 0 {
+                self.symbols[next[n]] = i as% u32;
+                next[n] += 1;
+            }
+        }
+        let mut code: u32 = 0;
+        for n in 1..=self.bits {
+            code = code << 1;
+            for i in start[n]..start[n + 1] {
+                let entry = (self.symbols[i] << 8) | (n as% u32);
+                let mut at = tables.bit_reverse(code, n as% u8) as usize;
+                while at < self.fast.len() {
+                    self.fast[at] = entry;
+                    at += 1 << n;
+                }
+                code += 1;
+            }
+        }
+        return true;
+    }
+
+    // Entry for the next code in `bits`; 0 when no code matches the first 15 bits.
+    fn find(&self, bits: u64) -> u32 {
+        let entry = self.fast[(bits as% usize) & ((1 << self.bits) - 1)];
+        if entry != 0 {
+            return entry;
+        }
+        let mut code: u32 = 0;
+        let mut first: u32 = 0;
+        let mut index: u32 = 0;
+        for n in 1..=MAX_BITS {
+            code = code | (((bits >>% ((n - 1) as% u64)) & 1) as% u32);
+            let count = self.count[n];
+            if code < first + count {
+                return (self.symbols[(index + code - first) as usize] << 8) | (n as% u32);
+            }
+            index += count;
+            first = (first + count) << 1;
+            code = code << 1;
+        }
+        return 0;
+    }
+}
+
+pub struct Piece {
+    pub start: usize,
+    pub end: usize,
+}
+
+impl Copy for Piece {}
+
+pub struct Inflate {
+    pieces: vec.Vec<Piece>,
+    piece: usize,
+    pos: usize,
+    // Input bytes that are not in `bits` yet.
+    unread: usize,
+    bits: u64,
+    have: u64,
+    lit: Codes,
+    dist: Codes,
+    // Stored bytes left; the kind of the open block, 3 for none.
+    stored: usize,
+    kind: u32,
+    last: bool,
+    started: bool,
+    // Output: buf[out..len] is not taken yet, and the 32 KiB before it stay for matches.
+    buf: vec.Vec<u8>,
+    len: usize,
+    out: usize,
+    // Total output before buf[0].
+    base: u64,
+    summed: usize,
+    adler: (u32, u32),
+    pub state: State,
+    // Total output when the last input byte was needed. zlib's caller stops there, so a match that was still being
+    // copied is lost.
+    drained: u64,
+    // Damaged by a match that starts before the output. zlib notices that only when it wants to copy.
+    late: bool,
+}
+
+const NEVER: u64 = 0xFFFF_FFFF_FFFF_FFFF;
+
+impl Inflate {
+    pub fn new(pieces: vec.Vec<Piece>) -> Result<Inflate, image.Fail> {
+        let mut unread: usize = 0;
+        for p in &pieces {
+            unread += p.end - p.start;
+        }
+        let pos = if pieces.is_empty() then 0 else pieces[0].start;
+        return Result.Ok(Inflate.{
+            pieces: pieces,
+            piece: 0,
+            pos: pos,
+            unread: unread,
+            bits: 0,
+            have: 0,
+            lit: Codes.new(LIT_BITS, 288),
+            dist: Codes.new(DIST_BITS, 32),
+            stored: 0,
+            kind: 3,
+            last: false,
+            started: false,
+            buf: image.zeroed(BUFFER)?,
+            len: 0,
+            out: 0,
+            base: 0,
+            summed: 0,
+            adler: (1, 0),
+            state: State.More,
+            drained: NEVER,
+            late: false,
+        });
+    }
+
+    fn total(&self) -> u64 {
+        return self.base + (self.len as u64);
+    }
+
+    // At least 56 bits, or all that are left.
+    fn refill(&mut self, file: &[u8]) {
+        if self.have >= 48 {
+            return;
+        }
+        while self.have < 56 && self.unread != 0 {
+            let end = self.pieces[self.piece].end;
+            if self.pos == end {
+                self.piece += 1;
+                self.pos = self.pieces[self.piece].start;
+                continue;
+            }
+            if end - self.pos >= 4 && self.have <= 32 {
+                let p = self.pos;
+                let w = endian.load_u32_le(file, p) as u64;
+                self.bits = self.bits | (w <<% self.have);
+                self.have += 32;
+                self.pos += 4;
+                self.unread -= 4;
+            } else {
+                self.bits = self.bits | ((file[self.pos] as u64) <<% self.have);
+                self.have += 8;
+                self.pos += 1;
+                self.unread -= 1;
+            }
+        }
+    }
+
+    fn drop_bits(&mut self, n: u64) {
+        self.bits >>%= n;
+        self.have -= n;
+    }
+
+    // Notes the point where the input is used up.
+    fn check_drained(&mut self, before: u64) {
+        if self.unread == 0 && self.have < 8 && self.drained == NEVER {
+            self.drained = before;
+        }
+    }
+
+    fn take(&mut self, file: &[u8], n: u64) -> Option<u32> {
+        self.refill(file);
+        if self.have < n {
+            self.state = State.Cut;
+            return Option.None;
+        }
+        let v = (self.bits & ((1u64 <<% n) - 1)) as% u32;
+        self.drop_bits(n);
+        return Option.Some(v);
+    }
+
+    fn fail(&mut self) {
+        self.state = State.Damaged;
+    }
+
+    // One symbol of `codes`, or None with the state set.
+    fn symbol(&mut self, file: &[u8], which: u32) -> Option<usize> {
+        self.refill(file);
+        let entry = if which == 0 then self.lit.find(self.bits) else self.dist.find(self.bits);
+        let n = (entry & 255) as u64;
+        // Bits past the end read as 0, so a code can also look wrong because it was cut.
+        if entry == 0 || n > self.have {
+            self.state = if self.have < 15 && self.unread == 0 then State.Cut else State.Damaged;
+            return Option.None;
+        }
+        self.drop_bits(n);
+        return Option.Some((entry >> 8) as usize);
+    }
+
+    fn read_header(&mut self, file: &[u8]) -> Option<()> {
+        let cmf = self.take(file, 8)?;
+        let flags = self.take(file, 8)?;
+        if (cmf & 15) != 8 || (cmf >> 4) > 7 || (cmf * 256 + flags) % 31 != 0 || (flags & 32) != 0 {
+            self.fail();
+            return Option.None;
+        }
+        self.started = true;
+        return Option.Some(());
+    }
+
+    fn read_lengths(&mut self, file: &[u8]) -> Option<()> {
+        let nlit = (self.take(file, 5)? as usize) + 257;
+        let ndist = (self.take(file, 5)? as usize) + 1;
+        let ncode = (self.take(file, 4)? as usize) + 4;
+        if nlit > 286 || ndist > 30 {
+            self.fail();
+            return Option.None;
+        }
+        let mut lengths: [u8; 320] = [0; 320];
+        for i in 0..ncode {
+            lengths[tables.CL_ORDER[i]] = self.take(file, 3)? as% u8;
+        }
+        if !self.lit.build(&lengths[0..19], false) {
+            self.fail();
+            return Option.None;
+        }
+        lengths = [0; 320];
+        let mut i: usize = 0;
+        while i < nlit + ndist {
+            let s = self.symbol(file, 0)?;
+            if s < 16 {
+                lengths[i] = s as% u8;
+                i += 1;
+                continue;
+            }
+            let (value, base, extra) = match s {
+                16 => (if i == 0 then 255u8 else lengths[i - 1], 3usize, 2u64),
+                17 => (0u8, 3usize, 3u64),
+                _ => (0u8, 11usize, 7u64),
+            };
+            let n = base + (self.take(file, extra)? as usize);
+            if value == 255 || n > nlit + ndist - i {
+                self.fail();
+                return Option.None;
+            }
+            for k in i..i + n {
+                lengths[k] = value;
+            }
+            i += n;
+        }
+        if lengths[256] == 0 || !self.lit.build(&lengths[0..nlit], true) || !self.dist.build(&lengths[nlit..nlit + ndist], true) {
+            self.fail();
+            return Option.None;
+        }
+        return Option.Some(());
+    }
+
+    fn open_block(&mut self, file: &[u8]) -> Option<()> {
+        if self.last {
+            let odd = self.have % 8;
+            self.drop_bits(odd);
+            let mut sum: u32 = 0;
+            for _i in 0..4usize {
+                sum = (sum << 8) | self.take(file, 8)?;
+            }
+            self.add_checksum();
+            let (a, b) = self.adler;
+            self.state = if sum == ((b << 16) | a) then State.Done else State.Damaged;
+            return Option.None;
+        }
+        self.last = self.take(file, 1)? == 1;
+        self.kind = self.take(file, 2)?;
+        if self.kind == 0 {
+            let odd = self.have % 8;
+            self.drop_bits(odd);
+            let n = self.take(file, 16)?;
+            let inverse = self.take(file, 16)?;
+            if n + inverse != 0xFFFF {
+                self.fail();
+                return Option.None;
+            }
+            self.stored = n as usize;
+        } else if self.kind == 1 {
+            let _ = self.lit.build(&fixed_lit_lengths(), true);
+            let _ = self.dist.build(&[5u8; 32], true);
+        } else if self.kind == 2 {
+            self.read_lengths(file)?;
+        } else {
+            self.fail();
+            return Option.None;
+        }
+        return Option.Some(());
+    }
+
+    fn add_checksum(&mut self) {
+        let (a0, b0) = self.adler;
+        let mut a = a0;
+        let mut b = b0;
+        let mut i = self.summed;
+        let buf = self.buf.as_slice();
+        let ones = i16x8.splat(1);
+        let w_lo = i16x8.load(&[16i16, 15, 14, 13, 12, 11, 10, 9], 0);
+        let w_hi = i16x8.load(&[8i16, 7, 6, 5, 4, 3, 2, 1], 0);
+        while i < self.len {
+            let end = (i + 5552).min(self.len);
+            while i + 16 <= end {
+                let v = u8x16.load(buf, i);
+                let lo = v.widen_lo().bitcast::<i16x8>();
+                let hi = v.widen_hi().bitcast::<i16x8>();
+                b += a *% 16 +% (lo.dot_pairs_wrap(w_lo) +% hi.dot_pairs_wrap(w_hi)).reduce_add_wrap() as% u32;
+                a += (lo.dot_pairs_wrap(ones) +% hi.dot_pairs_wrap(ones)).reduce_add_wrap() as% u32;
+                i += 16;
+            }
+            while i < end {
+                a += buf[i] as u32;
+                b += a;
+                i += 1;
+            }
+            a = a % 65521;
+            b = b % 65521;
+        }
+        self.adler = (a, b);
+        self.summed = self.len;
+    }
+
+    // Drops output that is taken and out of reach of matches.
+    fn make_room(&mut self) {
+        let keep = self.out.min(self.len -| WINDOW);
+        if keep == 0 {
+            return;
+        }
+        self.add_checksum();
+        let n = self.len - keep;
+        let b = self.buf.as_mut_slice();
+        let mut i: usize = 0;
+        while i + 16 <= n {
+            u8x16.load(b, keep + i).store(b, i);
+            i += 16;
+        }
+        while i < n {
+            b[i] = b[keep + i];
+            i += 1;
+        }
+        self.base += keep as u64;
+        self.len = n;
+        self.out -= keep;
+        self.summed = n;
+    }
+
+    fn copy_stored(&mut self, file: &[u8]) {
+        while self.stored != 0 && self.buf.len() - self.len >= ROOM {
+            if self.have >= 8 {
+                self.buf[self.len] = self.bits as% u8;
+                self.drop_bits(8);
+                self.len += 1;
+                self.stored -= 1;
+            } else if self.unread == 0 {
+                self.state = State.Cut;
+                return;
+            } else {
+                while self.pos == self.pieces[self.piece].end {
+                    self.piece += 1;
+                    self.pos = self.pieces[self.piece].start;
+                }
+                let n = self.stored.min(self.pieces[self.piece].end - self.pos).min(self.buf.len() - self.len);
+                self.buf[self.len..self.len + n].copy_from(&file[self.pos..self.pos + n]);
+                self.pos += n;
+                self.unread -= n;
+                self.len += n;
+                self.stored -= n;
+            }
+            self.check_drained(self.total());
+        }
+    }
+
+    fn copy_match(&mut self, n: usize, distance: usize) {
+        let at = self.len;
+        let b = self.buf.as_mut_slice();
+        if distance >= 16 && b.len() - at >= n + 16 {
+            let mut i: usize = 0;
+            while i < n {
+                u8x16.load(b, at - distance + i).store(b, at + i);
+                i += 16;
+            }
+        } else {
+            for i in at..at + n {
+                b[i] = b[i - distance];
+            }
+        }
+        self.len = at + n;
+    }
+
+    fn copy_symbols(&mut self, file: &[u8]) -> Option<()> {
+        while self.buf.len() - self.len >= ROOM {
+            let before = self.total();
+            let s = self.symbol(file, 0)?;
+            if s < 256 {
+                self.buf[self.len] = s as% u8;
+                self.len += 1;
+            } else if s == 256 {
+                self.kind = 3;
+                return Option.Some(());
+            } else {
+                if s > 285 {
+                    self.fail();
+                    return Option.None;
+                }
+                let n = tables.LEN_BASE[s - 257] + (self.take(file, tables.LEN_EXTRA[s - 257] as u64)? as usize);
+                let d = self.symbol(file, 1)?;
+                if d > 29 {
+                    self.fail();
+                    return Option.None;
+                }
+                let distance = tables.DIST_BASE[d] + (self.take(file, tables.DIST_EXTRA[d] as u64)? as usize);
+                if distance > self.len {
+                    self.late = true;
+                    self.fail();
+                    return Option.None;
+                }
+                self.copy_match(n, distance);
+            }
+            self.check_drained(before);
+        }
+        return Option.Some(());
+    }
+
+    // Decodes until the buffer is full or the stream ends.
+    fn run(&mut self, file: &[u8]) {
+        self.make_room();
+        if !self.started && self.read_header(file).is_none() {
+            return;
+        }
+        loop {
+            if self.over() {
+                return;
+            }
+            if self.buf.len() - self.len < ROOM {
+                return;
+            }
+            if self.kind == 3 {
+                if self.open_block(file).is_none() {
+                    return;
+                }
+            } else if self.kind == 0 {
+                self.copy_stored(file);
+                if self.stored == 0 {
+                    self.kind = 3;
+                }
+            } else if self.copy_symbols(file).is_none() {
+                return;
+            }
+        }
+    }
+
+    fn over(&self) -> bool {
+        return self.state != State.More;
+    }
+
+    // For fonts: fills `out`, without a look at the zlib header, the checksum, or what follows. False when the good data ends
+    // before that.
+    pub fn read_all(&mut self, file: &[u8], out: &mut [u8]) -> bool {
+        self.started = true;
+        let mut done: usize = 0;
+        while done < out.len() {
+            if self.out == self.len {
+                if self.over() {
+                    return false;
+                }
+                self.run(file);
+                continue;
+            }
+            let n = (out.len() - done).min(self.len - self.out);
+            out[done..done + n].copy_from(&self.buf[self.out..self.out + n]);
+            self.out += n;
+            done += n;
+        }
+        return true;
+    }
+
+    // The next bytes of the output. False when there are not enough, or when zlib would have reported an error in the call
+    // that produces the last of them; nothing more can be read then.
+    pub fn read(&mut self, file: &[u8], out: &mut [u8]) -> bool {
+        let start = self.base + (self.out as u64);
+        let mut done: usize = 0;
+        while done < out.len() {
+            if self.out == self.len {
+                if self.over() {
+                    return false;
+                }
+                self.run(file);
+                continue;
+            }
+            let n = (out.len() - done).min(self.len - self.out);
+            out[done..done + n].copy_from(&self.buf[self.out..self.out + n]);
+            self.out += n;
+            done += n;
+        }
+        if start >= self.drained && start != 0 {
+            return false;
+        }
+        // An error right behind these bytes counts.
+        while self.out == self.len && !self.over() {
+            self.run(file);
+        }
+        if self.out == self.len && !self.late {
+            return self.state != State.Damaged;
+        }
+        return true;
+    }
+}

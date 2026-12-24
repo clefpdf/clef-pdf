@@ -1,0 +1,546 @@
+import std.debug;
+import std.mem;
+import std.vec;
+
+static RC4_IDENTITY: [u8; 256] = [
+    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
+    16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31,
+    32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47,
+    48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63,
+    64, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79,
+    80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95,
+    96, 97, 98, 99, 100, 101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111,
+    112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122, 123, 124, 125, 126, 127,
+    128, 129, 130, 131, 132, 133, 134, 135, 136, 137, 138, 139, 140, 141, 142, 143,
+    144, 145, 146, 147, 148, 149, 150, 151, 152, 153, 154, 155, 156, 157, 158, 159,
+    160, 161, 162, 163, 164, 165, 166, 167, 168, 169, 170, 171, 172, 173, 174, 175,
+    176, 177, 178, 179, 180, 181, 182, 183, 184, 185, 186, 187, 188, 189, 190, 191,
+    192, 193, 194, 195, 196, 197, 198, 199, 200, 201, 202, 203, 204, 205, 206, 207,
+    208, 209, 210, 211, 212, 213, 214, 215, 216, 217, 218, 219, 220, 221, 222, 223,
+    224, 225, 226, 227, 228, 229, 230, 231, 232, 233, 234, 235, 236, 237, 238, 239,
+    240, 241, 242, 243, 244, 245, 246, 247, 248, 249, 250, 251, 252, 253, 254, 255,
+];
+
+// KSA for a 16-byte key: the key bytes live in locals and the loop is unrolled by the key length.
+fn rc4_ksa_permute_16(key: &[u8], s: &mut [u8; 256])
+    requires(key.len() == 16) {
+    let k0 = key[0];
+    let k1 = key[1];
+    let k2 = key[2];
+    let k3 = key[3];
+    let k4 = key[4];
+    let k5 = key[5];
+    let k6 = key[6];
+    let k7 = key[7];
+    let k8 = key[8];
+    let k9 = key[9];
+    let k10 = key[10];
+    let k11 = key[11];
+    let k12 = key[12];
+    let k13 = key[13];
+    let k14 = key[14];
+    let k15 = key[15];
+    let mut j: u8 = 0;
+    let mut si: u8 = 0;
+    let mut ju: usize = 0;
+    let mut i: usize = 0;
+    while i + 16 <= s.len() {
+        si = s[i];
+        j = j +% si +% k0;
+        ju = j as usize;
+        s[i] = s[ju];
+        s[ju] = si;
+        si = s[i + 1];
+        j = j +% si +% k1;
+        ju = j as usize;
+        s[i + 1] = s[ju];
+        s[ju] = si;
+        si = s[i + 2];
+        j = j +% si +% k2;
+        ju = j as usize;
+        s[i + 2] = s[ju];
+        s[ju] = si;
+        si = s[i + 3];
+        j = j +% si +% k3;
+        ju = j as usize;
+        s[i + 3] = s[ju];
+        s[ju] = si;
+        si = s[i + 4];
+        j = j +% si +% k4;
+        ju = j as usize;
+        s[i + 4] = s[ju];
+        s[ju] = si;
+        si = s[i + 5];
+        j = j +% si +% k5;
+        ju = j as usize;
+        s[i + 5] = s[ju];
+        s[ju] = si;
+        si = s[i + 6];
+        j = j +% si +% k6;
+        ju = j as usize;
+        s[i + 6] = s[ju];
+        s[ju] = si;
+        si = s[i + 7];
+        j = j +% si +% k7;
+        ju = j as usize;
+        s[i + 7] = s[ju];
+        s[ju] = si;
+        si = s[i + 8];
+        j = j +% si +% k8;
+        ju = j as usize;
+        s[i + 8] = s[ju];
+        s[ju] = si;
+        si = s[i + 9];
+        j = j +% si +% k9;
+        ju = j as usize;
+        s[i + 9] = s[ju];
+        s[ju] = si;
+        si = s[i + 10];
+        j = j +% si +% k10;
+        ju = j as usize;
+        s[i + 10] = s[ju];
+        s[ju] = si;
+        si = s[i + 11];
+        j = j +% si +% k11;
+        ju = j as usize;
+        s[i + 11] = s[ju];
+        s[ju] = si;
+        si = s[i + 12];
+        j = j +% si +% k12;
+        ju = j as usize;
+        s[i + 12] = s[ju];
+        s[ju] = si;
+        si = s[i + 13];
+        j = j +% si +% k13;
+        ju = j as usize;
+        s[i + 13] = s[ju];
+        s[ju] = si;
+        si = s[i + 14];
+        j = j +% si +% k14;
+        ju = j as usize;
+        s[i + 14] = s[ju];
+        s[ju] = si;
+        si = s[i + 15];
+        j = j +% si +% k15;
+        ju = j as usize;
+        s[i + 15] = s[ju];
+        s[ju] = si;
+        i = i + 16;
+    }
+}
+
+// KSA for a 10-byte key: the key bytes live in locals and the loop is unrolled by the key length.
+fn rc4_ksa_permute_10(key: &[u8], s: &mut [u8; 256])
+    requires(key.len() == 10) {
+    let k0 = key[0];
+    let k1 = key[1];
+    let k2 = key[2];
+    let k3 = key[3];
+    let k4 = key[4];
+    let k5 = key[5];
+    let k6 = key[6];
+    let k7 = key[7];
+    let k8 = key[8];
+    let k9 = key[9];
+    let mut j: u8 = 0;
+    let mut si: u8 = 0;
+    let mut ju: usize = 0;
+    let mut i: usize = 0;
+    while i + 10 <= s.len() {
+        si = s[i];
+        j = j +% si +% k0;
+        ju = j as usize;
+        s[i] = s[ju];
+        s[ju] = si;
+        si = s[i + 1];
+        j = j +% si +% k1;
+        ju = j as usize;
+        s[i + 1] = s[ju];
+        s[ju] = si;
+        si = s[i + 2];
+        j = j +% si +% k2;
+        ju = j as usize;
+        s[i + 2] = s[ju];
+        s[ju] = si;
+        si = s[i + 3];
+        j = j +% si +% k3;
+        ju = j as usize;
+        s[i + 3] = s[ju];
+        s[ju] = si;
+        si = s[i + 4];
+        j = j +% si +% k4;
+        ju = j as usize;
+        s[i + 4] = s[ju];
+        s[ju] = si;
+        si = s[i + 5];
+        j = j +% si +% k5;
+        ju = j as usize;
+        s[i + 5] = s[ju];
+        s[ju] = si;
+        si = s[i + 6];
+        j = j +% si +% k6;
+        ju = j as usize;
+        s[i + 6] = s[ju];
+        s[ju] = si;
+        si = s[i + 7];
+        j = j +% si +% k7;
+        ju = j as usize;
+        s[i + 7] = s[ju];
+        s[ju] = si;
+        si = s[i + 8];
+        j = j +% si +% k8;
+        ju = j as usize;
+        s[i + 8] = s[ju];
+        s[ju] = si;
+        si = s[i + 9];
+        j = j +% si +% k9;
+        ju = j as usize;
+        s[i + 9] = s[ju];
+        s[ju] = si;
+        i = i + 10;
+    }
+    // 256 = 25 * 10 + 6: the last 6 steps start the key over.
+    if i + 6 <= s.len() {
+        si = s[i];
+        j = j +% si +% k0;
+        ju = j as usize;
+        s[i] = s[ju];
+        s[ju] = si;
+        si = s[i + 1];
+        j = j +% si +% k1;
+        ju = j as usize;
+        s[i + 1] = s[ju];
+        s[ju] = si;
+        si = s[i + 2];
+        j = j +% si +% k2;
+        ju = j as usize;
+        s[i + 2] = s[ju];
+        s[ju] = si;
+        si = s[i + 3];
+        j = j +% si +% k3;
+        ju = j as usize;
+        s[i + 3] = s[ju];
+        s[ju] = si;
+        si = s[i + 4];
+        j = j +% si +% k4;
+        ju = j as usize;
+        s[i + 4] = s[ju];
+        s[ju] = si;
+        si = s[i + 5];
+        j = j +% si +% k5;
+        ju = j as usize;
+        s[i + 5] = s[ju];
+        s[ju] = si;
+    }
+}
+
+fn rc4_ksa_permute(key: &[u8], s: &mut [u8; 256]) {
+    if key.len() == 16 {
+        rc4_ksa_permute_16(key, s);
+        return;
+    }
+    if key.len() == 10 {
+        rc4_ksa_permute_10(key, s);
+        return;
+    }
+    let klen = key.len();
+    if klen == 0 {
+        return;
+    }
+    // Unrolled 8x; the key index wraps branch-free.
+    let mut j: u8 = 0;
+    let mut ki: usize = 0;
+    let mut si: u8 = 0;
+    let mut ju: usize = 0;
+    let mut i: usize = 0;
+    while i + 8 <= s.len() {
+        si = s[i];
+        j = j +% si +% key[ki];
+        ju = j as usize;
+        s[i] = s[ju];
+        s[ju] = si;
+        ki = ki +% 1;
+        ki = (ki == klen).select(0, ki);
+        si = s[i + 1];
+        j = j +% si +% key[ki];
+        ju = j as usize;
+        s[i + 1] = s[ju];
+        s[ju] = si;
+        ki = ki +% 1;
+        ki = (ki == klen).select(0, ki);
+        si = s[i + 2];
+        j = j +% si +% key[ki];
+        ju = j as usize;
+        s[i + 2] = s[ju];
+        s[ju] = si;
+        ki = ki +% 1;
+        ki = (ki == klen).select(0, ki);
+        si = s[i + 3];
+        j = j +% si +% key[ki];
+        ju = j as usize;
+        s[i + 3] = s[ju];
+        s[ju] = si;
+        ki = ki +% 1;
+        ki = (ki == klen).select(0, ki);
+        si = s[i + 4];
+        j = j +% si +% key[ki];
+        ju = j as usize;
+        s[i + 4] = s[ju];
+        s[ju] = si;
+        ki = ki +% 1;
+        ki = (ki == klen).select(0, ki);
+        si = s[i + 5];
+        j = j +% si +% key[ki];
+        ju = j as usize;
+        s[i + 5] = s[ju];
+        s[ju] = si;
+        ki = ki +% 1;
+        ki = (ki == klen).select(0, ki);
+        si = s[i + 6];
+        j = j +% si +% key[ki];
+        ju = j as usize;
+        s[i + 6] = s[ju];
+        s[ju] = si;
+        ki = ki +% 1;
+        ki = (ki == klen).select(0, ki);
+        si = s[i + 7];
+        j = j +% si +% key[ki];
+        ju = j as usize;
+        s[i + 7] = s[ju];
+        s[ju] = si;
+        ki = ki +% 1;
+        ki = (ki == klen).select(0, ki);
+        i = i + 8;
+    }
+}
+
+/// Writes the 256-byte RC4 KSA permutation table for `key` directly into `s`.
+pub fn rc4_ksa_into(key: &[u8], s: &mut [u8; 256]) {
+    *s = RC4_IDENTITY;
+    rc4_ksa_permute(key, s);
+}
+
+/// Computes the 256-byte RC4 KSA permutation table for `key`.
+pub fn rc4_ksa(key: &[u8]) -> [u8; 256] {
+    let mut s: [u8; 256] = RC4_IDENTITY;
+    rc4_ksa_permute(key, &mut s);
+    return s;
+}
+
+/// Encrypts or decrypts `data` in-place, mutating the RC4 S-box `s` directly (zero copy).
+pub fn rc4_crypt_in_place_sbox_mut(s: &mut [u8; 256], data: &mut [u8]) {
+    let n = data.len();
+    let mut i: u8 = 0;
+    let mut j: u8 = 0;
+    let mut iu: usize = 0;
+    let mut ju: usize = 0;
+    let mut si: u8 = 0;
+    let mut sj: u8 = 0;
+    let mut pos: usize = 0;
+    // Unrolled 8x: the keystream recurrence is serial, the unroll only cuts loop overhead.
+    while pos + 8 <= n {
+        i = i +% 1;
+        iu = i as usize;
+        si = s[iu];
+        j = j +% si;
+        ju = j as usize;
+        sj = s[ju];
+        s[iu] = sj;
+        s[ju] = si;
+        data[pos] = data[pos] ^ s[(si +% sj) as usize];
+        i = i +% 1;
+        iu = i as usize;
+        si = s[iu];
+        j = j +% si;
+        ju = j as usize;
+        sj = s[ju];
+        s[iu] = sj;
+        s[ju] = si;
+        data[pos + 1] = data[pos + 1] ^ s[(si +% sj) as usize];
+        i = i +% 1;
+        iu = i as usize;
+        si = s[iu];
+        j = j +% si;
+        ju = j as usize;
+        sj = s[ju];
+        s[iu] = sj;
+        s[ju] = si;
+        data[pos + 2] = data[pos + 2] ^ s[(si +% sj) as usize];
+        i = i +% 1;
+        iu = i as usize;
+        si = s[iu];
+        j = j +% si;
+        ju = j as usize;
+        sj = s[ju];
+        s[iu] = sj;
+        s[ju] = si;
+        data[pos + 3] = data[pos + 3] ^ s[(si +% sj) as usize];
+        i = i +% 1;
+        iu = i as usize;
+        si = s[iu];
+        j = j +% si;
+        ju = j as usize;
+        sj = s[ju];
+        s[iu] = sj;
+        s[ju] = si;
+        data[pos + 4] = data[pos + 4] ^ s[(si +% sj) as usize];
+        i = i +% 1;
+        iu = i as usize;
+        si = s[iu];
+        j = j +% si;
+        ju = j as usize;
+        sj = s[ju];
+        s[iu] = sj;
+        s[ju] = si;
+        data[pos + 5] = data[pos + 5] ^ s[(si +% sj) as usize];
+        i = i +% 1;
+        iu = i as usize;
+        si = s[iu];
+        j = j +% si;
+        ju = j as usize;
+        sj = s[ju];
+        s[iu] = sj;
+        s[ju] = si;
+        data[pos + 6] = data[pos + 6] ^ s[(si +% sj) as usize];
+        i = i +% 1;
+        iu = i as usize;
+        si = s[iu];
+        j = j +% si;
+        ju = j as usize;
+        sj = s[ju];
+        s[iu] = sj;
+        s[ju] = si;
+        data[pos + 7] = data[pos + 7] ^ s[(si +% sj) as usize];
+        pos = pos + 8;
+    }
+    while pos < n {
+        i = i +% 1;
+        iu = i as usize;
+        si = s[iu];
+        j = j +% si;
+        ju = j as usize;
+        sj = s[ju];
+        s[iu] = sj;
+        s[ju] = si;
+        data[pos] = data[pos] ^ s[(si +% sj) as usize];
+        pos = pos + 1;
+    }
+}
+
+/// Encrypts or decrypts `data` in-place using a precomputed RC4 KSA table.
+pub fn rc4_crypt_in_place_sbox(base_s: &[u8; 256], data: &mut [u8]) {
+    if data.len() == 0 {
+        return;
+    }
+    let mut s: [u8; 256] = *base_s;
+    rc4_crypt_in_place_sbox_mut(&mut s, data);
+}
+
+/// Encrypts or decrypts `data` in-place using RC4 with `key`.
+pub fn rc4_crypt_in_place(key: &[u8], data: &mut [u8]) {
+    if key.len() == 0 || data.len() == 0 {
+        return;
+    }
+    let mut s: [u8; 256] = RC4_IDENTITY;
+    rc4_ksa_permute(key, &mut s);
+    rc4_crypt_in_place_sbox_mut(&mut s, data);
+}
+
+/// Encrypts or decrypts `data` using the RC4 stream cipher with `key`.
+pub fn rc4_crypt(key: &[u8], data: &[u8]) -> vec.Vec<u8> {
+    let mut out = vec.Vec.from_slice(data);
+    rc4_crypt_in_place(key, out.as_mut_slice());
+    return out;
+}
+
+test fn rc4_rfc6229_40bit() {
+    let key: [u8; 5] = [0x01, 0x02, 0x03, 0x04, 0x05];
+    let zeros: [u8; 32] = [0; 32];
+    let expected: [u8; 32] = [
+        0xB2, 0x39, 0x63, 0x05, 0xF0, 0x3D, 0xC0, 0x27,
+        0xCC, 0xC3, 0x52, 0x4A, 0x0A, 0x11, 0x18, 0xA8,
+        0x69, 0x82, 0x94, 0x4F, 0x18, 0xFC, 0x82, 0xD5,
+        0x89, 0xC4, 0x03, 0xA4, 0x7A, 0x0D, 0x09, 0x19,
+    ];
+    let ks = rc4_crypt(&key, &zeros);
+    debug.assert(ks.as_slice().eq(&expected[0..32]), "rc4 rfc6229 40-bit keystream");
+
+    let msg = mem.str_bytes("Hello clef-pdf RC4!");
+    let ct = rc4_crypt(&key, msg);
+    let pt = rc4_crypt(&key, ct.as_slice());
+    debug.assert(pt.as_slice().eq(msg), "rc4 40-bit roundtrip");
+}
+
+test fn rc4_rfc6229_128bit() {
+    let key: [u8; 16] = [
+        0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08,
+        0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x0E, 0x0F, 0x10,
+    ];
+    let zeros: [u8; 32] = [0; 32];
+    let expected: [u8; 32] = [
+        0x9A, 0xC7, 0xCC, 0x9A, 0x60, 0x9D, 0x1E, 0xF7,
+        0xB2, 0x93, 0x28, 0x99, 0xCD, 0xE4, 0x1B, 0x97,
+        0x52, 0x48, 0xC4, 0x95, 0x90, 0x14, 0x12, 0x6A,
+        0x6E, 0x8A, 0x84, 0xF1, 0x1D, 0x1A, 0x9E, 0x1C,
+    ];
+    let ks = rc4_crypt(&key, &zeros);
+    debug.assert(ks.as_slice().eq(&expected[0..32]), "rc4 rfc6229 128-bit keystream");
+
+    let mut buf: [u8; 16] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
+    let exp_ct = rc4_crypt(&key, &buf[0..16]);
+    rc4_crypt_in_place(&key, &mut buf[0..16]);
+    debug.assert(buf[0..16].eq(exp_ct.as_slice()), "rc4_crypt_in_place matches rc4_crypt");
+    let sbox = rc4_ksa(&key);
+    rc4_crypt_in_place_sbox(&sbox, &mut buf[0..16]);
+    let exp_pt = [1u8, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
+    debug.assert(buf[0..16].eq(&exp_pt[0..16]), "rc4_crypt_in_place_sbox roundtrips");
+}
+
+test fn rc4_identity_table_verified() {
+    for i in 0..256usize {
+        debug.assert(RC4_IDENTITY[i] == (i as% u8), "RC4_IDENTITY[i] == i");
+    }
+}
+
+test fn rc4_ksa_and_stream_match_reference() {
+    let mut key: [u8; 40] = [0; 40];
+    for i in 0..40usize {
+        key[i] = ((i * 97 + 31) & 0xFF) as% u8;
+    }
+    let mut data: [u8; 77] = [0; 77];
+    for i in 0..77usize {
+        data[i] = ((i * 13 + 5) & 0xFF) as% u8;
+    }
+    for klen in 1..41usize {
+        // Reference KSA: one swap per step, key index modulo the key length.
+        let mut want: [u8; 256] = RC4_IDENTITY;
+        let mut j: u8 = 0;
+        for i in 0..256usize {
+            let si = want[i];
+            j = j +% si +% key[i % klen];
+            let ju = j as usize;
+            want[i] = want[ju];
+            want[ju] = si;
+        }
+        let got = rc4_ksa(&key[0..klen]);
+        debug.assert(got[0..256].eq(&want[0..256]), "rc4_ksa matches reference");
+
+        // Reference PRGA over a length that exercises the 8x loop and the scalar tail.
+        let mut sref = want;
+        let mut ri: u8 = 0;
+        let mut rj: u8 = 0;
+        let mut expect: [u8; 77] = data;
+        for k in 0..77usize {
+            ri = ri +% 1;
+            let si = sref[ri as usize];
+            rj = rj +% si;
+            let sj = sref[rj as usize];
+            sref[ri as usize] = sj;
+            sref[rj as usize] = si;
+            expect[k] = expect[k] ^ sref[(si +% sj) as usize];
+        }
+        let mut buf: [u8; 77] = data;
+        rc4_crypt_in_place(&key[0..klen], &mut buf);
+        debug.assert(buf[0..77].eq(&expect[0..77]), "rc4 keystream matches reference");
+    }
+}

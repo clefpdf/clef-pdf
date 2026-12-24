@@ -1,0 +1,256 @@
+// Bundled subsetted Liberation Fonts 2.1.5 outline fonts (SIL Open Font License 1.1; see THIRD_PARTY_NOTICES.md).
+
+import flate.inflate;
+import font;
+import font.outline;
+import render.display_list as dl;
+import std.debug;
+import std.mem;
+import std.string;
+import std.vec;
+
+pub enum BuiltinFontKind {
+    SansRegular,
+    SansBold,
+    SansItalic,
+    SansBoldItalic,
+    SerifRegular,
+    SerifBold,
+    SerifItalic,
+    MonoRegular,
+    MonoBold,
+}
+
+impl Copy for BuiltinFontKind {}
+
+static BUILTIN_FONT_ZLIBS: [&[u8]; 9] = [
+    embed_bytes("fonts/sans_regular.zlib"),
+    embed_bytes("fonts/sans_bold.zlib"),
+    embed_bytes("fonts/sans_italic.zlib"),
+    embed_bytes("fonts/sans_bold_italic.zlib"),
+    embed_bytes("fonts/serif_regular.zlib"),
+    embed_bytes("fonts/serif_bold.zlib"),
+    embed_bytes("fonts/serif_italic.zlib"),
+    embed_bytes("fonts/mono_regular.zlib"),
+    embed_bytes("fonts/mono_bold.zlib"),
+];
+
+fn normalize_font_name(base_font: &str) -> vec.Vec<u8> {
+    let raw = mem.str_bytes(base_font);
+    let mut start: usize = 0;
+    if raw.len() > 7 && raw[6] == 0x2B {
+        let mut all_upper = true;
+        for b in &raw[0..6usize] {
+            if *b < 0x41 || *b > 0x5A {
+                all_upper = false;
+                break;
+            }
+        }
+        if all_upper {
+            start = 7;
+        }
+    }
+    let mut out = vec.Vec::<u8>.with_capacity(raw.len() - start);
+    for b in &raw[start..raw.len()] {
+        out.push(string.to_ascii_lowercase(*b));
+    }
+    return out;
+}
+
+pub fn classify_builtin_font(base_font: &str, fd_flags: u32, font_weight: i32) -> BuiltinFontKind {
+    let norm = normalize_font_name(base_font);
+    let s = norm.as_slice();
+    let is_mono = (fd_flags & 1) != 0
+        || s.contains(mem.str_bytes("courier"))
+        || s.contains(mem.str_bytes("mono"))
+        || s.contains(mem.str_bytes("consolas"))
+        || s.contains(mem.str_bytes("menlo"))
+        || s.contains(mem.str_bytes("inconsolata"))
+        || s.contains(mem.str_bytes("fixed"));
+    let has_sans = s.contains(mem.str_bytes("sans"));
+    let is_serif = !has_sans
+        && ((fd_flags & 2) != 0
+        || s.contains(mem.str_bytes("times"))
+        || s.contains(mem.str_bytes("serif"))
+        || s.contains(mem.str_bytes("georgia"))
+        || s.contains(mem.str_bytes("garamond"))
+        || s.contains(mem.str_bytes("palatino"))
+        || s.contains(mem.str_bytes("cambria"))
+        || s.contains(mem.str_bytes("bookman"))
+        || s.contains(mem.str_bytes("century"))
+        || s.contains(mem.str_bytes("minion")));
+    let is_bold = font_weight >= 600
+        || s.contains(mem.str_bytes("bold"))
+        || s.contains(mem.str_bytes("black"))
+        || s.contains(mem.str_bytes("heavy"))
+        || s.contains(mem.str_bytes("demi"))
+        || s.contains(mem.str_bytes("semibold"));
+    let is_italic = (fd_flags & 64) != 0
+        || s.contains(mem.str_bytes("italic"))
+        || s.contains(mem.str_bytes("oblique"))
+        || s.contains(mem.str_bytes("slant"));
+    if is_mono {
+        return if is_bold then BuiltinFontKind.MonoBold else BuiltinFontKind.MonoRegular;
+    }
+    if is_serif {
+        if is_bold {
+            return BuiltinFontKind.SerifBold;
+        }
+        if is_italic {
+            return BuiltinFontKind.SerifItalic;
+        }
+        return BuiltinFontKind.SerifRegular;
+    }
+    if is_bold && is_italic {
+        return BuiltinFontKind.SansBoldItalic;
+    }
+    if is_bold {
+        return BuiltinFontKind.SansBold;
+    }
+    if is_italic {
+        return BuiltinFontKind.SansItalic;
+    }
+    return BuiltinFontKind.SansRegular;
+}
+
+pub fn builtin_font_bytes(kind: BuiltinFontKind) -> vec.Vec<u8> {
+    return inflate.zlib_decompress(BUILTIN_FONT_ZLIBS[kind_slot(kind)]).unwrap();
+}
+
+pub fn kind_slot(kind: BuiltinFontKind) -> usize
+    ensures(result < 9) {
+    return match kind {
+        BuiltinFontKind.SansRegular => 0,
+        BuiltinFontKind.SansBold => 1,
+        BuiltinFontKind.SansItalic => 2,
+        BuiltinFontKind.SansBoldItalic => 3,
+        BuiltinFontKind.SerifRegular => 4,
+        BuiltinFontKind.SerifBold => 5,
+        BuiltinFontKind.SerifItalic => 6,
+        BuiltinFontKind.MonoRegular => 7,
+        BuiltinFontKind.MonoBold => 8,
+    };
+}
+
+impl BuiltinFontKind {
+    pub fn eq(self, other: BuiltinFontKind) -> bool {
+        return kind_slot(self) == kind_slot(other);
+    }
+}
+
+pub struct BuiltinFontCache {
+    bytes_slots: vec.Vec<vec.Vec<u8>>,
+    hash_slots: vec.Vec<u64>,
+    face_slots: vec.Vec<Option<font.FontFace>>,
+}
+
+impl BuiltinFontCache {
+    pub fn empty() -> BuiltinFontCache {
+        return BuiltinFontCache.{
+            bytes_slots: vec.Vec::<vec.Vec<u8>>.new(),
+            hash_slots: vec.Vec::<u64>.new(),
+            face_slots: vec.Vec::<Option<font.FontFace>>.new(),
+        };
+    }
+
+    pub fn new() -> BuiltinFontCache {
+        let mut c = BuiltinFontCache.empty();
+        c.init_slots();
+        return c;
+    }
+
+    fn init_slots(&mut self) {
+        while self.bytes_slots.len() < 9 {
+            self.bytes_slots.push(vec.Vec::<u8>.new());
+            self.hash_slots.push(0);
+            self.face_slots.push(Option.None);
+        }
+    }
+
+    pub fn ensure(&mut self, kind: BuiltinFontKind) -> usize
+        ensures(result < 9) {
+        self.init_slots();
+        let s = kind_slot(kind);
+        if self.bytes_slots[s].is_empty() {
+            let b = builtin_font_bytes(kind);
+            let fhash = dl.hash_font_bytes(b.as_slice());
+            let face_opt = font.parse_font_for_pdf(b.as_slice()).ok();
+            self.bytes_slots[s] = b;
+            self.hash_slots[s] = fhash;
+            self.face_slots[s] = face_opt;
+        }
+        return s;
+    }
+
+    pub fn bytes(&self, slot: usize) -> &[u8] from self
+        requires(slot < self.bytes_slots.len()) {
+        return self.bytes_slots[slot].as_slice();
+    }
+
+    pub fn font_hash(&self, slot: usize) -> u64
+        requires(slot < self.hash_slots.len()) {
+        return self.hash_slots[slot];
+    }
+
+    pub fn face(&self, slot: usize) -> Option<&font.FontFace> from self {
+        if slot >= self.face_slots.len() {
+            return Option.None;
+        }
+        return match &self.face_slots[slot] {
+            Option.Some(f) => Option.Some(f),
+            Option.None => Option.None,
+        };
+    }
+}
+
+fn t_check_builtin_font(kind: BuiltinFontKind, label: &str) {
+    let bytes = builtin_font_bytes(kind);
+    let face = font.parse_font_for_pdf(bytes.as_slice()).unwrap();
+    let cps = [0x0041u32, 0x00E9, 0x0159, 0x2014, 0x20AC];
+    for cp in &cps {
+        let gid = face.glyph_id(*cp);
+        debug.assert(gid != 0, f"{label} maps codepoint");
+        let outl = outline.extract_glyph_outline(bytes.as_slice(), gid).unwrap();
+        debug.assert(outl.segs.len() > 0, f"{label} non-empty outline");
+    }
+}
+
+test fn builtin_fonts_inflate_parse_and_outline_all_variants() {
+    t_check_builtin_font(BuiltinFontKind.SansRegular, "SansRegular");
+    t_check_builtin_font(BuiltinFontKind.SansBold, "SansBold");
+    t_check_builtin_font(BuiltinFontKind.SansItalic, "SansItalic");
+    t_check_builtin_font(BuiltinFontKind.SansBoldItalic, "SansBoldItalic");
+    t_check_builtin_font(BuiltinFontKind.SerifRegular, "SerifRegular");
+    t_check_builtin_font(BuiltinFontKind.SerifBold, "SerifBold");
+    t_check_builtin_font(BuiltinFontKind.SerifItalic, "SerifItalic");
+    t_check_builtin_font(BuiltinFontKind.MonoRegular, "MonoRegular");
+    t_check_builtin_font(BuiltinFontKind.MonoBold, "MonoBold");
+}
+
+test fn builtin_font_classification_matches_pdf_families() {
+    debug.assert(classify_builtin_font("ArialMT", 0, 0).eq(BuiltinFontKind.SansRegular), "ArialMT");
+    debug.assert(classify_builtin_font("Arial-BoldMT", 0, 0).eq(BuiltinFontKind.SansBold), "Arial-BoldMT");
+    debug.assert(classify_builtin_font("Arial-ItalicMT", 0, 0).eq(BuiltinFontKind.SansItalic), "Arial-ItalicMT");
+    debug.assert(classify_builtin_font("Arial-BoldItalicMT", 0, 0).eq(BuiltinFontKind.SansBoldItalic), "Arial-BoldItalicMT");
+    debug.assert(classify_builtin_font("TimesNewRomanPSMT", 0, 0).eq(BuiltinFontKind.SerifRegular), "TimesNewRomanPSMT");
+    debug.assert(classify_builtin_font("TimesNewRomanPS-BoldMT", 0, 0).eq(BuiltinFontKind.SerifBold), "TimesNewRomanPS-BoldMT");
+    debug.assert(classify_builtin_font("TimesNewRomanPS-ItalicMT", 0, 0).eq(BuiltinFontKind.SerifItalic), "TimesNewRomanPS-ItalicMT");
+    debug.assert(classify_builtin_font("Courier", 0, 0).eq(BuiltinFontKind.MonoRegular), "Courier");
+    debug.assert(classify_builtin_font("Courier-Bold", 0, 0).eq(BuiltinFontKind.MonoBold), "Courier-Bold");
+    debug.assert(classify_builtin_font("Helvetica-Oblique", 0, 0).eq(BuiltinFontKind.SansItalic), "Helvetica-Oblique");
+    debug.assert(classify_builtin_font("ABCDEF+Arial-BoldMT", 0, 0).eq(BuiltinFontKind.SansBold), "ABCDEF+Arial-BoldMT");
+    debug.assert(classify_builtin_font("MS-Sans-Serif", 0, 0).eq(BuiltinFontKind.SansRegular), "MS-Sans-Serif stays Sans");
+    debug.assert(classify_builtin_font("CustomUnknown", 1, 700).eq(BuiltinFontKind.MonoBold), "flags fixed+weight -> MonoBold");
+}
+
+test fn builtin_font_cache_reuses_inflated_bytes_and_face() {
+    let mut cache = BuiltinFontCache.new();
+    let s1 = cache.ensure(BuiltinFontKind.SansRegular);
+    let h1 = cache.font_hash(s1);
+    let len1 = cache.bytes(s1).len();
+    debug.assert(s1 == 0 && h1 != 0 && len1 > 10000, "first ensure populates SansRegular slot");
+    let s2 = cache.ensure(BuiltinFontKind.SansRegular);
+    debug.assert(s2 == s1 && cache.font_hash(s2) == h1 && cache.bytes(s2).len() == len1, "second ensure reuses slot");
+    let face = cache.face(s2).unwrap();
+    debug.assert(face.glyph_id(0x00E9) != 0, "cached face maps U+00E9");
+}

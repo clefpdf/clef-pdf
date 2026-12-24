@@ -1,0 +1,727 @@
+//~ CHECK-ONLY
+
+import cmap;
+import sfnt;
+import subset;
+import std.debug;
+import std.mem;
+import std.string;
+import std.vec;
+
+pub struct FontFace {
+    pub units_per_em: u16,
+    pub num_glyphs: u16,
+    pub ascender: i16,
+    pub descender: i16,
+    pub line_gap: i16,
+    pub bbox: sfnt.BBox,
+    pub italic_angle: i32,
+    pub is_fixed_pitch: bool,
+    pub cap_height: i16,
+    pub x_height: i16,
+    pub is_cff: bool,
+    pub ps_name: string.String,
+    pub advances: vec.Vec<u16>,
+    pub lsbs: vec.Vec<i16>,
+    pub cmap: cmap.Cmap,
+}
+
+impl FontFace {
+    pub fn advance_width(&self, gid: u16) -> u16 {
+        let idx = gid as usize;
+        if idx >= self.advances.len() {
+            return 0;
+        }
+        return self.advances[idx];
+    }
+
+    pub fn lsb(&self, gid: u16) -> i16 {
+        let idx = gid as usize;
+        if idx >= self.lsbs.len() {
+            return 0;
+        }
+        return self.lsbs[idx];
+    }
+
+    pub fn has_unicode_cmap(&self) -> bool {
+        return cmap.has_unicode_cmap(&self.cmap);
+    }
+
+    pub fn has_symbol_cmap(&self) -> bool {
+        return cmap.has_symbol_cmap(&self.cmap);
+    }
+
+    pub fn has_mac_roman_cmap(&self) -> bool {
+        return cmap.has_mac_roman_cmap(&self.cmap);
+    }
+
+    pub fn glyph_id_symbol(&self, code: u8) -> u16 {
+        return cmap.glyph_id_symbol(&self.cmap, code);
+    }
+
+    pub fn glyph_id_mac(&self, code: u8) -> u16 {
+        return cmap.glyph_id_mac(&self.cmap, code);
+    }
+
+    pub fn glyph_id(&self, codepoint: u32) -> u16 {
+        return cmap.glyph_id(&self.cmap, codepoint);
+    }
+}
+
+fn parse_font_inner(data: &[u8], require_all: bool) -> Result<FontFace, sfnt.FontError> {
+    let dir = sfnt.parse_directory(data)?;
+
+    let head_bytes = sfnt.require_table(data, &dir, "head")?;
+    let head = sfnt.parse_head(head_bytes)?;
+
+    let hhea_bytes = sfnt.require_table(data, &dir, "hhea")?;
+    let hhea = sfnt.parse_hhea(hhea_bytes)?;
+
+    let maxp_bytes = sfnt.require_table(data, &dir, "maxp")?;
+    let maxp = sfnt.parse_maxp(maxp_bytes)?;
+
+    let hmtx_bytes = sfnt.require_table(data, &dir, "hmtx")?;
+    let hmtx = sfnt.parse_hmtx(hmtx_bytes, hhea.num_h_metrics, maxp.num_glyphs)?;
+    let sfnt.HmtxTable.{ advances, lsbs } = hmtx;
+
+    let mut italic_angle: i32 = 0;
+    let mut is_fixed_pitch = false;
+    if require_all {
+        let post_bytes = sfnt.require_table(data, &dir, "post")?;
+        let post = sfnt.parse_post(post_bytes)?;
+        italic_angle = post.italic_angle;
+        is_fixed_pitch = post.is_fixed_pitch;
+    } else {
+        match sfnt.require_table(data, &dir, "post") {
+            Result.Ok(post_bytes) => {
+                match sfnt.parse_post(post_bytes) {
+                    Result.Ok(post) => {
+                        italic_angle = post.italic_angle;
+                        is_fixed_pitch = post.is_fixed_pitch;
+                    }
+                    Result.Err(_) => {}
+                }
+            }
+            Result.Err(_) => {}
+        }
+    }
+
+    let mut cm = cmap.empty_cmap();
+    if require_all {
+        let cmap_bytes = sfnt.require_table(data, &dir, "cmap")?;
+        cm = cmap.parse_cmap(cmap_bytes)?;
+    } else {
+        match sfnt.require_table(data, &dir, "cmap") {
+            Result.Ok(cmap_bytes) => {
+                match cmap.parse_cmap(cmap_bytes) {
+                    Result.Ok(parsed) => { cm = parsed; }
+                    Result.Err(_) => {}
+                }
+            }
+            Result.Err(_) => {}
+        }
+    }
+
+    let mut cap_height: i16 = 0;
+    let mut x_height: i16 = 0;
+    match sfnt.find_table(&dir, "OS/2") {
+        Option.Some(span) => {
+            if require_all {
+                let os2_bytes = sfnt.table_bytes(data, span)?;
+                let os2 = sfnt.parse_os2(os2_bytes)?;
+                cap_height = os2.cap_height;
+                x_height = os2.x_height;
+            } else {
+                match sfnt.table_bytes(data, span) {
+                    Result.Ok(os2_bytes) => {
+                        match sfnt.parse_os2(os2_bytes) {
+                            Result.Ok(os2) => {
+                                cap_height = os2.cap_height;
+                                x_height = os2.x_height;
+                            }
+                            Result.Err(_) => {}
+                        }
+                    }
+                    Result.Err(_) => {}
+                }
+            }
+        }
+        Option.None => {}
+    }
+
+    let mut ps_name = string.String.new();
+    match sfnt.find_table(&dir, "name") {
+        Option.Some(span) => {
+            if require_all {
+                let name_bytes = sfnt.table_bytes(data, span)?;
+                ps_name = sfnt.parse_ps_name(name_bytes)?;
+            } else {
+                match sfnt.table_bytes(data, span) {
+                    Result.Ok(name_bytes) => {
+                        match sfnt.parse_ps_name(name_bytes) {
+                            Result.Ok(nm) => { ps_name = nm; }
+                            Result.Err(_) => {}
+                        }
+                    }
+                    Result.Err(_) => {}
+                }
+            }
+        }
+        Option.None => {}
+    }
+
+    return Result.Ok(FontFace.{
+        units_per_em: head.units_per_em,
+        num_glyphs: maxp.num_glyphs,
+        ascender: hhea.ascender,
+        descender: hhea.descender,
+        line_gap: hhea.line_gap,
+        bbox: head.bbox,
+        italic_angle: italic_angle,
+        is_fixed_pitch: is_fixed_pitch,
+        cap_height: cap_height,
+        x_height: x_height,
+        is_cff: dir.is_cff,
+        ps_name: ps_name,
+        advances: advances,
+        lsbs: lsbs,
+        cmap: cm,
+    });
+}
+
+pub fn parse_font(data: &[u8]) -> Result<FontFace, sfnt.FontError> {
+    return parse_font_inner(data, true);
+}
+
+pub fn parse_font_for_pdf(data: &[u8]) -> Result<FontFace, sfnt.FontError> {
+    return parse_font_inner(data, false);
+}
+
+// ---- Synthetic SFNT builder helpers for tests ----
+
+struct TableBlob {
+    tag: u32,
+    bytes: vec.Vec<u8>,
+}
+
+fn build_sfnt(version: u32, tables: &[TableBlob]) -> vec.Vec<u8> {
+    let mut out = vec.Vec::<u8>.new();
+    let num_tables = tables.len() as% u16;
+    sfnt.push_u32(&mut out, version);
+    sfnt.push_u16(&mut out, num_tables);
+    sfnt.push_u16(&mut out, 0);
+    sfnt.push_u16(&mut out, 0);
+    sfnt.push_u16(&mut out, 0);
+
+    let mut cur_off: usize = 12 + tables.len() * 16;
+    for tbl in tables {
+        let len = tbl.bytes.len();
+        sfnt.push_u32(&mut out, tbl.tag);
+        sfnt.push_u32(&mut out, 0); // checksum
+        sfnt.push_u32(&mut out, cur_off as% u32);
+        sfnt.push_u32(&mut out, len as% u32);
+        let padded = (len + 3) & (~3);
+        cur_off = cur_off + padded;
+    }
+
+    for tbl in tables {
+        out.extend_from_slice(tbl.bytes.as_slice());
+        let len = tbl.bytes.len();
+        let rem = len & 3;
+        if rem != 0 {
+            sfnt.push_zeros(&mut out, 4 - rem);
+        }
+    }
+    return out;
+}
+
+fn make_head(upem: u16, x_min: i16, y_min: i16, x_max: i16, y_max: i16, loc_fmt: i16) -> vec.Vec<u8> {
+    let mut b = vec.Vec::<u8>.new();
+    sfnt.push_u16(&mut b, 1);          // majorVersion
+    sfnt.push_u16(&mut b, 0);          // minorVersion
+    sfnt.push_u32(&mut b, 0x00010000); // fontRevision
+    sfnt.push_u32(&mut b, 0);          // checksumAdjustment
+    sfnt.push_u32(&mut b, 0x5F0F3CF5); // magicNumber
+    sfnt.push_u16(&mut b, 0);          // flags
+    sfnt.push_u16(&mut b, upem);
+    sfnt.push_zeros(&mut b, 16); // created + modified
+    sfnt.push_i16(&mut b, x_min);
+    sfnt.push_i16(&mut b, y_min);
+    sfnt.push_i16(&mut b, x_max);
+    sfnt.push_i16(&mut b, y_max);
+    sfnt.push_u16(&mut b, 0); // macStyle
+    sfnt.push_u16(&mut b, 8); // lowestRecPPEM
+    sfnt.push_i16(&mut b, 2); // fontDirectionHint
+    sfnt.push_i16(&mut b, loc_fmt);
+    sfnt.push_i16(&mut b, 0); // glyphDataFormat
+    return b;
+}
+
+fn make_hhea(asc: i16, desc: i16, gap: i16, num_h_metrics: u16) -> vec.Vec<u8> {
+    let mut b = vec.Vec::<u8>.new();
+    sfnt.push_u16(&mut b, 1);
+    sfnt.push_u16(&mut b, 0);
+    sfnt.push_i16(&mut b, asc);
+    sfnt.push_i16(&mut b, desc);
+    sfnt.push_i16(&mut b, gap);
+    sfnt.push_zeros(&mut b, 22);
+    sfnt.push_i16(&mut b, 0); // metricDataFormat
+    sfnt.push_u16(&mut b, num_h_metrics);
+    return b;
+}
+
+fn make_maxp_v1(num_glyphs: u16) -> vec.Vec<u8> {
+    let mut b = vec.Vec::<u8>.new();
+    sfnt.push_u32(&mut b, 0x00010000);
+    sfnt.push_u16(&mut b, num_glyphs);
+    sfnt.push_zeros(&mut b, 26);
+    return b;
+}
+
+fn make_maxp_cff(num_glyphs: u16) -> vec.Vec<u8> {
+    let mut b = vec.Vec::<u8>.new();
+    sfnt.push_u32(&mut b, 0x00005000);
+    sfnt.push_u16(&mut b, num_glyphs);
+    return b;
+}
+
+fn make_post(italic_angle: i32, is_fixed_pitch: u32) -> vec.Vec<u8> {
+    let mut b = vec.Vec::<u8>.new();
+    sfnt.push_u32(&mut b, 0x00030000);
+    sfnt.push_i32(&mut b, italic_angle);
+    sfnt.push_i16(&mut b, -100);
+    sfnt.push_i16(&mut b, 50);
+    sfnt.push_u32(&mut b, is_fixed_pitch);
+    sfnt.push_zeros(&mut b, 16);
+    return b;
+}
+
+fn make_os2_v2(weight: u16, fs_type: u16, x_height: i16, cap_height: i16) -> vec.Vec<u8> {
+    let mut b = vec.Vec::<u8>.new();
+    sfnt.push_u16(&mut b, 2);   // version 2
+    sfnt.push_i16(&mut b, 500); // xAvgCharWidth
+    sfnt.push_u16(&mut b, weight);
+    sfnt.push_u16(&mut b, 5); // usWidthClass
+    sfnt.push_u16(&mut b, fs_type);
+    sfnt.push_zeros(&mut b, 76);       // bytes 10..86
+    sfnt.push_i16(&mut b, x_height);   // 86
+    sfnt.push_i16(&mut b, cap_height); // 88
+    sfnt.push_zeros(&mut b, 6);        // 90..96
+    return b;
+}
+
+fn make_name_utf16be_ps(ps_name: &str) -> vec.Vec<u8> {
+    let raw = mem.str_bytes(ps_name);
+    let mut b = vec.Vec::<u8>.new();
+    sfnt.push_u16(&mut b, 0);  // version
+    sfnt.push_u16(&mut b, 1);  // count
+    sfnt.push_u16(&mut b, 18); // storageOffset = 6 + 12
+    // nameRecord: platform 3, encoding 1, language 0x0409, nameID 6
+    sfnt.push_u16(&mut b, 3);
+    sfnt.push_u16(&mut b, 1);
+    sfnt.push_u16(&mut b, 0x0409);
+    sfnt.push_u16(&mut b, 6);
+    sfnt.push_u16(&mut b, (raw.len() * 2) as% u16);
+    sfnt.push_u16(&mut b, 0);
+    for ch in raw {
+        b.push(0);
+        b.push(*ch);
+    }
+    return b;
+}
+
+fn make_name_mac_ascii_ps(ps_name: &str) -> vec.Vec<u8> {
+    let raw = mem.str_bytes(ps_name);
+    let mut b = vec.Vec::<u8>.new();
+    sfnt.push_u16(&mut b, 0);
+    sfnt.push_u16(&mut b, 1);
+    sfnt.push_u16(&mut b, 18);
+    // nameRecord: platform 1, encoding 0, language 0, nameID 6
+    sfnt.push_u16(&mut b, 1);
+    sfnt.push_u16(&mut b, 0);
+    sfnt.push_u16(&mut b, 0);
+    sfnt.push_u16(&mut b, 6);
+    sfnt.push_u16(&mut b, raw.len() as% u16);
+    sfnt.push_u16(&mut b, 0);
+    b.extend_from_slice(raw);
+    return b;
+}
+
+fn make_simple_cmap4() -> vec.Vec<u8> {
+    // 'A'..'C' (0x41..0x43) -> gid 1..3 (delta -64, idRangeOffset 0)
+    // 'x'..'y' (0x78..0x79) -> gid [4, 0] via idRangeOffset
+    let mut b = vec.Vec::<u8>.new();
+    sfnt.push_u16(&mut b, 0);
+    sfnt.push_u16(&mut b, 1);
+    sfnt.push_u16(&mut b, 3);
+    sfnt.push_u16(&mut b, 1);
+    sfnt.push_u32(&mut b, 12);
+
+    // 3 segments + 2 glyph_ids = 16 + 24 + 4 = 44 bytes
+    sfnt.push_u16(&mut b, 4);
+    sfnt.push_u16(&mut b, 44);
+    sfnt.push_u16(&mut b, 0);
+    sfnt.push_u16(&mut b, 6);
+    sfnt.push_u16(&mut b, 4);
+    sfnt.push_u16(&mut b, 1);
+    sfnt.push_u16(&mut b, 2);
+
+    sfnt.push_u16(&mut b, 0x0043);
+    sfnt.push_u16(&mut b, 0x0079);
+    sfnt.push_u16(&mut b, 0xFFFF);
+    sfnt.push_u16(&mut b, 0);
+    sfnt.push_u16(&mut b, 0x0041);
+    sfnt.push_u16(&mut b, 0x0078);
+    sfnt.push_u16(&mut b, 0xFFFF);
+    sfnt.push_i16(&mut b, -64);
+    sfnt.push_i16(&mut b, 0);
+    sfnt.push_i16(&mut b, 1);
+    sfnt.push_u16(&mut b, 0);
+    sfnt.push_u16(&mut b, 4); // (3 - 1) * 2
+    sfnt.push_u16(&mut b, 0);
+    sfnt.push_u16(&mut b, 4); // 'x' -> 4
+    sfnt.push_u16(&mut b, 0); // 'y' -> 0
+    return b;
+}
+
+test fn parse_truetype_font_full() {
+    let mut hmtx = vec.Vec::<u8>.new();
+    // num_h_metrics = 3, num_glyphs = 5 -> glyphs 3, 4 repeat advance 700
+    sfnt.push_u16(&mut hmtx, 500);
+    sfnt.push_i16(&mut hmtx, 0);
+    sfnt.push_u16(&mut hmtx, 650);
+    sfnt.push_i16(&mut hmtx, 40);
+    sfnt.push_u16(&mut hmtx, 700);
+    sfnt.push_i16(&mut hmtx, -20);
+    // extra lsbs for gid 3 and 4
+    sfnt.push_i16(&mut hmtx, 15);
+    sfnt.push_i16(&mut hmtx, 30);
+
+    let mut tables = vec.Vec::<TableBlob>.new();
+    tables.push(TableBlob.{ tag: sfnt.make_tag("OS/2"), bytes: make_os2_v2(700, 0, 520, 710) });
+    tables.push(TableBlob.{ tag: sfnt.make_tag("cmap"), bytes: make_simple_cmap4() });
+    tables.push(TableBlob.{ tag: sfnt.make_tag("head"), bytes: make_head(1000, -100, -250, 1100, 950, 1) });
+    tables.push(TableBlob.{ tag: sfnt.make_tag("hhea"), bytes: make_hhea(800, -200, 90, 3) });
+    tables.push(TableBlob.{ tag: sfnt.make_tag("hmtx"), bytes: hmtx });
+    tables.push(TableBlob.{ tag: sfnt.make_tag("maxp"), bytes: make_maxp_v1(5) });
+    tables.push(TableBlob.{ tag: sfnt.make_tag("name"), bytes: make_name_utf16be_ps("ClefSans-Bold") });
+    tables.push(TableBlob.{ tag: sfnt.make_tag("post"), bytes: make_post(-786432, 1) }); // -12.0 in 16.16 fixed
+
+    let blob = build_sfnt(0x00010000, tables.as_slice());
+    let face = parse_font(blob.as_slice()).unwrap();
+
+    debug.assert(!face.is_cff, "TrueType is not CFF");
+    debug.assert(face.units_per_em == 1000, "upem");
+    debug.assert(face.num_glyphs == 5, "num_glyphs");
+    debug.assert(face.ascender == 800 && face.descender == -200 && face.line_gap == 90, "hhea metrics");
+    debug.assert(face.bbox.x_min == -100 && face.bbox.y_min == -250, "bbox min");
+    debug.assert(face.bbox.x_max == 1100 && face.bbox.y_max == 950, "bbox max");
+    debug.assert(face.italic_angle == -786432 && face.is_fixed_pitch, "post metrics");
+    debug.assert(face.cap_height == 710 && face.x_height == 520, "OS/2 heights");
+    debug.assert(face.ps_name.as_str().eq("ClefSans-Bold"), "UTF-16BE PS name");
+
+    debug.assert(face.advance_width(0) == 500, "gid 0 advance");
+    debug.assert(face.advance_width(1) == 650, "gid 1 advance");
+    debug.assert(face.advance_width(2) == 700, "gid 2 advance");
+    debug.assert(face.advance_width(3) == 700, "gid 3 repeated advance");
+    debug.assert(face.advance_width(4) == 700, "gid 4 repeated advance");
+    debug.assert(face.advance_width(5) == 0, "oob gid advance is 0");
+    debug.assert(face.lsb(2) == -20 && face.lsb(3) == 15 && face.lsb(4) == 30, "lsbs");
+
+    debug.assert(face.glyph_id(0x41) == 1, "A -> 1");
+    debug.assert(face.glyph_id(0x43) == 3, "C -> 3");
+    debug.assert(face.glyph_id(0x78) == 4, "x -> 4");
+    debug.assert(face.glyph_id(0x79) == 0, "y -> 0");
+}
+
+// A collection of two fonts whose only differences are the name and the em size.
+fn make_collection() -> vec.Vec<u8> {
+    let mut fonts = vec.Vec::<vec.Vec<u8>>.new();
+    for i in 0..2usize {
+        let mut hmtx = vec.Vec::<u8>.new();
+        sfnt.push_u16(&mut hmtx, 500);
+        sfnt.push_i16(&mut hmtx, 0);
+        let mut tables = vec.Vec::<TableBlob>.new();
+        tables.push(TableBlob.{ tag: sfnt.make_tag("cmap"), bytes: make_simple_cmap4() });
+        tables.push(TableBlob.{ tag: sfnt.make_tag("head"), bytes: make_head(if i == 0 then 1000 else 2048, 0, 0, 10, 10, 1) });
+        tables.push(TableBlob.{ tag: sfnt.make_tag("hhea"), bytes: make_hhea(800, -200, 90, 1) });
+        tables.push(TableBlob.{ tag: sfnt.make_tag("hmtx"), bytes: hmtx });
+        tables.push(TableBlob.{ tag: sfnt.make_tag("maxp"), bytes: make_maxp_v1(1) });
+        tables.push(TableBlob.{ tag: sfnt.make_tag("name"), bytes: make_name_utf16be_ps(if i == 0 then "First" else "Second") });
+        tables.push(TableBlob.{ tag: sfnt.make_tag("post"), bytes: make_post(0, 0) });
+        fonts.push(build_sfnt(0x00010000, tables.as_slice()));
+    }
+
+    let mut out = vec.Vec::<u8>.new();
+    sfnt.push_u32(&mut out, sfnt.make_tag("ttcf"));
+    sfnt.push_u32(&mut out, 0x00010000);
+    sfnt.push_u32(&mut out, 2);
+    sfnt.push_u32(&mut out, 20);
+    sfnt.push_u32(&mut out, (20 + fonts[0].len()) as% u32);
+    for font_bytes in &fonts {
+        // Table offsets count from the start of the collection.
+        let base = out.len();
+        let src = font_bytes.as_slice();
+        out.extend_from_slice(&src[0..12]);
+        let n = sfnt.read_u16(src, 4).unwrap() as usize;
+        for r in 0..n {
+            let entry = 12 + r * 16;
+            out.extend_from_slice(&src[entry..(entry + 8)]);
+            sfnt.push_u32(&mut out, sfnt.read_u32(src, entry + 8).unwrap() + (base as% u32));
+            out.extend_from_slice(&src[(entry + 12)..(entry + 16)]);
+        }
+        out.extend_from_slice(&src[(12 + n * 16)..src.len()]);
+    }
+    return out;
+}
+
+test fn collection_faces() {
+    let ttc = make_collection();
+    let data = ttc.as_slice();
+    debug.assert(sfnt.face_count(data).unwrap() == 2, "two faces");
+    debug.assert(match parse_font(data) { Result.Err(sfnt.FontError.UnsupportedSfnt) => true, _ => false }, "a face must be chosen");
+
+    let names: [&str; 2] = ["First", "Second"];
+    let ems: [u16; 2] = [1000, 2048];
+    for i in 0..2usize {
+        let one = subset.extract_face(data, i as% u32).unwrap();
+        let face = parse_font(one.as_slice()).unwrap();
+        debug.assert(face.ps_name.as_str().eq(names[i]) && face.units_per_em == ems[i], "face name and em size");
+        // The same tables as in the collection; a single font is its own face 0.
+        let dir = sfnt.parse_directory_face(data, i as% u32).unwrap();
+        let one_dir = sfnt.parse_directory(one.as_slice()).unwrap();
+        let in_ttc = sfnt.require_table(data, &dir, "cmap").unwrap();
+        debug.assert(in_ttc.eq(sfnt.require_table(one.as_slice(), &one_dir, "cmap").unwrap()), "cmap bytes");
+        debug.assert(sfnt.face_count(one.as_slice()).unwrap() == 1, "single font");
+        debug.assert(subset.extract_face(one.as_slice(), 0).unwrap().as_slice().eq(one.as_slice()), "extracting twice changes nothing");
+        debug.assert(subset.extract_face(one.as_slice(), 1).is_err(), "no face 1 in a single font");
+    }
+    debug.assert(subset.extract_face(data, 2).is_err(), "face index past the end");
+    debug.assert(subset.extract_face(data, 0xFFFF_FFFF).is_err(), "largest face index");
+}
+
+test fn collection_malformed() {
+    let ttc = make_collection();
+    // Cut anywhere: an error or a font, never a trap.
+    for n in 0..ttc.len() {
+        let cut = &ttc.as_slice()[0..n];
+        let _ = sfnt.face_count(cut);
+        let _ = subset.extract_face(cut, 0);
+        debug.assert(subset.extract_face(cut, 1).is_err() || n + 4 > ttc.len(), "the last face needs all bytes");
+    }
+
+    // (byte offset, value) of each patched u32.
+    let patches: [(usize, u32); 7] = [
+        (4, 0x00030000),   // unknown version
+        (8, 0),            // no fonts
+        (8, 0xFFFF_FFFF),  // offset table past the end
+        (16, 0xFFFF_FFFF), // directory past the end
+        (16, 0),           // directory that is the collection itself
+        (16, 8),           // directory inside the header
+        (8, 1),            // face 1 does not exist
+    ];
+    for p in &patches {
+        let mut bad = vec.Vec.from_slice(ttc.as_slice());
+        let (off, v) = *p;
+        for k in 0..4usize {
+            bad[off + k] = ((v >> ((24 - k * 8) as% u32)) & 0xFF) as% u8;
+        }
+        debug.assert(subset.extract_face(bad.as_slice(), 1).is_err(), "malformed collection");
+    }
+
+    // Tables that overlap would multiply the size of the output.
+    let mut bomb = vec.Vec::<u8>.new();
+    sfnt.push_u32(&mut bomb, 0x00010000);
+    sfnt.push_u16(&mut bomb, 4);
+    sfnt.push_zeros(&mut bomb, 6);
+    for _i in 0..4usize {
+        sfnt.push_u32(&mut bomb, sfnt.make_tag("glyf"));
+        sfnt.push_u32(&mut bomb, 0);
+        sfnt.push_u32(&mut bomb, 0);
+        sfnt.push_u32(&mut bomb, 76);
+    }
+    debug.assert(bomb.len() == 76 && subset.extract_face(bomb.as_slice(), 0).is_err(), "overlapping tables");
+}
+
+test fn parse_cff_otto_and_mac_name_without_os2() {
+    let mut hmtx = vec.Vec::<u8>.new();
+    sfnt.push_u16(&mut hmtx, 600);
+    sfnt.push_i16(&mut hmtx, 10);
+    sfnt.push_u16(&mut hmtx, 600);
+    sfnt.push_i16(&mut hmtx, 20);
+
+    let mut tables = vec.Vec::<TableBlob>.new();
+    tables.push(TableBlob.{ tag: sfnt.make_tag("cmap"), bytes: make_simple_cmap4() });
+    tables.push(TableBlob.{ tag: sfnt.make_tag("head"), bytes: make_head(2048, 0, -400, 1500, 1600, 0) });
+    tables.push(TableBlob.{ tag: sfnt.make_tag("hhea"), bytes: make_hhea(1600, -400, 0, 2) });
+    tables.push(TableBlob.{ tag: sfnt.make_tag("hmtx"), bytes: hmtx });
+    tables.push(TableBlob.{ tag: sfnt.make_tag("maxp"), bytes: make_maxp_cff(2) });
+    tables.push(TableBlob.{ tag: sfnt.make_tag("name"), bytes: make_name_mac_ascii_ps("MonoOTF") });
+    tables.push(TableBlob.{ tag: sfnt.make_tag("post"), bytes: make_post(0, 0) });
+
+    let blob = build_sfnt(sfnt.make_tag("OTTO"), tables.as_slice());
+    let face = parse_font(blob.as_slice()).unwrap();
+
+    debug.assert(face.is_cff, "OTTO is CFF");
+    debug.assert(!face.is_fixed_pitch, "proportional");
+    debug.assert(face.cap_height == 0 && face.x_height == 0, "optional OS/2 absent defaults to 0");
+    debug.assert(face.ps_name.as_str().eq("MonoOTF"), "MacASCII PS name");
+}
+
+test fn malformed_and_truncated_sfnt_errors() {
+    // Empty / too short
+    let empty: [u8; 0] = [];
+    debug.assert(match parse_font(&empty) { Result.Err(sfnt.FontError.UnexpectedEof) => true, _ => false }, "empty");
+
+    // Invalid SFNT magic
+    let bad_magic: [u8; 12] = [0x12, 0x34, 0x56, 0x78, 0, 0, 0, 0, 0, 0, 0, 0];
+    debug.assert(match parse_font(&bad_magic) { Result.Err(sfnt.FontError.InvalidSfnt) => true, _ => false }, "bad magic");
+
+    // Unsupported SFNT collection ("ttcf")
+    let ttcf: [u8; 12] = [0x74, 0x74, 0x63, 0x66, 0, 1, 0, 0, 0, 0, 0, 0];
+    debug.assert(match parse_font(&ttcf) { Result.Err(sfnt.FontError.UnsupportedSfnt) => true, _ => false }, "ttcf unsupported");
+
+    // Missing required table (directory with only 'head')
+    let mut only_head = vec.Vec::<TableBlob>.new();
+    only_head.push(TableBlob.{ tag: sfnt.make_tag("head"), bytes: make_head(1000, 0, 0, 500, 500, 0) });
+    let missing_blob = build_sfnt(sfnt.make_tag("true"), only_head.as_slice());
+    debug.assert(match parse_font(missing_blob.as_slice()) { Result.Err(sfnt.FontError.MissingTable) => true, _ => false }, "missing hhea");
+
+    // Truncated blob inside a table
+    let mut truncated = build_sfnt(0x00010000, only_head.as_slice());
+    let _ = truncated.pop();
+    let _ = truncated.pop();
+    let _ = truncated.pop();
+    let _ = truncated.pop();
+    debug.assert(match parse_font(truncated.as_slice()) { Result.Err(sfnt.FontError.UnexpectedEof) => true, _ => false }, "truncated table");
+
+    // Invalid head magic number
+    let mut bad_head = make_head(1000, 0, 0, 500, 500, 0);
+    bad_head[12] = 0;
+    debug.assert(match sfnt.parse_head(bad_head.as_slice()) { Result.Err(sfnt.FontError.InvalidTable) => true, _ => false }, "bad head magic");
+
+    // Invalid hmtx (num_h_metrics > num_glyphs)
+    let small_hmtx: [u8; 8] = [0; 8];
+    debug.assert(match sfnt.parse_hmtx(&small_hmtx, 3, 2) { Result.Err(sfnt.FontError.InvalidTable) => true, _ => false }, "nhm > ng");
+    // Truncated hmtx: 1 long metric + 2 lsbs needs 8 bytes.
+    let short_hmtx: [u8; 7] = [0; 7];
+    debug.assert(match sfnt.parse_hmtx(&short_hmtx, 1, 3) { Result.Err(sfnt.FontError.UnexpectedEof) => true, _ => false }, "truncated hmtx");
+}
+
+test fn hmtx_full_range_values() {
+    // adv 0xFFFF / lsb -32768, adv 0x8001 / lsb 0x7FFF, then extra lsbs -1 and 0x0102; trailing bytes ignored.
+    let raw: [u8; 14] = [0xFF, 0xFF, 0x80, 0x00, 0x80, 0x01, 0x7F, 0xFF, 0xFF, 0xFF, 0x01, 0x02, 0xAA, 0xBB];
+    let h = sfnt.parse_hmtx(&raw, 2, 4).unwrap();
+    debug.assert(h.advances.len() == 4 && h.lsbs.len() == 4, "hmtx lengths");
+    debug.assert(h.advances[0] == 0xFFFF && h.lsbs[0] == -32768, "gid 0");
+    debug.assert(h.advances[1] == 0x8001 && h.lsbs[1] == 32767, "gid 1");
+    debug.assert(h.advances[2] == 0x8001 && h.lsbs[2] == -1, "gid 2 repeats last advance");
+    debug.assert(h.advances[3] == 0x8001 && h.lsbs[3] == 0x0102, "gid 3");
+}
+
+test fn os2_v0_and_name_priority() {
+    // OS/2 v0 (78 bytes): x_height and cap_height default to 0, weight/fs_type are read.
+    let mut os2_v0 = vec.Vec::<u8>.new();
+    sfnt.push_u16(&mut os2_v0, 0); // version 0
+    sfnt.push_i16(&mut os2_v0, 500);
+    sfnt.push_u16(&mut os2_v0, 400); // weightClass
+    sfnt.push_u16(&mut os2_v0, 5);
+    sfnt.push_u16(&mut os2_v0, 8); // fsType
+    sfnt.push_zeros(&mut os2_v0, 68);
+    let parsed_os2 = sfnt.parse_os2(os2_v0.as_slice()).unwrap();
+    debug.assert(parsed_os2.weight_class == 400 && parsed_os2.fs_type == 8, "os2 v0 fields");
+    debug.assert(parsed_os2.cap_height == 0 && parsed_os2.x_height == 0, "os2 v0 heights 0");
+
+    // name table with both platform 1 (MacASCII) and platform 3 (UTF-16BE) for nameID 6 -> prefers platform 3.
+    let mac_str = mem.str_bytes("MacName");
+    let win_str = mem.str_bytes("WinName");
+    let mut name_tbl = vec.Vec::<u8>.new();
+    sfnt.push_u16(&mut name_tbl, 0);  // version
+    sfnt.push_u16(&mut name_tbl, 2);  // count
+    sfnt.push_u16(&mut name_tbl, 30); // storageOffset = 6 + 2 * 12
+    // Record 0: platform 1, encoding 0, lang 0, nameID 6
+    sfnt.push_u16(&mut name_tbl, 1);
+    sfnt.push_u16(&mut name_tbl, 0);
+    sfnt.push_u16(&mut name_tbl, 0);
+    sfnt.push_u16(&mut name_tbl, 6);
+    sfnt.push_u16(&mut name_tbl, mac_str.len() as% u16);
+    sfnt.push_u16(&mut name_tbl, 0);
+    // Record 1: platform 3, encoding 1, lang 0x0409, nameID 6
+    sfnt.push_u16(&mut name_tbl, 3);
+    sfnt.push_u16(&mut name_tbl, 1);
+    sfnt.push_u16(&mut name_tbl, 0x0409);
+    sfnt.push_u16(&mut name_tbl, 6);
+    sfnt.push_u16(&mut name_tbl, (win_str.len() * 2) as% u16);
+    sfnt.push_u16(&mut name_tbl, mac_str.len() as% u16);
+
+    name_tbl.extend_from_slice(mac_str);
+    for ch in win_str {
+        name_tbl.push(0);
+        name_tbl.push(*ch);
+    }
+    let ps = sfnt.parse_ps_name(name_tbl.as_slice()).unwrap();
+    debug.assert(ps.as_bytes().eq(win_str), "prefers Windows UTF-16BE nameID 6");
+}
+
+test fn parse_font_for_pdf_handles_subset_without_cmap_post_and_symbol_cmap() {
+    // 1. Subset TrueType SFNT with ONLY head, hhea, maxp, hmtx (no cmap, no post):
+    //    parse_font fails MissingTable, parse_font_for_pdf succeeds cleanly.
+    let mut hmtx = vec.Vec::<u8>.new();
+    sfnt.push_u16(&mut hmtx, 500);
+    sfnt.push_i16(&mut hmtx, 0);
+    sfnt.push_u16(&mut hmtx, 600);
+    sfnt.push_i16(&mut hmtx, 20);
+
+    let mut subset_tbls = vec.Vec::<TableBlob>.new();
+    subset_tbls.push(TableBlob.{ tag: sfnt.make_tag("head"), bytes: make_head(1000, 0, -200, 600, 800, 0) });
+    subset_tbls.push(TableBlob.{ tag: sfnt.make_tag("hhea"), bytes: make_hhea(800, -200, 0, 2) });
+    subset_tbls.push(TableBlob.{ tag: sfnt.make_tag("maxp"), bytes: make_maxp_v1(2) });
+    subset_tbls.push(TableBlob.{ tag: sfnt.make_tag("hmtx"), bytes: hmtx });
+    let subset_blob = build_sfnt(0x00010000, subset_tbls.as_slice());
+
+    debug.assert(
+        match parse_font(subset_blob.as_slice()) {
+            Result.Err(sfnt.FontError.MissingTable) => true,
+            _ => false,
+        },
+        "strict parse_font still rejects missing post/cmap",
+    );
+    let pdf_face = parse_font_for_pdf(subset_blob.as_slice()).unwrap();
+    debug.assert(pdf_face.units_per_em == 1000 && pdf_face.num_glyphs == 2, "subset metrics parsed");
+    debug.assert(pdf_face.advance_width(1) == 600 && pdf_face.glyph_id(0x41) == 0, "hmtx and empty cmap");
+
+    // 2. Symbol (3, 0) format 4 cmap mapping 0xF0B4..=0xF0B4 -> gid 3 (delta = 3 - 0xF0B4)
+    let mut sym_cmap = vec.Vec::<u8>.new();
+    sfnt.push_u16(&mut sym_cmap, 0); // version
+    sfnt.push_u16(&mut sym_cmap, 1); // numTables
+    sfnt.push_u16(&mut sym_cmap, 3); // platform 3 Windows
+    sfnt.push_u16(&mut sym_cmap, 0); // encoding 0 Symbol
+    sfnt.push_u32(&mut sym_cmap, 12);
+    // format 4: 2 segments (0xF0B4..0xF0B4, 0xFFFF..0xFFFF) => length = 14 + 4*2*2 + 2 = 32
+    sfnt.push_u16(&mut sym_cmap, 4);
+    sfnt.push_u16(&mut sym_cmap, 32);
+    sfnt.push_u16(&mut sym_cmap, 0);
+    sfnt.push_u16(&mut sym_cmap, 4); // segCountX2 = 4
+    sfnt.push_u16(&mut sym_cmap, 4); // searchRange
+    sfnt.push_u16(&mut sym_cmap, 1); // entrySelector
+    sfnt.push_u16(&mut sym_cmap, 0); // rangeShift
+    // endCodes
+    sfnt.push_u16(&mut sym_cmap, 0xF0B4);
+    sfnt.push_u16(&mut sym_cmap, 0xFFFF);
+    sfnt.push_u16(&mut sym_cmap, 0); // reservedPad
+    // startCodes
+    sfnt.push_u16(&mut sym_cmap, 0xF0B4);
+    sfnt.push_u16(&mut sym_cmap, 0xFFFF);
+    // idDeltas
+    sfnt.push_i16(&mut sym_cmap, ((3i32 - 0xF0B4) as% i16));
+    sfnt.push_i16(&mut sym_cmap, 1);
+    // idRangeOffsets
+    sfnt.push_u16(&mut sym_cmap, 0);
+    sfnt.push_u16(&mut sym_cmap, 0);
+
+    subset_tbls.push(TableBlob.{ tag: sfnt.make_tag("cmap"), bytes: sym_cmap });
+    let sym_blob = build_sfnt(0x00010000, subset_tbls.as_slice());
+    let sym_face = parse_font_for_pdf(sym_blob.as_slice()).unwrap();
+    debug.assert(sym_face.glyph_id(0xF0B4) == 3, "Symbol (3,0) direct PUA lookup");
+    debug.assert(sym_face.glyph_id(0x00B4) == 3, "Symbol (3,0) 0xF0xx byte fallback lookup");
+}

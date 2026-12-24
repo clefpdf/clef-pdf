@@ -1,0 +1,304 @@
+// The PDF file as a stream of finished objects. Objects are serialized at once; only their offsets stay until the end.
+
+import crypto.sha256;
+import flate.deflate;
+import num;
+import pdf.cos.writer;
+import std.map;
+import std.mem;
+import std.string;
+import std.vec;
+
+pub const ERR_TRAP: u32 = 1;
+pub const ERR_ARGUMENT: u32 = 4;
+pub const ERR_MEMORY: u32 = 5;
+pub const ERR_FORMAT: u32 = 7;
+pub const ERR_STATE: u32 = 8;
+pub const ERR_UNSUPPORTED: u32 = 10;
+pub const ERR_LIMIT: u32 = 11;
+
+// Larger objects are not compared with others.
+const MAX_HASHED: usize = 4 * 1024 * 1024;
+
+// The dictionary entry of a stream that `deflate.zlib_compress` made.
+pub const FLATE: &str = "/Filter/FlateDecode";
+
+// clef-pdf's renderer leaves larger images out.
+pub const MAX_DRAWN_PIXELS: u64 = 33_554_432;
+pub const MAX_DRAWN_SIDE: u32 = 16384;
+
+pub fn can_be_drawn(w: u32, h: u32) -> bool {
+    return w <= MAX_DRAWN_SIDE && h <= MAX_DRAWN_SIDE && (w as u64) * (h as u64) <= MAX_DRAWN_PIXELS;
+}
+
+// A CLEFW_* status with its text.
+pub struct Fail {
+    pub code: u32,
+    pub text: string.String,
+}
+
+pub fn fail(code: u32, text: &str) -> Fail {
+    return Fail.{ code: code, text: string.String.from_str(text) };
+}
+
+pub struct File {
+    pub out: vec.Vec<u8>,
+    // Bytes already handed to the caller.
+    base: u64,
+    // Length of the data of the caller that belongs behind `out`, see `stream_refer`.
+    outside: u64,
+    // offsets[n - 1] is where object n starts.
+    offsets: vec.Vec<u32>,
+    // Streams are not compressed, because the file is only made to be drawn.
+    pub plain: bool,
+    // The file gets an identifier: a hash of its objects, so that equal documents have the same one.
+    pub identified: bool,
+    hash: sha256.Sha256,
+    // Object numbers by the hash of what `intern` was given, and by the keys of `remember`.
+    known: map.BTreeMap<string.String, u32>,
+}
+
+// For `File.undo`.
+pub struct Mark {
+    bytes: usize,
+    objects: usize,
+}
+
+impl Copy for Mark {}
+
+// SHA-256 as 64 hex digits.
+pub fn hex_hash(data: &[u8]) -> string.String {
+    return string.String.from_utf8(hex_digits(&sha256.sha256(data))).unwrap_or(string.String.new());
+}
+
+pub fn hex_digits(hash: &[u8]) -> vec.Vec<u8> {
+    let mut hex = vec.Vec::<u8>.new();
+    for i in 0..hash.len() / 2 {
+        num.push_hex16(&mut hex, ((hash[i * 2] as u32) << 8) | (hash[i * 2 + 1] as u32));
+    }
+    return hex;
+}
+
+impl File {
+    pub fn new() -> File {
+        let mut out = vec.Vec::<u8>.new();
+        writer.write_header(&mut out);
+        return File.{ out: out, base: 0, outside: 0, offsets: vec.Vec::<u32>.new(), plain: false, identified: false, hash: sha256.Sha256.new(), known: map.BTreeMap::<string.String, u32>.new() };
+    }
+
+    pub fn mark(&self) -> Mark {
+        return Mark.{ bytes: self.out.len(), objects: self.offsets.len() };
+    }
+
+    // Forgets all objects since `m`. Nothing may have been taken in between.
+    pub fn undo(&mut self, m: Mark) {
+        self.out.truncate(m.bytes);
+        self.offsets.truncate(m.objects);
+        let mut gone = vec.Vec::<string.String>.new();
+        self.known.for_each(fn(k: &string.String, n: &u32) {
+            if (*n as usize) > m.objects {
+                gone.push(string.String.from_str(k.as_str()));
+            }
+        });
+        for k in &gone {
+            let _ = self.known.remove(k);
+        }
+    }
+
+    pub fn object(&mut self, n: u32, body: &[u8]) {
+        self.out.reserve(body.len() + 64);
+        self.begin(n);
+        self.out.extend_from_slice(body);
+        self.end();
+    }
+
+    // Writes `body` as an object, or finds an equal one.
+    pub fn intern(&mut self, body: &[u8]) -> u32 {
+        if body.len() > MAX_HASHED {
+            let n = self.reserve();
+            self.object(n, body);
+            return n;
+        }
+        let key = hex_hash(body);
+        match self.known.get(&key) {
+            Option.Some(n) => { return *n; }
+            Option.None => {}
+        }
+        let n = self.reserve();
+        self.object(n, body);
+        let _ = self.known.insert(key, n);
+        return n;
+    }
+
+    // The number of an object that `remember` was told, by a key of part.stv.
+    pub fn find(&self, key: &string.String) -> Option<u32> {
+        return match self.known.get(key) { Option.Some(n) => Option.Some(*n), Option.None => Option.None };
+    }
+
+    pub fn remember(&mut self, key: string.String, n: u32) {
+        let _ = self.known.insert(key, n);
+    }
+
+    pub fn size(&self) -> u64 {
+        return self.base + (self.out.len() as% u64) + self.outside;
+    }
+
+    pub fn str(&mut self, s: &str) {
+        num.push_str(&mut self.out, s);
+    }
+
+    pub fn uint(&mut self, v: u64) {
+        num.push_uint(&mut self.out, v);
+    }
+
+    pub fn int(&mut self, v: i64) {
+        writer.push_i64(&mut self.out, v);
+    }
+
+    pub fn reference(&mut self, n: u32) {
+        self.uint(n as u64);
+        self.str(" 0 R");
+    }
+
+    // A new object number. The object is written later, or never.
+    pub fn reserve(&mut self) -> u32 {
+        self.offsets.push(0);
+        return self.offsets.len() as% u32;
+    }
+
+    // Offsets past 4 GiB wrap; `check_size` then fails the writer before the file can be finished.
+    pub fn begin(&mut self, n: u32) {
+        self.offsets[(n - 1) as usize] = self.size() as% u32;
+        self.uint(n as u64);
+        self.str(" 0 obj\n");
+    }
+
+    pub fn end(&mut self) {
+        writer.end_indirect(&mut self.out);
+    }
+
+    // `dict` is written as it is, without the outer brackets and /Length.
+    pub fn stream(&mut self, n: u32, dict: &str, data: &[u8]) {
+        self.stream_bytes(n, mem.str_bytes(dict), data);
+    }
+
+    pub fn stream_bytes(&mut self, n: u32, dict: &[u8], data: &[u8]) {
+        // Room for the text around the data too, so that a large image is not reallocated for its last line.
+        self.out.reserve(data.len() + dict.len() + 256);
+        self.stream_start(n, dict, data.len());
+        self.out.extend_from_slice(data);
+        self.stream_end();
+    }
+
+    fn stream_start(&mut self, n: u32, dict: &[u8], length: usize) {
+        self.begin(n);
+        self.str("<<");
+        self.out.extend_from_slice(dict);
+        self.str("/Length ");
+        self.uint(length as% u64);
+        self.str(">>\nstream\n");
+    }
+
+    fn stream_end(&mut self) {
+        self.str("\nendstream");
+        self.end();
+    }
+
+    // A stream of `length` bytes that the caller writes itself, between what `take` returns next and what it returns after that. `take` must be the next call
+    // that changes the file, but for `hash_outside`.
+    pub fn stream_refer(&mut self, n: u32, dict: &str, length: usize) {
+        self.stream_start(n, mem.str_bytes(dict), length);
+        self.outside = length as% u64;
+        if self.identified {
+            self.hash.update(self.out.as_slice());
+        }
+    }
+
+    // The data of the stream, in one or more pieces, for the identifier.
+    pub fn hash_outside(&mut self, data: &[u8]) {
+        if self.identified {
+            self.hash.update(data);
+        }
+    }
+
+    pub fn flate(&mut self, n: u32, dict: &str, raw: &[u8]) {
+        if self.plain {
+            self.stream(n, dict, raw);
+            return;
+        }
+        let d = f"{dict}{FLATE}";
+        let z = deflate.zlib_compress(raw);
+        self.stream(n, d.as_str(), z.as_slice());
+    }
+
+    pub fn check_size(&self) -> Result<(), Fail> {
+        if self.size() > 0xFFFF_FFFF {
+            return Result.Err(fail(ERR_LIMIT, "the PDF file would be larger than 4 GiB"));
+        }
+        return Result.Ok(());
+    }
+
+    // The bytes since the last call.
+    pub fn take(&mut self) -> vec.Vec<u8> {
+        if self.identified && self.outside == 0 {
+            self.hash.update(self.out.as_slice());
+        }
+        self.base = self.size();
+        let bytes = mem.replace(&mut self.out, vec.Vec::<u8>.new());
+        if self.outside != 0 {
+            self.outside = 0;
+            self.stream_end();
+        }
+        return bytes;
+    }
+
+    // `info` 0 means none. Every reserved object must have been written.
+    pub fn trailer(&mut self, root: u32, info: u32) {
+        let mut id = string.String.new();
+        if self.identified {
+            let mut h = mem.replace(&mut self.hash, sha256.Sha256.new());
+            h.update(self.out.as_slice());
+            let mut hex = hex_digits(&h.finalize());
+            hex.truncate(32);
+            id = string.String.from_utf8(hex).unwrap_or(string.String.new());
+            // `take` must not start a second hash.
+            self.identified = false;
+        }
+        let start = self.size();
+        let count = (self.offsets.len() as% u64) + 1;
+        self.out.reserve(self.offsets.len() * 20 + 256);
+        self.str("xref\n0 ");
+        self.uint(count);
+        self.str("\n0000000000 65535 f \n");
+        for i in 0..self.offsets.len() {
+            let mut row: [u8; 20] = [48; 20];
+            let mut v = self.offsets[i];
+            let mut k: usize = 10;
+            while v != 0 {
+                k = k - 1;
+                row[k] = (48 + v % 10) as% u8;
+                v = v / 10;
+            }
+            row[10] = 32;
+            row[16] = 32;
+            row[17] = 110;
+            row[18] = 32;
+            row[19] = 10;
+            self.out.extend_from_slice(&row);
+        }
+        self.str("trailer\n<</Size ");
+        self.uint(count);
+        self.str("/Root ");
+        self.reference(root);
+        if info != 0 {
+            self.str("/Info ");
+            self.reference(info);
+        }
+        if !id.is_empty() {
+            self.str(f"/ID[<{id}><{id}>]".as_str());
+        }
+        self.str(">>\nstartxref\n");
+        self.uint(start);
+        self.str("\n%%EOF\n");
+    }
+}

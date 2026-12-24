@@ -1,0 +1,1259 @@
+import checksum;
+import inflate;
+import std.debug;
+import std.mem;
+import std.slice;
+import std.vec;
+import tables;
+
+const WINDOW_SIZE: usize = 32768;
+const WINDOW_MASK: usize = 32767;
+const MIN_MATCH: usize = 3;
+const MAX_MATCH: usize = 258;
+const MAX_STORED_BLOCK: usize = 65535;
+const USIZE_MAX: usize = 0xFFFF_FFFF_FFFF_FFFF;
+
+// The match search: at most MAX_CHAIN candidates per position, half of that when a match is known already, and
+// none beyond a match of NICE_LEN bytes.
+const MAX_CHAIN: u32 = 12;
+const NICE_LEN: usize = 32;
+// After this many bytes without a match only every fourth position is searched: such data is compressed already.
+const SKIP_AFTER: usize = 256;
+// The search loads whole vectors: it needs this many bytes from its position on.
+const SEARCH_ROOM: usize = 16;
+const PAD_BELOW: usize = 65536;
+
+fn find_dist_idx(dist: usize) -> usize ensures(result <= 29) {
+    if dist <= 4 {
+        return if dist == 0 then 0 else (dist - 1);
+    }
+    if dist > 32768 {
+        return 29;
+    }
+    let d = (dist - 1) as% u32;
+    let msb = 31 - d.clz();
+    return ((msb * 2) + ((d >>% (msb - 1)) & 1)) as usize;
+}
+
+// The little-endian number at data[p..p + 4]; needs p + 16 <= data.len().
+fn load_u32(data: &[u8], p: usize) -> u32 {
+    return u8x16.load(data, p).bitcast::<u32x4>().extract::<0>();
+}
+
+// How many bytes from init on, up to max_len, are the same at cand_pos and pos.
+fn match_length(data: &[u8], cand_pos: usize, pos: usize, max_len: usize, init_len: usize) -> usize
+    requires(cand_pos + max_len <= data.len() && pos + max_len <= data.len() && init_len <= max_len)
+    ensures(result <= max_len) {
+    let mut len = init_len;
+    while len + 16 <= max_len {
+        let diff = (u8x16.load(data, cand_pos + len) ^ u8x16.load(data, pos + len)).bitcast::<u64x2>();
+        let lo = diff.extract::<0>();
+        if lo != 0 {
+            return len + ((lo.ctz() >> 3) as usize);
+        }
+        let hi = diff.extract::<1>();
+        if hi != 0 {
+            return len + 8 + ((hi.ctz() >> 3) as usize);
+        }
+        len = len + 16;
+    }
+    while len < max_len && data[cand_pos + len] == data[pos + len] {
+        len = len + 1;
+    }
+    return len;
+}
+
+// Fixed-Huffman literal/length codes, bit-reversed for LSB-first output: code | bits << 16.
+static FIXED_LIT: [u32; 288] = [
+    0x0008000C, 0x0008008C, 0x0008004C, 0x000800CC, 0x0008002C, 0x000800AC, 0x0008006C, 0x000800EC,
+    0x0008001C, 0x0008009C, 0x0008005C, 0x000800DC, 0x0008003C, 0x000800BC, 0x0008007C, 0x000800FC,
+    0x00080002, 0x00080082, 0x00080042, 0x000800C2, 0x00080022, 0x000800A2, 0x00080062, 0x000800E2,
+    0x00080012, 0x00080092, 0x00080052, 0x000800D2, 0x00080032, 0x000800B2, 0x00080072, 0x000800F2,
+    0x0008000A, 0x0008008A, 0x0008004A, 0x000800CA, 0x0008002A, 0x000800AA, 0x0008006A, 0x000800EA,
+    0x0008001A, 0x0008009A, 0x0008005A, 0x000800DA, 0x0008003A, 0x000800BA, 0x0008007A, 0x000800FA,
+    0x00080006, 0x00080086, 0x00080046, 0x000800C6, 0x00080026, 0x000800A6, 0x00080066, 0x000800E6,
+    0x00080016, 0x00080096, 0x00080056, 0x000800D6, 0x00080036, 0x000800B6, 0x00080076, 0x000800F6,
+    0x0008000E, 0x0008008E, 0x0008004E, 0x000800CE, 0x0008002E, 0x000800AE, 0x0008006E, 0x000800EE,
+    0x0008001E, 0x0008009E, 0x0008005E, 0x000800DE, 0x0008003E, 0x000800BE, 0x0008007E, 0x000800FE,
+    0x00080001, 0x00080081, 0x00080041, 0x000800C1, 0x00080021, 0x000800A1, 0x00080061, 0x000800E1,
+    0x00080011, 0x00080091, 0x00080051, 0x000800D1, 0x00080031, 0x000800B1, 0x00080071, 0x000800F1,
+    0x00080009, 0x00080089, 0x00080049, 0x000800C9, 0x00080029, 0x000800A9, 0x00080069, 0x000800E9,
+    0x00080019, 0x00080099, 0x00080059, 0x000800D9, 0x00080039, 0x000800B9, 0x00080079, 0x000800F9,
+    0x00080005, 0x00080085, 0x00080045, 0x000800C5, 0x00080025, 0x000800A5, 0x00080065, 0x000800E5,
+    0x00080015, 0x00080095, 0x00080055, 0x000800D5, 0x00080035, 0x000800B5, 0x00080075, 0x000800F5,
+    0x0008000D, 0x0008008D, 0x0008004D, 0x000800CD, 0x0008002D, 0x000800AD, 0x0008006D, 0x000800ED,
+    0x0008001D, 0x0008009D, 0x0008005D, 0x000800DD, 0x0008003D, 0x000800BD, 0x0008007D, 0x000800FD,
+    0x00090013, 0x00090113, 0x00090093, 0x00090193, 0x00090053, 0x00090153, 0x000900D3, 0x000901D3,
+    0x00090033, 0x00090133, 0x000900B3, 0x000901B3, 0x00090073, 0x00090173, 0x000900F3, 0x000901F3,
+    0x0009000B, 0x0009010B, 0x0009008B, 0x0009018B, 0x0009004B, 0x0009014B, 0x000900CB, 0x000901CB,
+    0x0009002B, 0x0009012B, 0x000900AB, 0x000901AB, 0x0009006B, 0x0009016B, 0x000900EB, 0x000901EB,
+    0x0009001B, 0x0009011B, 0x0009009B, 0x0009019B, 0x0009005B, 0x0009015B, 0x000900DB, 0x000901DB,
+    0x0009003B, 0x0009013B, 0x000900BB, 0x000901BB, 0x0009007B, 0x0009017B, 0x000900FB, 0x000901FB,
+    0x00090007, 0x00090107, 0x00090087, 0x00090187, 0x00090047, 0x00090147, 0x000900C7, 0x000901C7,
+    0x00090027, 0x00090127, 0x000900A7, 0x000901A7, 0x00090067, 0x00090167, 0x000900E7, 0x000901E7,
+    0x00090017, 0x00090117, 0x00090097, 0x00090197, 0x00090057, 0x00090157, 0x000900D7, 0x000901D7,
+    0x00090037, 0x00090137, 0x000900B7, 0x000901B7, 0x00090077, 0x00090177, 0x000900F7, 0x000901F7,
+    0x0009000F, 0x0009010F, 0x0009008F, 0x0009018F, 0x0009004F, 0x0009014F, 0x000900CF, 0x000901CF,
+    0x0009002F, 0x0009012F, 0x000900AF, 0x000901AF, 0x0009006F, 0x0009016F, 0x000900EF, 0x000901EF,
+    0x0009001F, 0x0009011F, 0x0009009F, 0x0009019F, 0x0009005F, 0x0009015F, 0x000900DF, 0x000901DF,
+    0x0009003F, 0x0009013F, 0x000900BF, 0x000901BF, 0x0009007F, 0x0009017F, 0x000900FF, 0x000901FF,
+    0x00070000, 0x00070040, 0x00070020, 0x00070060, 0x00070010, 0x00070050, 0x00070030, 0x00070070,
+    0x00070008, 0x00070048, 0x00070028, 0x00070068, 0x00070018, 0x00070058, 0x00070038, 0x00070078,
+    0x00070004, 0x00070044, 0x00070024, 0x00070064, 0x00070014, 0x00070054, 0x00070034, 0x00070074,
+    0x00080003, 0x00080083, 0x00080043, 0x000800C3, 0x00080023, 0x000800A3, 0x00080063, 0x000800E3,
+];
+
+// LSB-first bit output. Each step stores 16 bytes and advances by the whole bytes among them; `room` makes
+// the space for them.
+struct BitSink {
+    o: vec.Vec<u8>,
+    // Bytes of data in all, those written so far, and the largest possible output.
+    total: usize,
+    taken: usize,
+    most: usize,
+    op: usize,
+    bb: u64,
+    bl: u64,
+}
+
+impl BitSink {
+    // For the blocks of n bytes of data: they never take more than their stored form and a few bytes.
+    fn new(n: usize) -> BitSink {
+        return BitSink.{
+            o: vec.Vec::<u8>.new(),
+            total: n,
+            taken: 0,
+            most: n + (n / MIN_BLOCK + 2) * 32,
+            op: 0,
+            bb: 0,
+            bl: 0,
+        };
+    }
+
+    // Space for n more bytes and the 16 of a store. It grows to what all of the data takes at the rate so far, at least
+    // to the double, but not past the largest possible output: the old buffer stays alive until the bytes are moved.
+    fn room(&mut self, n: usize) {
+        let need = self.op + n + 16;
+        let have = self.o.len();
+        if need > have {
+            let all_u64 = if self.taken == 0
+                then 0u64
+                else ((self.op as u64) *| 1024 / (self.taken as u64) +| 1) *| ((self.total as u64) / 1024 +| 1);
+            let likely_u64 = all_u64 +| all_u64 / 16 +| (n as u64) +| 16;
+            let grown_u64 = if likely_u64 > (have as u64) *| 2 then likely_u64 else (have as u64) *| 2;
+            let most_u64 = self.most as u64;
+            let want_u64 = if self.taken == 0 then (need as u64) else if grown_u64 < most_u64 then grown_u64 else most_u64;
+            let want = want_u64.min(0xFFFF_FFFF) as% usize;
+            let size = if want < need then need else want;
+            // resize alone would double the capacity; when this fails, resize reports it.
+            let _ = self.o.try_reserve(size - have);
+            self.o.resize(size, 0);
+        }
+    }
+
+    // Appends the low n bits of val (n <= 56; bl < 8 before and after).
+    fn put(&mut self, val: u64, n: u64) {
+        let bb = self.bb | (val <<% (self.bl & 63));
+        let bl = self.bl + n;
+        u64x2.splat(bb).bitcast::<u8x16>().store(self.o.as_mut_slice(), self.op);
+        self.op = self.op + ((bl >> 3) as usize);
+        self.bb = bb >>% (bl & 56);
+        self.bl = bl & 7;
+    }
+
+    // Pads to a byte boundary, then writes the length fields and bytes of a stored block.
+    fn put_stored(&mut self, raw: &[u8])
+        requires(raw.len() <= MAX_STORED_BLOCK) {
+        self.put(0, (8 - self.bl) & 7);
+        let len = raw.len() as u64;
+        self.put(len | ((len ^ 0xFFFF) << 16), 32);
+        let op = self.op;
+        self.o[op..(op + raw.len())].copy_from(raw);
+        self.op = op + raw.len();
+    }
+
+    fn finish(self) -> vec.Vec<u8> {
+        let BitSink.{ o, total: _, taken: _, most: _, op, bb, bl } = self;
+        let mut out = o;
+        out[op] = bb as% u8;
+        out.truncate(op + (((bl + 7) / 8) as usize));
+        return out;
+    }
+}
+
+// The matches of a block: literals before it << 32 | length << 16 | (distance - 1). The last one has length 0.
+const BLOCK_SEQS: usize = 32768;
+const LIT_CODES: usize = 286;
+const DIST_CODES: usize = 30;
+const CL_CODES: usize = 19;
+const END_OF_BLOCK: usize = 256;
+// Bits that ending a run of fixed-Huffman blocks can add: a new header and end-of-block code.
+const SPLIT_COST: u64 = 20;
+// Four literals go into one 64-bit store.
+const MAX_LIT_BITS: usize = 14;
+
+// Optimal prefix code lengths (at most max_bits) for freq into lens, 0 for unused symbols. At least
+// two symbols get a code, since some decoders reject a code set with fewer.
+fn build_code_lengths(freq: &[u32], max_bits: usize, lens: &mut [u8])
+    requires(freq.len() <= 288 && lens.len() >= freq.len() && freq.len() >= 2 && max_bits >= 1 && max_bits <= 15) {
+    let mut keys: [u32; 288] = [0; 288];
+    let mut n: usize = 0;
+    for i in 0..freq.len() {
+        lens[i] = 0;
+        if freq[i] != 0 {
+            keys[n] = (freq[i] << 9) | (i as% u32);
+            n = n + 1;
+        }
+    }
+    let mut pad: usize = 0;
+    while n < 2 {
+        if freq[pad] == 0 {
+            keys[n] = (1u32 << 9) | (pad as% u32);
+            n = n + 1;
+        }
+        pad = pad + 1;
+    }
+    slice.sort_by(&mut keys[0..n], fn(a: &u32, b: &u32) -> bool {
+        return *a < *b;
+    });
+
+    // Moffat and Katajainen: code lengths in place from the sorted frequencies.
+    let mut a: [u32; 288] = [0; 288];
+    for i in 0..n {
+        a[i] = keys[i] >> 9;
+    }
+    a[0] = a[0] + a[1];
+    let mut root: usize = 0;
+    let mut leaf: usize = 2;
+    for next in 1..(n - 1) {
+        if leaf >= n || a[root] < a[leaf] {
+            a[next] = a[root];
+            a[root] = next as% u32;
+            root = root + 1;
+        } else {
+            a[next] = a[leaf];
+            leaf = leaf + 1;
+        }
+        if leaf >= n || (root < next && a[root] < a[leaf]) {
+            a[next] = a[next] + a[root];
+            a[root] = next as% u32;
+            root = root + 1;
+        } else {
+            a[next] = a[next] + a[leaf];
+            leaf = leaf + 1;
+        }
+    }
+    a[n - 2] = 0;
+    let mut k = n - 2;
+    while k > 0 {
+        k = k - 1;
+        a[k] = a[a[k] as usize] + 1;
+    }
+
+    // Symbols per code length, from the depths of the internal nodes; over-long codes count as max_bits.
+    let mut count: [u32; 16] = [0; 16];
+    let mut avail: usize = 1;
+    let mut depth: usize = 0;
+    let mut inner = n - 1;
+    let mut left = n;
+    while avail > 0 {
+        let mut used: usize = 0;
+        while inner > 0 && (a[inner - 1] as usize) == depth {
+            used = used + 1;
+            inner = inner - 1;
+        }
+        let leaves = avail - used;
+        let d = if depth < max_bits then depth else max_bits;
+        count[d] = count[d] + (leaves as% u32);
+        left = left - leaves;
+        avail = 2 * used;
+        depth = depth + 1;
+    }
+    debug.assert(left == 0, "every symbol has a depth");
+
+    // Shorten the code space back to exactly full.
+    let mut total: u32 = 0;
+    for i in 1..=max_bits {
+        total = total + (count[i] <<% ((max_bits - i) as% u32));
+    }
+    while total > (1u32 <<% (max_bits as% u32)) {
+        count[max_bits] = count[max_bits] - 1;
+        let mut i = max_bits - 1;
+        while count[i] == 0 {
+            i = i - 1;
+        }
+        count[i] = count[i] - 1;
+        count[i + 1] = count[i + 1] + 2;
+        total = total - 1;
+    }
+
+    // The most frequent symbols get the shortest codes.
+    let mut j = n;
+    for bits in 1..=max_bits {
+        for _i in 0..count[bits] {
+            j = j - 1;
+            lens[(keys[j] & 511) as usize] = bits as% u8;
+        }
+    }
+}
+
+// Canonical codes for lens, bit-reversed for LSB-first output: code | bits << 16.
+fn build_codes(lens: &[u8], codes: &mut [u32])
+    requires(codes.len() >= lens.len()) {
+    let mut count: [u32; 16] = [0; 16];
+    for l in lens {
+        count[(*l & 15) as usize] = count[(*l & 15) as usize] + 1;
+    }
+    count[0] = 0;
+    let mut next: [u32; 16] = [0; 16];
+    let mut code: u32 = 0;
+    for bits in 1..16usize {
+        code = (code + count[bits - 1]) << 1;
+        next[bits] = code;
+    }
+    for i in 0..lens.len() {
+        let l = (lens[i] & 15) as usize;
+        if l != 0 {
+            codes[i] = tables.bit_reverse(next[l], l as% u8) | ((l as% u32) << 16);
+            next[l] = next[l] + 1;
+        }
+    }
+}
+
+// Writes the symbols of one block, whose bytes are `raw`, and its end-of-block code (unless `open`).
+fn write_symbols(w: &mut BitSink, seqs: &[u64], raw: &[u8], lit: &[u32; 286], dist: &[u32; 30], open: bool) {
+    let mut bb = w.bb;
+    let mut bl = w.bl;
+    let mut op = w.op;
+    let o = w.o.as_mut_slice();
+    let mut ip: usize = 0;
+    for s_ref in seqs {
+        let s = *s_ref;
+        let run_end = ip + ((s >> 32) as usize);
+        while ip + 4 <= run_end {
+            for k in 0..4usize {
+                let c = lit[raw[ip + k] as usize];
+                bb = bb | (((c & 0xFFFF) as u64) <<% bl);
+                bl = bl + ((c >> 16) as u64);
+            }
+            u64x2.splat(bb).bitcast::<u8x16>().store(o, op);
+            op = op + ((bl >> 3) as usize);
+            bb = bb >>% (bl & 56);
+            bl = bl & 7;
+            ip = ip + 4;
+        }
+        while ip < run_end {
+            let c = lit[raw[ip] as usize];
+            bb = bb | (((c & 0xFFFF) as u64) <<% bl);
+            bl = bl + ((c >> 16) as u64);
+            ip = ip + 1;
+        }
+        u64x2.splat(bb).bitcast::<u8x16>().store(o, op);
+        op = op + ((bl >> 3) as usize);
+        bb = bb >>% (bl & 56);
+        bl = bl & 7;
+        let len = ((s >> 16) & 0xFFFF) as usize;
+        if len == 0 {
+            break;
+        }
+        let li = tables.LEN_CODE_LUT[len] as usize;
+        let lc = lit[257 + li];
+        bb = bb | ((((lc & 0xFFFF) as u64) | (((len - tables.LEN_BASE[li]) as u64) <<% ((lc >> 16) as u64))) <<% bl);
+        bl = bl + ((lc >> 16) as u64) + (tables.LEN_EXTRA[li] as u64);
+        let d = ((s & 0xFFFF) as usize) + 1;
+        let di = find_dist_idx(d);
+        let dc = dist[di];
+        bb = bb | ((((dc & 0xFFFF) as u64) | (((d - tables.DIST_BASE[di]) as u64) <<% ((dc >> 16) as u64))) <<% bl);
+        bl = bl + ((dc >> 16) as u64) + (tables.DIST_EXTRA[di] as u64);
+        u64x2.splat(bb).bitcast::<u8x16>().store(o, op);
+        op = op + ((bl >> 3) as usize);
+        bb = bb >>% (bl & 56);
+        bl = bl & 7;
+        ip = ip + len;
+    }
+    w.bb = bb;
+    w.bl = bl;
+    w.op = op;
+    if !open {
+        let c = lit[END_OF_BLOCK];
+        w.put((c & 0xFFFF) as u64, (c >> 16) as u64);
+    }
+}
+
+// The code lengths of a dynamic block, run-length coded with symbols 16, 17 and 18.
+struct LengthRuns {
+    sym: [u8; 316],
+    extra: [u8; 316],
+    len: usize,
+    freq: [u32; 19],
+}
+
+fn run_length_code(lens: &[u8]) -> LengthRuns
+    requires(lens.len() <= 316) {
+    let mut r = LengthRuns.{ sym: [0; 316], extra: [0; 316], len: 0, freq: [0; 19] };
+    let mut i: usize = 0;
+    while i < lens.len() {
+        let v = lens[i];
+        let mut run: usize = 1;
+        while i + run < lens.len() && lens[i + run] == v && run < 138 {
+            run = run + 1;
+        }
+        let mut sym = v;
+        let mut extra: usize = 0;
+        if v == 0 && run >= 11 {
+            sym = 18;
+            extra = run - 11;
+        } else if v == 0 && run >= 3 {
+            sym = 17;
+            extra = run - 3;
+        } else if v != 0 && i > 0 && lens[i - 1] == v && run >= 3 {
+            run = if run < 6 then run else 6;
+            sym = 16;
+            extra = run - 3;
+        } else {
+            run = 1;
+        }
+        r.sym[r.len] = sym;
+        r.extra[r.len] = extra as% u8;
+        r.len = r.len + 1;
+        r.freq[sym as usize] = r.freq[sym as usize] + 1;
+        i = i + run;
+    }
+    return r;
+}
+
+// Extra bits of code-length symbols 16, 17 and 18.
+fn run_extra_bits(sym: u8) -> u64 {
+    return if sym == 16 then 2 else if sym == 17 then 3 else if sym == 18 then 7 else 0;
+}
+
+// Where the last block header starts (its BFINAL bit), and whether a fixed-Huffman block is open.
+struct BlockState {
+    header_bit: usize,
+    fixed_open: bool,
+}
+
+fn start_block(w: &mut BitSink, st: &mut BlockState, btype: u64) {
+    if st.fixed_open {
+        w.put(0, 7);
+        st.fixed_open = false;
+    }
+    st.header_bit = w.op * 8 + (w.bl as usize);
+    w.put(btype << 1, 3);
+}
+
+// Writes one block of matches and literals (which encode raw) in its smallest form. Neighbouring fixed-Huffman
+// blocks are joined, and another form must save more than it costs to split them, so the result is
+// never longer than one fixed-Huffman block for all of the data.
+fn write_block(
+    w: &mut BitSink,
+    st: &mut BlockState,
+    seqs: &[u64],
+    lit_freq: &mut [u32; 286],
+    dist_freq: &[u32; 30],
+    raw: &[u8],
+    whole: bool,
+) {
+    lit_freq[END_OF_BLOCK] = 1;
+
+    let mut lens: [u8; 316] = [0; 316];
+    build_code_lengths(lit_freq, MAX_LIT_BITS, &mut lens[0..LIT_CODES]);
+    let mut dist_lens: [u8; 30] = [0; 30];
+    build_code_lengths(dist_freq, 15, &mut dist_lens);
+
+    let mut fixed_bits: u64 = 3;
+    let mut dyn_bits: u64 = 3 + 14;
+    for i in 0..LIT_CODES {
+        let f = lit_freq[i] as u64;
+        let extra = if i > 256 then tables.LEN_EXTRA[i - 257] as u64 else 0;
+        fixed_bits = fixed_bits + f * (((FIXED_LIT[i] >> 16) as u64) + extra);
+        dyn_bits = dyn_bits + f * ((lens[i] as u64) + extra);
+    }
+    for i in 0..DIST_CODES {
+        let f = dist_freq[i] as u64;
+        let extra = tables.DIST_EXTRA[i] as u64;
+        fixed_bits = fixed_bits + f * (5 + extra);
+        dyn_bits = dyn_bits + f * ((dist_lens[i] as u64) + extra);
+    }
+
+    let mut hlit = LIT_CODES;
+    while hlit > 257 && lens[hlit - 1] == 0 {
+        hlit = hlit - 1;
+    }
+    let mut hdist = DIST_CODES;
+    while hdist > 1 && dist_lens[hdist - 1] == 0 {
+        hdist = hdist - 1;
+    }
+    for i in 0..hdist {
+        lens[hlit + i] = dist_lens[i];
+    }
+    let runs = run_length_code(&lens[0..(hlit + hdist)]);
+    let mut cl_lens: [u8; 19] = [0; 19];
+    build_code_lengths(&runs.freq, 7, &mut cl_lens);
+    let mut hclen = CL_CODES;
+    while hclen > 4 && cl_lens[tables.CL_ORDER[hclen - 1]] == 0 {
+        hclen = hclen - 1;
+    }
+    dyn_bits = dyn_bits + (hclen as u64) * 3;
+    for i in 0..CL_CODES {
+        dyn_bits = dyn_bits + (runs.freq[i] as u64) * ((cl_lens[i] as u64) + run_extra_bits(i as% u8));
+    }
+
+    // Stored: at worst 7 padding bits after the first header, and 5 bytes per 65535.
+    let chunks = if raw.len() == 0 then 1 else (raw.len() - 1) / MAX_STORED_BLOCK + 1;
+    let stored_bits = ((raw.len() + chunks * 5) * 8 + 7) as u64;
+
+    w.room(((stored_bits / 8) as usize) + 32);
+
+    let margin = if whole then 0 else SPLIT_COST;
+    let other = if dyn_bits <= stored_bits then dyn_bits else stored_bits;
+    if fixed_bits <= other + margin {
+        if !st.fixed_open {
+            start_block(w, st, 1);
+            st.fixed_open = true;
+        }
+        let mut fixed_lit: [u32; 286] = [0; 286];
+        (&mut fixed_lit[0..LIT_CODES]).copy_from(&FIXED_LIT[0..LIT_CODES]);
+        let mut fixed_dist: [u32; 30] = [0; 30];
+        for i in 0..DIST_CODES {
+            fixed_dist[i] = ((tables.BIT_REV8[i] as u32) >> 3) | (5u32 << 16);
+        }
+        write_symbols(w, seqs, raw, &fixed_lit, &fixed_dist, true);
+        return;
+    }
+    if stored_bits < dyn_bits {
+        let mut pos: usize = 0;
+        while pos < raw.len() {
+            let rem = raw.len() - pos;
+            let len = if rem > MAX_STORED_BLOCK then MAX_STORED_BLOCK else rem;
+            start_block(w, st, 0);
+            w.put_stored(&raw[pos..(pos + len)]);
+            pos = pos + len;
+        }
+        return;
+    }
+
+    start_block(w, st, 2);
+    w.put((hlit - 257) as u64, 5);
+    w.put((hdist - 1) as u64, 5);
+    w.put((hclen - 4) as u64, 4);
+    for i in 0..hclen {
+        w.put(cl_lens[tables.CL_ORDER[i]] as u64, 3);
+    }
+    let mut cl_codes: [u32; 19] = [0; 19];
+    build_codes(&cl_lens, &mut cl_codes);
+    for i in 0..runs.len {
+        let sym = runs.sym[i];
+        let c = cl_codes[sym as usize];
+        let n = (c >> 16) as u64;
+        w.put(((c & 0xFFFF) as u64) | ((runs.extra[i] as u64) <<% (n & 63)), n + run_extra_bits(sym));
+    }
+    let mut lit_codes: [u32; 286] = [0; 286];
+    build_codes(&lens[0..hlit], &mut lit_codes);
+    let mut dist_codes: [u32; 30] = [0; 30];
+    build_codes(&dist_lens, &mut dist_codes);
+    write_symbols(w, seqs, raw, &lit_codes, &dist_codes, false);
+}
+
+fn hash_of(v: u32, shift: u32) -> usize {
+    return ((v *% 0x1E35A7BD) >>% (shift & 31)) as usize;
+}
+
+// Moves all entries down by 32768 positions; those that leave the window become 0.
+fn slide_table(t: &mut [u16]) {
+    let by = u16x8.splat(WINDOW_SIZE as% u16);
+    let mut i: usize = 0;
+    while i + 8 <= t.len() {
+        (u16x8.load(t, i) -| by).store(t, i);
+        i = i + 8;
+    }
+}
+
+// Shortest match worth taking: with few different literals these are cheap, and short matches cost more.
+fn least_match(literals_used: usize) -> usize {
+    return if literals_used < 6 then 9
+        else if literals_used < 8 then 8
+        else if literals_used < 10 then 7
+        else if literals_used < 16 then 6
+        else if literals_used < 46 then 5
+        else if literals_used < 80 then 4
+        else 3;
+}
+
+fn least_match_at_start(data: &[u8]) -> usize {
+    if data.len() < 512 {
+        return MIN_MATCH;
+    }
+    let mut used: [u8; 256] = [0; 256];
+    for b in &data[0..(if data.len() < 4096 then data.len() else 4096)] {
+        used[*b as usize] = 1;
+    }
+    let mut n: usize = 0;
+    for u in &used {
+        n = n + (*u as usize);
+    }
+    return least_match(n);
+}
+
+// From the literals of the block so far, without those that are rare.
+fn least_match_so_far(lit_freq: &[u32; 286]) -> usize {
+    let mut sum: u32 = 0;
+    for i in 0..256usize {
+        sum = sum +% lit_freq[i];
+    }
+    let mut n: usize = 0;
+    for i in 0..256usize {
+        n = n + (lit_freq[i] > (sum >> 10)).select(1usize, 0usize);
+    }
+    return least_match(n);
+}
+
+// Where to end a block: symbols are counted in ten classes (literals by the two top bits and the lowest one, short
+// and long matches). When those of the last few hundred symbols differ enough from those before in the block, new
+// codes pay for their header.
+const CLASSES: usize = 10;
+const CHECK_SYMBOLS: u32 = 512;
+const MIN_BLOCK: usize = 5000;
+const MAX_BLOCK: usize = 300000;
+
+struct Split {
+    seen: [u32; 10],
+    total: u32,
+}
+
+impl Split {
+    fn differs(&mut self, lit_freq: &[u32; 286], block_len: usize) -> bool {
+        let mut now: [u32; 10] = [0; 10];
+        for g in 0..4usize {
+            let mut s = u32x4.splat(0);
+            for i in 0..16usize {
+                s = s +% u32x4.load(lit_freq, g * 64 + i * 4);
+            }
+            now[g * 2] = s.extract::<0>() +% s.extract::<2>();
+            now[g * 2 + 1] = s.extract::<1>() +% s.extract::<3>();
+        }
+        for i in 257..LIT_CODES {
+            let c = if i < 263 then 8usize else 9;
+            now[c] = now[c] +% lit_freq[i];
+        }
+        let mut sum: u32 = 0;
+        for c in 0..CLASSES {
+            sum = sum +% now[c];
+        }
+        let old = self.total as u64;
+        let new = (sum -% self.total) as u64;
+        let mut ends = false;
+        if old > 0 {
+            let mut delta: u64 = 0;
+            for c in 0..CLASSES {
+                let expected = (self.seen[c] as u64) *% new;
+                let actual = ((now[c] -% self.seen[c]) as u64) *% old;
+                delta = delta +% (if actual > expected then actual -% expected else expected -% actual);
+            }
+            let mut cutoff = new *% 200 / 512 *% old;
+            if block_len < 10000 && sum < 8192 {
+                cutoff = cutoff +% cutoff *% ((8192 -% sum) as u64) / 8192;
+            }
+            ends = delta +% ((block_len / 4096) as u64) *% old >= cutoff;
+        }
+        self.seen = now;
+        self.total = sum;
+        return ends;
+    }
+}
+
+// Whether a match of new_len bytes one position later is worth a literal: longer, or as long and much nearer.
+fn is_better(new_len: usize, new_dist: u32, len: usize, dist: u32) -> bool {
+    let longer = ((new_len as% i32) -% (len as% i32)) *% 4;
+    let nearer = ((new_dist | 1).clz() as% i32) -% ((dist | 1).clz() as% i32);
+    return (new_len >= len) & (longer +% nearer > 2);
+}
+
+// LZ77 with lazy matching: a match is taken unless the next position has a better one. Each block becomes the
+// smallest of a dynamic-Huffman, fixed-Huffman or stored block.
+//
+// `head3` has the last position of each 3-byte hash; `head4` and `next` chain the positions of each 4-byte hash,
+// latest first. An entry is the position minus `base`: 0 is none, and those above `here` - 32768 are in the window.
+fn deflate_blocks(input: &[u8]) -> vec.Vec<u8> {
+    let n = input.len();
+    // The search loads whole vectors. Short data gets room for that behind its end; of longer data the last bytes are
+    // not searched.
+    let mut padded = vec.Vec::<u8>.new();
+    if n <= PAD_BELOW {
+        padded = vec.Vec::<u8>.with_capacity(n + SEARCH_ROOM);
+        padded.extend_from_slice(input);
+        padded.extend_from_slice(&[0u8; 16]);
+    }
+    let data = if n <= PAD_BELOW then padded.as_slice() else input;
+    let size = data.len();
+    let mut w = BitSink.new(n);
+    let mut st = BlockState.{ header_bit: 0, fixed_open: false };
+    // Small tables for short data, where clearing them would take most of the time.
+    let mut bits: u32 = 8;
+    while bits < 16 && (1usize << (bits as usize)) < n {
+        bits = bits + 1;
+    }
+    let shift4 = 32 - bits;
+    let shift3 = if bits < 15 then 32 - bits else 17;
+    let mut head3_v = vec.Vec::<u16>.zeroed(1usize << ((32 - shift3) as usize));
+    let mut head4_v = vec.Vec::<u16>.zeroed(1usize << (bits as usize));
+    let mut next_v = vec.Vec::<u16>.zeroed(WINDOW_SIZE);
+    let head3 = head3_v.as_mut_slice();
+    let head4 = head4_v.as_mut_slice();
+    let next = &mut next_v.as_mut_slice()[0..WINDOW_SIZE];
+    // Modulo 2^64: position 0 is entry 32768.
+    let mut base = 0usize -% WINDOW_SIZE;
+    // Every match covers at least MIN_MATCH bytes.
+    let max_seqs = if n / MIN_MATCH < BLOCK_SEQS then n / MIN_MATCH + 1 else BLOCK_SEQS;
+    let mut seqs_v = vec.Vec::<u64>.zeroed(max_seqs + 1);
+    let seqs = seqs_v.as_mut_slice();
+    // Positions below this are searched: the end is at least 4 bytes away.
+    let search_end = if n < 4 then 0 else if size > n then n - 3 else n - SEARCH_ROOM + 1;
+
+    let mut pos: usize = 0;
+    // The 4 bytes at the next position to go into the tables, and their hashes.
+    let mut v = if search_end > 0 then load_u32(data, 0) else 0;
+    let mut a = hash_of(v << 8, shift3);
+    let mut b = hash_of(v, shift4);
+    loop {
+        let start = pos;
+        let block_max = if n - start < MAX_BLOCK + MIN_BLOCK then n else start + MAX_BLOCK;
+        let mut lit_freq: [u32; 286] = [0; 286];
+        let mut dist_freq: [u32; 30] = [0; 30];
+        let mut split = Split.{ seen: [0; 10], total: 0 };
+        let mut least = least_match_at_start(&input[start..block_max]);
+        let mut revise = start + 10000;
+        let mut ns: usize = 0;
+        let mut run_from = start;
+        let mut symbols: u32 = 0;
+        // The match at pos - 1, or length 0.
+        let mut len: usize = 0;
+        let mut dist: u32 = 0;
+        while len != 0 || (pos < block_max && ns < max_seqs) {
+            if symbols >= CHECK_SYMBOLS && len == 0 && pos - start >= MIN_BLOCK && n - pos >= MIN_BLOCK {
+                symbols = 0;
+                if split.differs(&lit_freq, pos - start) {
+                    break;
+                }
+            }
+            if pos >= revise {
+                least = least_match_so_far(&lit_freq);
+                revise = revise + (pos - start);
+            }
+            let mut new_len: usize = 0;
+            let mut new_dist: u32 = 0;
+            if pos < search_end {
+                if pos -% base >= 2 * WINDOW_SIZE {
+                    slide_table(head3);
+                    slide_table(head4);
+                    slide_table(next);
+                    base = base +% WINDOW_SIZE;
+                }
+                let here = (pos -% base) as% u32;
+                let old = here -% 32768;
+                let first4 = v;
+                let node3 = head3[a] as u32;
+                let mut node = head4[b] as u32;
+                head3[a] = here as% u16;
+                head4[b] = here as% u16;
+                next[pos & WINDOW_MASK] = node as% u16;
+                v = (v >> 8) | ((data[pos + 4] as u32) << 24);
+                a = hash_of(v << 8, shift3);
+                b = hash_of(v, shift4);
+
+                let rem = n - pos;
+                let most = if size > n then rem else rem - 13;
+                let nice = (most < NICE_LEN).select(most, NICE_LEN);
+                // The length to beat.
+                let mut best = (len != 0).select(len, least) -% 1;
+                let mut best_node: u32 = 0;
+                if best < nice {
+                    if best < 3 && node3 > old && ((load_u32(data, pos -% ((here -% node3) as usize)) ^ first4) << 8) == 0 {
+                        best = 3;
+                        best_node = node3;
+                    }
+                    let max_len = (rem < MAX_MATCH).select(rem, MAX_MATCH);
+                    let mut left = (len != 0).select(MAX_CHAIN / 2, MAX_CHAIN);
+                    let mut end_at = (best < 3).select(0usize, best -% 3);
+                    let mut end4 = load_u32(data, pos +% end_at);
+                    while node > old {
+                        let cand = base +% (node as usize);
+                        if load_u32(data, cand +% end_at) == end4 && load_u32(data, cand) == first4 {
+                            let m = match_length(data, cand, pos, max_len, 4);
+                            if m > best {
+                                best = m;
+                                best_node = node;
+                                if m >= nice {
+                                    break;
+                                }
+                                end_at = m -% 3;
+                                end4 = load_u32(data, pos +% end_at);
+                            }
+                        }
+                        left = left -% 1;
+                        if left == 0 {
+                            break;
+                        }
+                        node = next[(node & 0x7FFF) as usize] as u32;
+                    }
+                }
+                if best_node != 0 {
+                    new_len = best;
+                    new_dist = here -% best_node;
+                }
+            }
+            // Positions from here on are not in the tables yet.
+            let mut fresh = pos + 1;
+            if len == 0 {
+                if new_len == 0 || (new_len == MIN_MATCH && new_dist > 8192) {
+                    let c = data[pos] as usize;
+                    lit_freq[c] = lit_freq[c] +% 1;
+                    symbols = symbols +% 1;
+                    pos = pos + 1;
+                    if pos - run_from >= SKIP_AFTER && pos + 4 <= search_end {
+                        for _k in 0..3usize {
+                            let s = data[pos] as usize;
+                            lit_freq[s] = lit_freq[s] +% 1;
+                            pos = pos + 1;
+                        }
+                        symbols = symbols +% 3;
+                        v = load_u32(data, pos);
+                        a = hash_of(v << 8, shift3);
+                        b = hash_of(v, shift4);
+                    }
+                    continue;
+                }
+                len = new_len;
+                dist = new_dist;
+                pos = pos + 1;
+                if len < NICE_LEN {
+                    continue;
+                }
+            } else if is_better(new_len, new_dist, len, dist) {
+                let c = data[pos - 1] as usize;
+                lit_freq[c] = lit_freq[c] +% 1;
+                symbols = symbols +% 1;
+                len = new_len;
+                dist = new_dist;
+                pos = pos + 1;
+                if len < NICE_LEN {
+                    continue;
+                }
+            }
+            let from_pos = pos - 1;
+            seqs[ns] = (((from_pos - run_from) as u64) << 32) | ((len as u64) << 16) | ((dist -% 1) as u64);
+            ns = ns + 1;
+            let li = 257 + (tables.LEN_CODE_LUT[len] as usize);
+            lit_freq[li] = lit_freq[li] +% 1;
+            let di = find_dist_idx(dist as usize);
+            dist_freq[di] = dist_freq[di] +% 1;
+            symbols = symbols +% 1;
+            pos = from_pos + len;
+            run_from = pos;
+            len = 0;
+            let end = (pos < search_end).select(pos, search_end);
+            // Of a long run only the last positions are added. Of other matches all are: a later copy with a small change
+            // could not be found again right after the change.
+            if end > fresh +% 32 && dist <= 32 {
+                fresh = end - 16;
+                v = load_u32(data, fresh);
+                a = hash_of(v << 8, shift3);
+                b = hash_of(v, shift4);
+            }
+            while fresh < end {
+                if fresh -% base >= 2 * WINDOW_SIZE {
+                    slide_table(head3);
+                    slide_table(head4);
+                    slide_table(next);
+                    base = base +% WINDOW_SIZE;
+                }
+                let here = (fresh -% base) as% u16;
+                head3[a] = here;
+                next[fresh & WINDOW_MASK] = head4[b];
+                head4[b] = here;
+                v = (v >> 8) | ((data[fresh + 4] as u32) << 24);
+                a = hash_of(v << 8, shift3);
+                b = hash_of(v, shift4);
+                fresh = fresh + 1;
+            }
+        }
+        seqs[ns] = ((pos - run_from) as u64) << 32;
+        write_block(&mut w, &mut st, &seqs[0..ns + 1], &mut lit_freq, &dist_freq, &input[start..pos], start == 0 && pos == n);
+        w.taken = pos;
+        if pos == n {
+            break;
+        }
+    }
+    if st.fixed_open {
+        w.put(0, 7);
+    }
+    let mut out = w.finish();
+    let hb = st.header_bit;
+    out[hb / 8] = out[hb / 8] | (1u8 <<% ((hb % 8) as% u8));
+    return out;
+}
+
+fn deflate_stored(data: &[u8]) -> vec.Vec<u8> {
+    let n = data.len();
+    let num_blocks = if n == 0 then 1 else (n - 1) / MAX_STORED_BLOCK + 1;
+    let mut out = vec.Vec::<u8>.with_capacity(n + num_blocks * 5);
+    if n == 0 {
+        out.extend_from_slice(&[0x01u8, 0x00, 0x00, 0xFF, 0xFF]);
+        return out;
+    }
+
+    let mut pos: usize = 0;
+    while pos < n {
+        let rem = n - pos;
+        let block_len = if rem > MAX_STORED_BLOCK then MAX_STORED_BLOCK else rem;
+        let is_final = pos + block_len == n;
+        out.push(if is_final then 0x01 else 0x00);
+        let len_u16 = block_len as% u16;
+        let nlen_u16 = (~len_u16) & 0xFFFF;
+        out.extend_from_slice(&[
+            (len_u16 & 0xFF) as% u8,
+            ((len_u16 >> 8) & 0xFF) as% u8,
+            (nlen_u16 & 0xFF) as% u8,
+            ((nlen_u16 >> 8) & 0xFF) as% u8,
+        ]);
+        out.extend_from_slice(&data[pos..pos + block_len]);
+        pos = pos + block_len;
+    }
+    return out;
+}
+
+// Dynamic-Huffman, fixed-Huffman and stored blocks, or only stored blocks when those are smaller.
+pub fn raw_deflate(data: &[u8]) -> vec.Vec<u8> {
+    let n = data.len();
+    let stored_size = if n == 0 then USIZE_MAX else n + ((n - 1) / MAX_STORED_BLOCK + 1) * 5;
+    let out = deflate_blocks(data);
+    if out.len() <= stored_size {
+        return out;
+    }
+    mem.drop(out);
+    return deflate_stored(data);
+}
+
+pub fn zlib_compress(data: &[u8]) -> vec.Vec<u8> {
+    let deflated = raw_deflate(data);
+    let adler = checksum.adler32(data);
+    let mut out = vec.Vec::<u8>.with_capacity(2 + deflated.len() + 4);
+    out.push(0x78);
+    out.push(0x9C);
+    out.extend_from_slice(deflated.as_slice());
+    out.extend_from_slice(&[
+        ((adler >> 24) & 0xFF) as% u8,
+        ((adler >> 16) & 0xFF) as% u8,
+        ((adler >> 8) & 0xFF) as% u8,
+        (adler & 0xFF) as% u8,
+    ]);
+    return out;
+}
+
+fn assert_roundtrip(plain: &[u8], msg: &str) {
+    let raw = raw_deflate(plain);
+    let raw_dec = inflate.raw_inflate(raw.as_slice()).unwrap();
+    debug.assert(raw_dec.len() == plain.len(), msg);
+    for i in 0..plain.len() {
+        debug.assert(raw_dec[i] == plain[i], msg);
+    }
+
+    let z = zlib_compress(plain);
+    let z_dec = inflate.zlib_decompress(z.as_slice()).unwrap();
+    debug.assert(z_dec.len() == plain.len(), msg);
+    for i in 0..plain.len() {
+        debug.assert(z_dec[i] == plain[i], msg);
+    }
+}
+
+test fn deflate_empty_and_single() {
+    let empty: [u8; 0] = [];
+    assert_roundtrip(&empty, "empty roundtrip");
+
+    let one: [u8; 1] = [0x42];
+    assert_roundtrip(&one, "1-byte roundtrip");
+}
+
+test fn deflate_repeated_text() {
+    let unit = mem.str_bytes("The quick brown fox jumps over the lazy dog. ");
+    let mut buf = vec.Vec::<u8>.with_capacity(unit.len() * 20);
+    for _i in 0..20usize {
+        buf.extend_from_slice(unit);
+    }
+    assert_roundtrip(buf.as_slice(), "repeated text roundtrip");
+    let compressed = zlib_compress(buf.as_slice());
+    debug.assert(compressed.len() < buf.len(), "repeated text compresses smaller");
+}
+
+test fn deflate_incompressible_stored_fallback() {
+    // Pseudo-random LCG bytes that expand under fixed Huffman and trigger stored fallback
+    let mut buf = vec.Vec::<u8>.with_capacity(1024);
+    let mut state: u32 = 0x1234_5678;
+    for _i in 0..1024usize {
+        state = state *% 1664525 +% 1013904223;
+        buf.push(((state >> 24) & 0xFF) as% u8);
+    }
+    let raw = raw_deflate(buf.as_slice());
+    // Stored block overhead for 1024 bytes is 5 bytes -> total 1029 bytes
+    debug.assert(raw.len() == 1029, "stored fallback triggers for incompressible input");
+    debug.assert((raw[0] & 0x07) == 0x01, "stored fallback uses BFINAL=1 BTYPE=00");
+    assert_roundtrip(buf.as_slice(), "incompressible roundtrip");
+}
+
+// BTYPE of the first block.
+fn block_type(raw: &[u8]) -> u8 {
+    return (raw[0] >> 1) & 3;
+}
+
+test fn deflate_dynamic_blocks() {
+    // Skewed literals without matches worth taking: dynamic codes win clearly.
+    let mut state: u32 = 0x0BAD_CAFE;
+    let mut skew = vec.Vec::<u8>.with_capacity(200000);
+    while skew.len() < 200000 {
+        state = state *% 1664525 +% 1013904223;
+        let r = (state >> 16) & 0xFF;
+        skew.push(if r < 128 then 0xE0 else if r < 192 then 0xE1 else 0xE0 + ((r & 15) as% u8));
+    }
+    for n_ref in &[2usize, 3, 17, 400, 16383, 16384, 16385, 40000, 200000] {
+        assert_roundtrip(&skew.as_slice()[0..*n_ref], "skewed roundtrip");
+    }
+    let raw = raw_deflate(skew.as_slice());
+    debug.assert(block_type(raw.as_slice()) == 2, "skewed data uses a dynamic block");
+    debug.assert(raw.len() < 80000, "skewed data takes about 3 bits per byte");
+
+    // Noise between skewed parts: stored and dynamic blocks in one stream.
+    let mut mixed = vec.Vec::<u8>.from_slice(&skew.as_slice()[0..60000]);
+    for _i in 0..90001usize {
+        state = state *% 1664525 +% 1013904223;
+        mixed.push((state >> 24) as% u8);
+    }
+    mixed.extend_from_slice(&skew.as_slice()[0..60000]);
+    assert_roundtrip(mixed.as_slice(), "mixed roundtrip");
+    debug.assert(raw_deflate(mixed.as_slice()).len() < 90001 + 60000, "mixed data keeps the gain of its parts");
+
+    // One symbol only: the distance and literal code sets still have two codes.
+    let zeros = vec.Vec::<u8>.zeroed(100000);
+    assert_roundtrip(zeros.as_slice(), "zeros roundtrip");
+}
+
+test fn code_lengths_are_complete_and_limited() {
+    // Fibonacci frequencies force codes past every limit.
+    let mut fib: [u32; 24] = [1; 24];
+    for i in 2..24usize {
+        fib[i] = fib[i - 1] + fib[i - 2];
+    }
+    for max_ref in &[5usize, 7, 9, 15] {
+        let max = *max_ref;
+        let mut lens: [u8; 24] = [0; 24];
+        build_code_lengths(&fib, max, &mut lens);
+        let mut total: u32 = 0;
+        for i in 0..24usize {
+            debug.assert(lens[i] >= 1 && (lens[i] as usize) <= max, "length within the limit");
+            debug.assert(i == 0 || lens[i] <= lens[i - 1], "frequent symbols are not longer");
+            total = total + (1u32 << ((max as% u32) - (lens[i] as u32)));
+        }
+        debug.assert(total == (1u32 << (max as% u32)), "complete code");
+    }
+    let none: [u32; 30] = [0; 30];
+    let mut lens: [u8; 30] = [9; 30];
+    build_code_lengths(&none, 15, &mut lens);
+    debug.assert(lens[0] == 1 && lens[1] == 1 && lens[2] == 0, "two codes for an unused alphabet");
+}
+
+test fn deflate_multi_kb_and_multi_stored_blocks() {
+    // 1) Multi-KB compressible payload (> 32 KiB window)
+    let mut comp_buf = vec.Vec::<u8>.with_capacity(40000);
+    let phrase = mem.str_bytes("clef-pdf-flate-window-test-0123456789ABCDEF!");
+    while comp_buf.len() < 40000 {
+        comp_buf.extend_from_slice(phrase);
+    }
+    assert_roundtrip(comp_buf.as_slice(), "40KB compressible roundtrip");
+
+    // 2) > 65535 bytes incompressible payload (multi-block stored fallback)
+    let mut incomp = vec.Vec::<u8>.with_capacity(70000);
+    let mut state: u32 = 0xDEAD_BEEF;
+    for _i in 0..70000usize {
+        state = state *% 1664525 +% 1013904223;
+        incomp.push(((state >> 16) & 0xFF) as% u8);
+    }
+    let raw = raw_deflate(incomp.as_slice());
+    // 2 stored blocks: 70000 + 2 * 5 = 70010 bytes
+    debug.assert(raw.len() == 70010, "multi-block stored fallback size");
+    assert_roundtrip(incomp.as_slice(), "70KB incompressible roundtrip");
+
+    // 3) Long match (> 258 bytes) at long distance (~17000 bytes)
+    let mut long_buf = vec.Vec::<u8>.with_capacity(17600);
+    for i in 0..300usize {
+        long_buf.push(((i * 7 + 3) & 0xFF) as% u8);
+    }
+    for i in 0..17000usize {
+        long_buf.push(((i * 13 + 17) & 0xFF) as% u8);
+    }
+    for i in 0..300usize {
+        long_buf.push(((i * 7 + 3) & 0xFF) as% u8);
+    }
+    assert_roundtrip(long_buf.as_slice(), "long match at long distance roundtrip");
+}
+
+test fn deflate_simd_match_lengths() {
+    // 1) Direct verification of match_length across 3..15, 16, 17, 32, and 258 bytes.
+    let target_lens: [usize; 17] = [
+        3, 4, 5, 6, 7, 8, 9, 10,
+        11, 12, 13, 14, 15, 16, 17, 32, 258,
+    ];
+    for k_ref in &target_lens {
+        let k = *k_ref;
+        let mut buf = vec.Vec::<u8>.with_capacity(600);
+        for i in 0..270usize {
+            buf.push(((i * 11 + 5) & 0xFF) as% u8);
+        }
+        let pos = buf.len();
+        for i in 0..270usize {
+            let mut b = ((i * 11 + 5) & 0xFF) as% u8;
+            if i == k {
+                b = b ^ 0xFF;
+            }
+            buf.push(b);
+        }
+        let s = buf.as_slice();
+        let max_len = if s.len() - pos < MAX_MATCH then s.len() - pos else MAX_MATCH;
+        debug.assert(match_length(s, 0, pos, max_len, 3) == k, "match_length init=3 exact");
+        debug.assert(match_length(s, 0, pos, max_len, 0) == k, "match_length init=0 exact");
+    }
+
+    // 2) End-to-end zlib compress + inflate.zlib_decompress roundtrip exercising those match lengths.
+    let mut payload = vec.Vec::<u8>.with_capacity(4096);
+    let mut base = vec.Vec::<u8>.with_capacity(260);
+    for i in 0..260usize {
+        base.push(((i * 29 + 17) & 0xFF) as% u8);
+    }
+    payload.extend_from_slice(base.as_slice());
+    for idx in 0..17usize {
+        let k = target_lens[idx];
+        // Distinct separator so adjacent copies don't merge into a single longer match.
+        payload.push((0xA0 + idx) as% u8);
+        payload.extend_from_slice(&base.as_slice()[0..k]);
+        payload.push((0xC0 + idx) as% u8);
+    }
+    let z = zlib_compress(payload.as_slice());
+    debug.assert(z.len() < payload.len(), "simd match lengths compress smaller");
+    let dec = inflate.zlib_decompress(z.as_slice()).unwrap();
+    debug.assert(dec.len() == payload.len(), "simd match lengths roundtrip len");
+    for i in 0..payload.len() {
+        debug.assert(dec[i] == payload[i], "simd match lengths roundtrip byte");
+    }
+}
+
+test fn deflate_long_data_with_repeats_near_the_window_size() {
+    // The match tables move every 32768 bytes: repeats just inside and outside the window, runs that cross a move, and
+    // several blocks.
+    let sizes: [usize; 7] = [65536, 65551, 65552, 98304, 98321, 300001, 330000];
+    let dists: [usize; 5] = [258, 32760, 32767, 32768, 32769];
+    for n_ref in &sizes {
+        let n = *n_ref;
+        for d_ref in &dists {
+            let d = *d_ref;
+            let mut buf = vec.Vec::<u8>.with_capacity(n);
+            let mut state: u32 = (d as% u32) +% (n as% u32);
+            for i in 0..n {
+                state = state *% 1664525 +% 1013904223;
+                let b = (state >> 24) as% u8;
+                buf.push(if i % 40000 > 31000 then 7 else if i >= d && i % 977 > 5 then buf[i - d] else b & 63);
+            }
+            let packed = raw_deflate(buf.as_slice());
+            debug.assert(packed.len() < n, "repeats compress");
+            debug.assert(inflate.raw_inflate(packed.as_slice()).unwrap().as_slice().eq(buf.as_slice()), "long data roundtrip");
+        }
+    }
+}
+
+test fn deflate_repeated_records_with_small_changes() {
+    // Noise repeated every d bytes with about one changed byte in 200: each change costs a literal and a match, not
+    // all bytes up to the next position in the tables.
+    for d_ref in &[300usize, 4000, 16000, 32000] {
+        let d = *d_ref;
+        let n: usize = 200000;
+        let mut buf = vec.Vec::<u8>.with_capacity(n);
+        let mut state: u32 = 0x1234_ABCD;
+        for i in 0..n {
+            state = state *% 1664525 +% 1013904223;
+            let b = (state >> 24) as% u8;
+            buf.push(if i >= d && ((state >> 8) & 0xFFFF) % 200 != 0 then buf[i - d] else b);
+        }
+        let packed = raw_deflate(buf.as_slice());
+        debug.assert(packed.len() < d + n / 200 * 6 + 500, "a change costs little");
+        debug.assert(inflate.raw_inflate(packed.as_slice()).unwrap().as_slice().eq(buf.as_slice()), "changed records roundtrip");
+    }
+}
+
+test fn deflate_noise_then_text() {
+    // Noise is searched at every fourth position only; what follows it, or repeats it, still compresses.
+    let mut state: u32 = 0x0F1E_2D3C;
+    for n_ref in &[255usize, 256, 257, 259, 260, 1000, 5003, 40000, 66001] {
+        let n = *n_ref;
+        let mut buf = vec.Vec::<u8>.with_capacity(2 * n + 9000);
+        for _i in 0..n {
+            state = state *% 1664525 +% 1013904223;
+            buf.push((state >> 24) as% u8);
+        }
+        assert_roundtrip(buf.as_slice(), "noise roundtrip");
+        for i in 0..9000usize {
+            buf.push(0x41 + ((i % 23) as% u8));
+        }
+        for i in 0..(if n < 20000 then n else 0) {
+            buf.push(buf[i]);
+        }
+        debug.assert(raw_deflate(buf.as_slice()).len() < n + 400, "text and a second copy take little");
+        assert_roundtrip(buf.as_slice(), "noise and text roundtrip");
+    }
+}
+
+test fn deflate_exact_window_dist_32768() {
+    // Regression test: exact 32768-byte distance match previously caused a hash-chain self-cycle.
+    let mut buf = vec.Vec::<u8>.with_capacity(33100);
+    for i in 0..160usize {
+        buf.push(((i * 17 + 9) & 0xFF) as% u8);
+    }
+    let mut state: u32 = 0xCAFE_BABE;
+    while buf.len() < 32768 {
+        state = state *% 1664525 +% 1013904223;
+        buf.push(((state >> 24) & 0xFF) as% u8);
+    }
+    for i in 0..160usize {
+        buf.push(((i * 17 + 9) & 0xFF) as% u8);
+    }
+    assert_roundtrip(buf.as_slice(), "exact dist 32768 roundtrip");
+
+    for d in 1..=32768usize {
+        let di = find_dist_idx(d);
+        debug.assert(tables.DIST_BASE[di] <= d, "find_dist_idx lower bound");
+        if di < 29 {
+            debug.assert(tables.DIST_BASE[di + 1] > d, "find_dist_idx upper bound");
+        }
+    }
+}
+
+test fn partial_decompress_keeps_prefix_and_accepts_raw_deflate() {
+    let limit: usize = 1 << 24;
+    let mut text = vec.Vec::<u8>.new();
+    for i in 0..4000usize {
+        text.push(0x41 + ((i % 23) as% u8));
+    }
+    let z = zlib_compress(text.as_slice());
+    debug.assert(inflate.zlib_decompress_partial_with_limit(z.as_slice(), limit).unwrap().as_slice().eq(text.as_slice()), "intact stream");
+
+    // Truncated: strict decoding fails, partial decoding returns a non-empty prefix of the data.
+    let cut = &z.as_slice()[0..(z.len() / 2)];
+    debug.assert(inflate.zlib_decompress_lenient(cut).is_err(), "strict rejects truncation");
+    let part = inflate.zlib_decompress_partial_with_limit(cut, limit).unwrap();
+    debug.assert(part.len() > 0 && part.len() < text.len(), "partial length");
+    debug.assert(part.as_slice().eq(&text.as_slice()[0..part.len()]), "partial is a prefix");
+
+    // Raw deflate without the zlib header.
+    let raw = &z.as_slice()[2..z.len()];
+    debug.assert(inflate.zlib_decompress_partial_with_limit(raw, limit).unwrap().as_slice().eq(text.as_slice()), "raw deflate");
+
+    // Nothing decodable: still an error.
+    let junk: [u8; 6] = [0x78, 0x9C, 0xFF, 0xFF, 0xFF, 0xFF];
+    debug.assert(inflate.zlib_decompress_partial_with_limit(&junk, limit).is_err(), "junk is an error");
+}

@@ -1,0 +1,674 @@
+// PDF 1.7 document sanitization: selective stripping of metadata, attachments, annotations,
+// JavaScript/actions, structure trees, and reachability GC + compression.
+
+import cos.doc;
+import cos.encrypt;
+import cos.types;
+import cos.writer;
+import doc.annot;
+import doc.attach;
+import doc.builder;
+import doc.form;
+import doc.ops;
+import doc.optimize;
+import doc.tagged;
+import error;
+import std.debug;
+import std.idx;
+import std.map;
+import std.mem;
+import std.string;
+import std.vec;
+
+pub const SANITIZE_METADATA: u32 = 1;
+pub const SANITIZE_ATTACHMENTS: u32 = 2;
+pub const SANITIZE_ANNOTS: u32 = 4;
+pub const SANITIZE_ACTIONS: u32 = 8;
+pub const SANITIZE_STRUCT_TREE: u32 = 16;
+pub const SANITIZE_OPTIMIZE: u32 = 32;
+pub const SANITIZE_ALL: u32 = 63;
+
+pub struct SanitizeStats {
+    pub orig_bytes: usize,
+    pub out_bytes: usize,
+    pub metadata_removed: bool,
+    pub attachments_removed: bool,
+    pub annots_removed: usize,
+    pub actions_removed: usize,
+    pub struct_tree_removed: bool,
+}
+
+impl Copy for SanitizeStats {}
+
+fn resolve_dst_id(
+    store: &types.CosStore,
+    objs: &[writer.IndirectObj],
+    id_in: idx.Id<types.ObjSlot>,
+) -> idx.Id<types.ObjSlot> {
+    let mut cur = id_in;
+    for _ in 0..16u32 {
+        let ref_num: u32;
+        match store.get(cur) {
+            types.CosObj.Ref(r) => {
+                ref_num = r.num;
+            }
+            _ => { return cur; }
+        }
+        let Option.Some(next_id) = ops.find_dst_obj_id(objs, ref_num) else {
+            return cur;
+        };
+        cur = next_id;
+    }
+    return cur;
+}
+
+fn dict_remove_key(
+    store: &mut types.CosStore,
+    objs: &[writer.IndirectObj],
+    dict_or_ref_id: idx.Id<types.ObjSlot>,
+    key: &str,
+) -> bool {
+    let dict_id = resolve_dst_id(store, objs, dict_or_ref_id);
+    let key_b = mem.str_bytes(key);
+    let mut found = false;
+    let mut kept = vec.Vec::<types.DictEntry>.new();
+    match store.get(dict_id) {
+        types.CosObj.Dict(es) => {
+            for e in es {
+                if mem.str_bytes(e.key.as_str()).eq(key_b) {
+                    found = true;
+                } else {
+                    kept.push(types.DictEntry.{
+                        key: string.String.from_str(e.key.as_str()),
+                        val: e.val,
+                    });
+                }
+            }
+        }
+        _ => { return false; }
+    }
+    if !found {
+        return false;
+    }
+    match store.get_mut(dict_id) {
+        types.CosObj.Dict(es) => {
+            *es = kept;
+        }
+        _ => {}
+    }
+    return true;
+}
+
+fn dict_is_empty(store: &types.CosStore, objs: &[writer.IndirectObj], dict_or_ref_id: idx.Id<types.ObjSlot>) -> bool {
+    let dict_id = resolve_dst_id(store, objs, dict_or_ref_id);
+    return match store.get(dict_id) {
+        types.CosObj.Dict(es) => es.is_empty(),
+        _ => false,
+    };
+}
+
+fn dict_get_name_dst(
+    store: &types.CosStore,
+    objs: &[writer.IndirectObj],
+    dict_id: idx.Id<types.ObjSlot>,
+    key: &str,
+) -> Option<string.String> {
+    let raw = store.dict_get(dict_id, key)?;
+    let rid = resolve_dst_id(store, objs, raw);
+    return match store.get(rid) {
+        types.CosObj.Name(s) => Option.Some(string.String.from_str(s.as_str())),
+        _ => Option.None,
+    };
+}
+
+rec fn is_dangerous_action_rec(
+    store: &types.CosStore,
+    objs: &[writer.IndirectObj],
+    action_raw: idx.Id<types.ObjSlot>,
+    visited: &mut vec.Vec<u32>,
+    depth: u32,
+) -> bool {
+    if depth > 32 {
+        return false;
+    }
+    match store.get(action_raw) {
+        types.CosObj.Ref(r) => {
+            if visited.as_slice().find(r.num).is_some() {
+                return false;
+            }
+            visited.push(r.num);
+        }
+        _ => {}
+    }
+    let act_id = resolve_dst_id(store, objs, action_raw);
+    match dict_get_name_dst(store, objs, act_id, "S") {
+        Option.Some(s_name) => {
+            if s_name.as_str().eq("JavaScript") || s_name.as_str().eq("Launch") {
+                return true;
+            }
+        }
+        Option.None => {}
+    }
+    if store.dict_get(act_id, "JS").is_some() || store.dict_get(act_id, "JavaScript").is_some() {
+        return true;
+    }
+    match store.dict_get(act_id, "Next") {
+        Option.Some(next_raw) => {
+            let next_id = resolve_dst_id(store, objs, next_raw);
+            match store.get(next_id) {
+                types.CosObj.Array(arr) => {
+                    for elem in arr {
+                        if is_dangerous_action_rec(store, objs, *elem, visited, depth + 1) {
+                            return true;
+                        }
+                    }
+                }
+                types.CosObj.Dict(_) => {
+                    if is_dangerous_action_rec(store, objs, next_raw, visited, depth + 1) {
+                        return true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        Option.None => {}
+    }
+    return false;
+}
+
+fn is_dangerous_action(
+    store: &types.CosStore,
+    objs: &[writer.IndirectObj],
+    action_raw: idx.Id<types.ObjSlot>,
+) -> bool {
+    let mut visited = vec.Vec::<u32>.new();
+    return is_dangerous_action_rec(store, objs, action_raw, &mut visited, 0);
+}
+
+pub fn sanitize_pdf_maybe_pw(
+    bytes: &[u8],
+    pw_opt: Option<&[u8]>,
+    flags: u32,
+) -> Result<(vec.Vec<u8>, SanitizeStats), error.PdfError> {
+    let eff_flags = if flags == 0 then SANITIZE_ALL else flags;
+    let mut copied = ops.copy_all_pages_full_maybe_pw(bytes, pw_opt)?;
+    let cat_id = ops.find_dst_obj_id(copied.objs.as_slice(), copied.cat_ref.num).ok_or(error.PdfError.ObjectNotFound)?;
+
+    let mut metadata_removed = false;
+    let mut attachments_removed = false;
+    let mut annots_removed: usize = 0;
+    let mut actions_removed: usize = 0;
+    let mut struct_tree_removed = false;
+
+    // Open source document to inspect/preserve catalog entries not copied by copy_all_pages_full_maybe_pw
+    // (/Metadata, /OpenAction, /AA) when their strip flags are NOT set, and count them accurately when stripped.
+    let mut src_doc = doc.open_maybe_with_password(vec.Vec.from_slice(bytes), pw_opt)?;
+    let src_pages = ops.collect_doc_pages(&mut src_doc)?;
+    let mut obj_map = map.HashMap::<u32, u32>.new();
+    let page_limit = if src_pages.len() < copied.page_refs.len() then src_pages.len() else copied.page_refs.len();
+    for i in 0..page_limit {
+        let _ = obj_map.insert(src_pages[i].page_num, copied.page_refs[i].num);
+    }
+
+    let mut src_cat_opt: Option<idx.Id<types.ObjSlot>> = Option.None;
+    match src_doc.trailer_ref("Root") {
+        Option.Some(root_ref) => {
+            let _ = obj_map.insert(root_ref.num, copied.cat_ref.num);
+            src_cat_opt = Option.Some(src_doc.get_object(root_ref.num)?);
+        }
+        Option.None => {}
+    }
+
+    // 1. SANITIZE_METADATA: /Info trailer & catalog /Metadata (XMP)
+    let src_meta_raw = match src_cat_opt {
+        Option.Some(sc) => src_doc.store.dict_get(sc, "Metadata"),
+        Option.None => Option.None,
+    };
+    if (eff_flags & SANITIZE_METADATA) != 0 {
+        let had_cat_meta = dict_remove_key(&mut copied.store, copied.objs.as_slice(), cat_id, "Metadata");
+        if copied.info_ref.is_some() || src_meta_raw.is_some() || had_cat_meta {
+            metadata_removed = true;
+        }
+        copied.info_ref = Option.None;
+    } else {
+        match src_meta_raw {
+            Option.Some(mr) => {
+                if copied.store.dict_get(cat_id, "Metadata").is_none() {
+                    let copied_meta = ops.copy_obj_tree(
+                        &mut src_doc,
+                        mr,
+                        &mut copied.store,
+                        &mut copied.objs,
+                        &mut obj_map,
+                        &mut copied.next_obj_num,
+                        0,
+                    )?;
+                    match copied.store.get_mut(cat_id) {
+                        types.CosObj.Dict(es) => {
+                            types.entries_set(es, "Metadata", copied_meta);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            Option.None => {}
+        }
+    }
+
+    // 2. Catalog /OpenAction and /AA (SANITIZE_ACTIONS)
+    let src_oa_raw = match src_cat_opt {
+        Option.Some(sc) => src_doc.store.dict_get(sc, "OpenAction"),
+        Option.None => Option.None,
+    };
+    let src_cat_aa_raw = match src_cat_opt {
+        Option.Some(sc) => src_doc.store.dict_get(sc, "AA"),
+        Option.None => Option.None,
+    };
+    if (eff_flags & SANITIZE_ACTIONS) != 0 {
+        let had_oa = dict_remove_key(&mut copied.store, copied.objs.as_slice(), cat_id, "OpenAction");
+        if src_oa_raw.is_some() || had_oa {
+            actions_removed = actions_removed + 1;
+        }
+        let had_aa = dict_remove_key(&mut copied.store, copied.objs.as_slice(), cat_id, "AA");
+        if src_cat_aa_raw.is_some() || had_aa {
+            actions_removed = actions_removed + 1;
+        }
+    } else {
+        match src_oa_raw {
+            Option.Some(oa) => {
+                if copied.store.dict_get(cat_id, "OpenAction").is_none() {
+                    let copied_oa = ops.copy_obj_tree(
+                        &mut src_doc,
+                        oa,
+                        &mut copied.store,
+                        &mut copied.objs,
+                        &mut obj_map,
+                        &mut copied.next_obj_num,
+                        0,
+                    )?;
+                    match copied.store.get_mut(cat_id) {
+                        types.CosObj.Dict(es) => {
+                            types.entries_set(es, "OpenAction", copied_oa);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            Option.None => {}
+        }
+        match src_cat_aa_raw {
+            Option.Some(aa) => {
+                if copied.store.dict_get(cat_id, "AA").is_none() {
+                    let copied_aa = ops.copy_obj_tree(
+                        &mut src_doc,
+                        aa,
+                        &mut copied.store,
+                        &mut copied.objs,
+                        &mut obj_map,
+                        &mut copied.next_obj_num,
+                        0,
+                    )?;
+                    match copied.store.get_mut(cat_id) {
+                        types.CosObj.Dict(es) => {
+                            types.entries_set(es, "AA", copied_aa);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            Option.None => {}
+        }
+    }
+
+    // 3. Catalog /Names -> /EmbeddedFiles (SANITIZE_ATTACHMENTS) and /JavaScript (SANITIZE_ACTIONS)
+    match copied.store.dict_get(cat_id, "Names") {
+        Option.Some(names_raw) => {
+            if (eff_flags & SANITIZE_ATTACHMENTS) != 0 {
+                if dict_remove_key(&mut copied.store, copied.objs.as_slice(), names_raw, "EmbeddedFiles") {
+                    attachments_removed = true;
+                }
+            }
+            if (eff_flags & SANITIZE_ACTIONS) != 0 {
+                if dict_remove_key(&mut copied.store, copied.objs.as_slice(), names_raw, "JavaScript") {
+                    actions_removed = actions_removed + 1;
+                }
+            }
+            if dict_is_empty(&copied.store, copied.objs.as_slice(), names_raw) {
+                let _ = dict_remove_key(&mut copied.store, copied.objs.as_slice(), cat_id, "Names");
+            }
+        }
+        Option.None => {}
+    }
+
+    // 4. SANITIZE_STRUCT_TREE: /StructTreeRoot & /MarkInfo
+    if (eff_flags & SANITIZE_STRUCT_TREE) != 0 {
+        let rem_st = dict_remove_key(&mut copied.store, copied.objs.as_slice(), cat_id, "StructTreeRoot");
+        let rem_mi = dict_remove_key(&mut copied.store, copied.objs.as_slice(), cat_id, "MarkInfo");
+        if rem_st || rem_mi {
+            struct_tree_removed = true;
+        }
+    }
+
+    // 5. Per-page SANITIZE_ANNOTS and SANITIZE_ACTIONS
+    for pid in &copied.page_ids {
+        let page_id = *pid;
+        if (eff_flags & SANITIZE_ACTIONS) != 0 {
+            if dict_remove_key(&mut copied.store, copied.objs.as_slice(), page_id, "AA") {
+                actions_removed = actions_removed + 1;
+            }
+        }
+
+        match copied.store.dict_get(page_id, "Annots") {
+            Option.Some(annots_raw) => {
+                let arr_id = resolve_dst_id(&copied.store, copied.objs.as_slice(), annots_raw);
+                let mut items = vec.Vec::<idx.Id<types.ObjSlot>>.new();
+                match copied.store.get(arr_id) {
+                    types.CosObj.Array(arr) => {
+                        for item in arr {
+                            items.push(*item);
+                        }
+                    }
+                    _ => {}
+                }
+
+                if (eff_flags & SANITIZE_ANNOTS) != 0 {
+                    let mut kept = vec.Vec::<idx.Id<types.ObjSlot>>.new();
+                    for item in &items {
+                        let aid = resolve_dst_id(&copied.store, copied.objs.as_slice(), *item);
+                        let is_widget = match dict_get_name_dst(&copied.store, copied.objs.as_slice(), aid, "Subtype") {
+                            Option.Some(st) => st.as_str().eq("Widget"),
+                            Option.None => false,
+                        };
+                        if is_widget {
+                            kept.push(*item);
+                        } else {
+                            annots_removed = annots_removed + 1;
+                        }
+                    }
+                    if kept.is_empty() {
+                        let _ = dict_remove_key(&mut copied.store, copied.objs.as_slice(), page_id, "Annots");
+                        items = kept;
+                    } else if kept.len() < items.len() {
+                        let new_arr_id = copied.store.add_array(kept);
+                        match copied.store.get_mut(page_id) {
+                            types.CosObj.Dict(es) => {
+                                types.entries_set(es, "Annots", new_arr_id);
+                            }
+                            _ => {}
+                        }
+                        // Refresh items from the newly set array
+                        items = vec.Vec::<idx.Id<types.ObjSlot>>.new();
+                        match copied.store.get(new_arr_id) {
+                            types.CosObj.Array(arr) => {
+                                for item in arr {
+                                    items.push(*item);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+
+                if (eff_flags & SANITIZE_ACTIONS) != 0 {
+                    for item in &items {
+                        let annot_id = resolve_dst_id(&copied.store, copied.objs.as_slice(), *item);
+                        match copied.store.get(annot_id) {
+                            types.CosObj.Dict(_) => {}
+                            _ => { continue; }
+                        }
+                        if dict_remove_key(&mut copied.store, copied.objs.as_slice(), annot_id, "AA") {
+                            actions_removed = actions_removed + 1;
+                        }
+                        if dict_remove_key(&mut copied.store, copied.objs.as_slice(), annot_id, "JS") {
+                            actions_removed = actions_removed + 1;
+                        }
+                        if dict_remove_key(&mut copied.store, copied.objs.as_slice(), annot_id, "JavaScript") {
+                            actions_removed = actions_removed + 1;
+                        }
+                        match copied.store.dict_get(annot_id, "A") {
+                            Option.Some(a_raw) => {
+                                if is_dangerous_action(&copied.store, copied.objs.as_slice(), a_raw) {
+                                    if dict_remove_key(&mut copied.store, copied.objs.as_slice(), annot_id, "A") {
+                                        actions_removed = actions_removed + 1;
+                                    }
+                                }
+                            }
+                            Option.None => {}
+                        }
+                    }
+                }
+            }
+            Option.None => {}
+        }
+    }
+
+    let mut out = writer.write_pdf(&copied.store, copied.objs.as_slice(), copied.cat_ref, copied.info_ref);
+    if (eff_flags & SANITIZE_OPTIMIZE) != 0 {
+        let (opt_out, _opt_stats) = optimize.optimize_pdf_maybe_pw(out.as_slice(), Option.None)?;
+        out = opt_out;
+    }
+
+    let stats = SanitizeStats.{
+        orig_bytes: bytes.len(),
+        out_bytes: out.len(),
+        metadata_removed: metadata_removed,
+        attachments_removed: attachments_removed,
+        annots_removed: annots_removed,
+        actions_removed: actions_removed,
+        struct_tree_removed: struct_tree_removed,
+    };
+    return Result.Ok((out, stats));
+}
+
+pub fn sanitize_pdf(
+    bytes: &[u8],
+    flags: u32,
+) -> Result<(vec.Vec<u8>, SanitizeStats), error.PdfError> {
+    return sanitize_pdf_maybe_pw(bytes, Option.None, flags);
+}
+
+test fn sanitize_strips_metadata_attachments_annots_actions_tags_and_gc() {
+    // Build a PDF with:
+    // - /Info + catalog /Metadata (XMP)
+    // - /Names /EmbeddedFiles + /Names /JavaScript
+    // - /OpenAction + catalog /AA + page /AA
+    // - /StructTreeRoot + /MarkInfo
+    // - 2 annotations on page 0: 1 Link annot (/Subtype /Link) and 1 Widget annot (/Subtype /Widget) with JS /A & /AA
+    let mut db = builder.DocumentBuilder.new();
+    db.set_title("Secret Doc");
+    db.set_author("Alice");
+    let p0 = db.add_page(612.0, 792.0, mem.str_bytes("BT /F1 12 Tf 72 720 Td (Public Text) Tj ET\n"));
+    db.add_annotation(annot.link_uri(p0, ops.Rect.{ llx: 72.0, lly: 700.0, urx: 200.0, ury: 720.0 }, "https://example.com"));
+    db.add_form_field(form.text_field("user", p0, ops.Rect.{ llx: 72.0, lly: 640.0, urx: 220.0, ury: 664.0 }, "Bob"));
+    let mut tree = tagged.StructTree.new();
+    let root_el = tree.add_root("Document");
+    let p_el = tree.add_child(root_el, "P");
+    tree.set_page(p_el, p0);
+    tree.add_mcid(p_el, 0);
+    db.set_struct_tree(tree);
+    let base_pdf = db.build();
+
+    // Inject /Metadata (XMP), /OpenAction, catalog /AA, /Names (/EmbeddedFiles + /JavaScript),
+    // page /AA, and widget /A (JS) + /AA while preserving /StructTreeRoot & /MarkInfo from base_pdf.
+    let mut copied = ops.copy_all_pages_full_maybe_pw(base_pdf.as_slice(), Option.None).unwrap();
+    let cat_id = ops.find_dst_obj_id(copied.objs.as_slice(), copied.cat_ref.num).unwrap();
+
+    // XMP Metadata stream
+    let mut xmp_dict = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut xmp_dict, "Type", copied.store.add_name("Metadata"));
+    types.entries_set(&mut xmp_dict, "Subtype", copied.store.add_name("XML"));
+    let xmp_ref = types.ObjRef.{ num: copied.next_obj_num, gen: 0 };
+    copied.next_obj_num = copied.next_obj_num + 1;
+    copied.objs.push(writer.IndirectObj.{
+        obj_ref: xmp_ref,
+        id: copied.store.add_stream(xmp_dict, vec.Vec.from_slice(mem.str_bytes("<x:xmpmeta>SecretXMP</x:xmpmeta>"))),
+    });
+
+    // OpenAction & catalog AA
+    let mut js_act = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut js_act, "Type", copied.store.add_name("Action"));
+    types.entries_set(&mut js_act, "S", copied.store.add_name("JavaScript"));
+    types.entries_set(&mut js_act, "JS", copied.store.add_str(mem.str_bytes("app.alert('hi');")));
+    let js_act_id = copied.store.add_dict(js_act);
+
+    let mut cat_aa = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut cat_aa, "WC", js_act_id);
+    let cat_aa_id = copied.store.add_dict(cat_aa);
+
+    // /Names /EmbeddedFiles
+    let att_payload = vec.Vec.from_slice(mem.str_bytes("top-secret-payload-that-should-be-gc-collected"));
+    let mut ef_st_dict = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut ef_st_dict, "Type", copied.store.add_name("EmbeddedFile"));
+    types.entries_set(&mut ef_st_dict, "Length", copied.store.add_int(att_payload.len() as% i64));
+    let ef_st_ref = types.ObjRef.{ num: copied.next_obj_num, gen: 0 };
+    copied.next_obj_num = copied.next_obj_num + 1;
+    copied.objs.push(writer.IndirectObj.{
+        obj_ref: ef_st_ref,
+        id: copied.store.add_stream(ef_st_dict, att_payload),
+    });
+
+    let mut ef_map = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut ef_map, "F", copied.store.add_ref(ef_st_ref));
+    types.entries_set(&mut ef_map, "UF", copied.store.add_ref(ef_st_ref));
+    let mut fs_dict = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut fs_dict, "Type", copied.store.add_name("Filespec"));
+    types.entries_set(&mut fs_dict, "F", copied.store.add_str(mem.str_bytes("secret.txt")));
+    types.entries_set(&mut fs_dict, "UF", copied.store.add_str(mem.str_bytes("secret.txt")));
+    types.entries_set(&mut fs_dict, "EF", copied.store.add_dict(ef_map));
+    let fs_ref = types.ObjRef.{ num: copied.next_obj_num, gen: 0 };
+    copied.next_obj_num = copied.next_obj_num + 1;
+    copied.objs.push(writer.IndirectObj.{
+        obj_ref: fs_ref,
+        id: copied.store.add_dict(fs_dict),
+    });
+
+    let mut ef_names_arr = vec.Vec::<idx.Id<types.ObjSlot>>.new();
+    ef_names_arr.push(copied.store.add_str(mem.str_bytes("secret.txt")));
+    ef_names_arr.push(copied.store.add_ref(fs_ref));
+    let mut ef_tree = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut ef_tree, "Names", copied.store.add_array(ef_names_arr));
+    let ef_tree_ref = types.ObjRef.{ num: copied.next_obj_num, gen: 0 };
+    copied.next_obj_num = copied.next_obj_num + 1;
+    copied.objs.push(writer.IndirectObj.{
+        obj_ref: ef_tree_ref,
+        id: copied.store.add_dict(ef_tree),
+    });
+
+    // /Names /JavaScript
+    let mut js_names_arr = vec.Vec::<idx.Id<types.ObjSlot>>.new();
+    js_names_arr.push(copied.store.add_str(mem.str_bytes("init")));
+    js_names_arr.push(js_act_id);
+    let mut js_tree = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut js_tree, "Names", copied.store.add_array(js_names_arr));
+    let js_tree_id = copied.store.add_dict(js_tree);
+
+    let mut names_dict = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut names_dict, "EmbeddedFiles", copied.store.add_ref(ef_tree_ref));
+    types.entries_set(&mut names_dict, "JavaScript", js_tree_id);
+    let names_dict_id = copied.store.add_dict(names_dict);
+
+    let xmp_ref_id = copied.store.add_ref(xmp_ref);
+    match copied.store.get_mut(cat_id) {
+        types.CosObj.Dict(es) => {
+            types.entries_set(es, "Metadata", xmp_ref_id);
+            types.entries_set(es, "OpenAction", js_act_id);
+            types.entries_set(es, "AA", cat_aa_id);
+            types.entries_set(es, "Names", names_dict_id);
+        }
+        _ => {}
+    }
+
+    // Page /AA + Widget /A (JS) & /AA
+    let p0_id = copied.page_ids[0];
+    let mut pg_aa = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut pg_aa, "O", js_act_id);
+    let pg_aa_id = copied.store.add_dict(pg_aa);
+    match copied.store.get_mut(p0_id) {
+        types.CosObj.Dict(es) => {
+            types.entries_set(es, "AA", pg_aa_id);
+        }
+        _ => {}
+    }
+    let annots_raw = copied.store.dict_get(p0_id, "Annots").unwrap();
+    let annots_arr_id = resolve_dst_id(&copied.store, copied.objs.as_slice(), annots_raw);
+    let mut second_annot_raw = idx.Id::<types.ObjSlot>.none();
+    match copied.store.get(annots_arr_id) {
+        types.CosObj.Array(arr) => {
+            second_annot_raw = arr[1];
+        }
+        _ => {}
+    }
+    let widget_id = resolve_dst_id(&copied.store, copied.objs.as_slice(), second_annot_raw);
+    let mut w_aa = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut w_aa, "Fo", js_act_id);
+    let w_aa_id = copied.store.add_dict(w_aa);
+    match copied.store.get_mut(widget_id) {
+        types.CosObj.Dict(es) => {
+            types.entries_set(es, "A", js_act_id);
+            types.entries_set(es, "AA", w_aa_id);
+        }
+        _ => {}
+    }
+
+    let dirty_pdf = writer.write_pdf(&copied.store, copied.objs.as_slice(), copied.cat_ref, copied.info_ref);
+
+    // 1. Selective sanitize: metadata only (no optimize) keeps attachments, annots, actions, struct tree
+    let (meta_only, st_meta) = sanitize_pdf(dirty_pdf.as_slice(), SANITIZE_METADATA).unwrap();
+    debug.assert(st_meta.metadata_removed && !st_meta.attachments_removed && st_meta.annots_removed == 0 && st_meta.actions_removed == 0 && !st_meta.struct_tree_removed, "metadata-only sanitize stats");
+    let meta_read = ops.read_metadata(meta_only.as_slice()).unwrap();
+    debug.assert(meta_read.title.is_empty() && meta_read.author.is_empty(), "Info stripped");
+    let mut dm = doc.open(vec.Vec.from_slice(meta_only.as_slice())).unwrap();
+    let dm_cat = dm.get_object(dm.trailer_ref("Root").unwrap().num).unwrap();
+    debug.assert(dm.store.dict_get(dm_cat, "Metadata").is_none(), "XMP Metadata stripped");
+    debug.assert(dm.store.dict_get(dm_cat, "OpenAction").is_some(), "OpenAction preserved when SANITIZE_ACTIONS not set");
+    debug.assert(attach.read_attachments(meta_only.as_slice()).unwrap().len() == 1, "attachments preserved");
+    debug.assert(tagged.read_struct_tree(meta_only.as_slice()).unwrap().has_struct_tree, "struct tree preserved");
+
+    // 2. Full sanitize (flags = 0 -> SANITIZE_ALL)
+    let (clean_pdf, st_all) = sanitize_pdf(dirty_pdf.as_slice(), 0).unwrap();
+    debug.assert(st_all.orig_bytes == dirty_pdf.len() && st_all.out_bytes == clean_pdf.len(), "stats byte sizes");
+    debug.assert(st_all.metadata_removed && st_all.attachments_removed && st_all.struct_tree_removed, "all flags removed");
+    debug.assert(st_all.annots_removed == 1, "1 non-widget Link annot removed");
+    debug.assert(st_all.actions_removed == 6, "6 actions removed (OpenAction, cat AA, Names/JS, page AA, widget AA, widget A)");
+
+    // Verify clean_pdf contents
+    debug.assert(ops.read_metadata(clean_pdf.as_slice()).unwrap().title.is_empty(), "clean Info empty");
+    debug.assert(attach.read_attachments(clean_pdf.as_slice()).unwrap().is_empty(), "clean attachments empty");
+    debug.assert(annot.read_annotations(clean_pdf.as_slice()).unwrap().is_empty(), "clean non-widget annots empty");
+    let clean_fields = form.read_form_fields(clean_pdf.as_slice()).unwrap();
+    debug.assert(clean_fields.len() == 1 && clean_fields[0].name.as_str().eq("user"), "Widget form field kept");
+    let clean_tree = tagged.read_struct_tree(clean_pdf.as_slice()).unwrap();
+    debug.assert(!clean_tree.has_struct_tree && !clean_tree.is_marked, "StructTreeRoot & MarkInfo stripped");
+
+    let mut dc = doc.open(vec.Vec.from_slice(clean_pdf.as_slice())).unwrap();
+    let dc_cat = dc.get_object(dc.trailer_ref("Root").unwrap().num).unwrap();
+    debug.assert(dc.trailer_ref("Info").is_none(), "no trailer /Info");
+    debug.assert(dc.store.dict_get(dc_cat, "Metadata").is_none(), "no /Metadata");
+    debug.assert(dc.store.dict_get(dc_cat, "Names").is_none(), "empty /Names dropped");
+    debug.assert(dc.store.dict_get(dc_cat, "OpenAction").is_none() && dc.store.dict_get(dc_cat, "AA").is_none(), "no catalog actions");
+    let dc_pages = ops.collect_doc_pages(&mut dc).unwrap();
+    let dc_p0 = dc.get_object(dc_pages[0].page_num).unwrap();
+    debug.assert(dc.store.dict_get(dc_p0, "AA").is_none(), "no page /AA");
+    let dc_annots = dc.store.dict_get(dc_p0, "Annots").unwrap();
+    let mut w_raw = idx.Id::<types.ObjSlot>.none();
+    match dc.store.get(dc_annots) {
+        types.CosObj.Array(arr) => {
+            debug.assert(arr.len() == 1, "1 widget annot remains");
+            w_raw = arr[0];
+        }
+        _ => { debug.assert(false, "expected Annots array"); }
+    }
+    let mut w_obj = w_raw;
+    match dc.store.get(w_raw) {
+        types.CosObj.Ref(r) => { w_obj = dc.get_object(r.num).unwrap(); }
+        _ => {}
+    }
+    debug.assert(dc.store.dict_get(w_obj, "A").is_none() && dc.store.dict_get(w_obj, "AA").is_none(), "widget actions stripped");
+
+    // 3. Encrypted PDF sanitize roundtrip
+    let pw = mem.str_bytes("san-pw");
+    let enc_pdf = encrypt.encrypt_pdf(dirty_pdf.as_slice(), pw, pw, -4, true).unwrap();
+    let (enc_clean, enc_st) = sanitize_pdf_maybe_pw(enc_pdf.as_slice(), Option.Some(pw), SANITIZE_ALL).unwrap();
+    debug.assert(enc_st.metadata_removed && enc_st.attachments_removed && enc_st.annots_removed == 1, "encrypted sanitize stats");
+    debug.assert(ops.read_metadata(enc_clean.as_slice()).unwrap().title.is_empty(), "encrypted sanitized opens cleanly");
+}

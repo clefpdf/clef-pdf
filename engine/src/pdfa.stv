@@ -1,0 +1,269 @@
+// What a PDF/A-2b file has besides the usual objects: XMP metadata and an sRGB color profile.
+
+import num;
+import std.math;
+import std.mem;
+import std.string;
+import std.vec;
+
+fn push_escaped(out: &mut vec.Vec<u8>, text: &str) {
+    let bytes = mem.str_bytes(text);
+    let mut skip: usize = 0;
+    let mut i: usize = 0;
+    while i < bytes.len() {
+        if skip == 0 && i + 16 <= bytes.len() {
+            let v = u8x16.load(bytes, i);
+            let bad = (v < u8x16.splat(32))
+                | (v == u8x16.splat(38))
+                | (v == u8x16.splat(60))
+                | (v == u8x16.splat(62))
+                | (v == u8x16.splat(0xEF));
+            if bad.to_bits() == 0 {
+                out.extend_from_slice(&bytes[i..i + 16]);
+                i = i + 16;
+                continue;
+            }
+        }
+        let b = &bytes[i];
+        if skip != 0 {
+            skip -= 1;
+        } else if *b == 0xEF && i + 2 < bytes.len() && bytes[i + 1] == 0xBF && bytes[i + 2] >= 0xBE {
+            // U+FFFE and U+FFFF, which are no characters in XML 1.0 either.
+            num.push_str(out, "\u{FFFD}");
+            skip = 2;
+        } else if *b == 38 {
+            num.push_str(out, "&amp;");
+        } else if *b == 60 {
+            num.push_str(out, "&lt;");
+        } else if *b == 62 {
+            num.push_str(out, "&gt;");
+        } else if *b < 32 && *b != 9 && *b != 10 {
+            // XML 1.0 has no way to write control characters, and turns a carriage return into a line feed.
+            out.push(32);
+        } else {
+            out.push(*b);
+        }
+        i = i + 1;
+    }
+}
+
+fn is_digits(b: &[u8]) -> bool {
+    for d in b {
+        if *d < 48 || *d > 57 {
+            return false;
+        }
+    }
+    return true;
+}
+
+fn pair(b: &[u8]) -> u32 {
+    return ((b[0] - 48) as u32) * 10 + ((b[1] - 48) as u32);
+}
+
+// The XMP form of a PDF date with at least a day, such as D:20221231235959+01'00'. None if it is malformed.
+fn iso_date(text: &str) -> Option<vec.Vec<u8>> {
+    let mut b = mem.str_bytes(text);
+    if b.len() > 2 && b[0] == 68 && b[1] == 58 {
+        b = &b[2..b.len()];
+    }
+    let mut n: usize = 0;
+    while n < b.len() && n < 14 && b[n] >= 48 && b[n] <= 57 {
+        n = n + 1;
+    }
+    if n < 8 || (n & 1) != 0 {
+        return Option.None;
+    }
+    let month = pair(&b[4..6]);
+    let day = pair(&b[6..8]);
+    if month < 1 || month > 12 || day < 1 || day > 31 {
+        return Option.None;
+    }
+    let mut out = vec.Vec::<u8>.new();
+    out.extend_from_slice(&b[0..4]);
+    out.push(45);
+    out.extend_from_slice(&b[4..6]);
+    out.push(45);
+    out.extend_from_slice(&b[6..8]);
+    if n == 10 {
+        return Option.None;
+    }
+    if n < 12 {
+        return if b.len() == n then Option.Some(out) else Option.None;
+    }
+    if pair(&b[8..10]) > 23 || pair(&b[10..12]) > 59 || (n == 14 && pair(&b[12..14]) > 59) {
+        return Option.None;
+    }
+    out.push(84);
+    out.extend_from_slice(&b[8..10]);
+    out.push(58);
+    out.extend_from_slice(&b[10..12]);
+    if n == 14 {
+        out.push(58);
+        out.extend_from_slice(&b[12..14]);
+    }
+    let zone = &b[n..b.len()];
+    if zone.len() == 0 || (zone.len() == 1 && zone[0] == 90) {
+        out.push(90);
+        return Option.Some(out);
+    }
+    // +HH, +HH' or +HH'mm, also with a quote at the end.
+    if (zone[0] != 43 && zone[0] != 45) || zone.len() < 3 || !is_digits(&zone[1..3]) || pair(&zone[1..3]) > 23 {
+        return Option.None;
+    }
+    out.push(zone[0]);
+    out.extend_from_slice(&zone[1..3]);
+    out.push(58);
+    if zone.len() == 3 || (zone.len() == 4 && zone[3] == 39) {
+        num.push_str(&mut out, "00");
+    } else if (zone.len() == 6 || (zone.len() == 7 && zone[6] == 39)) && zone[3] == 39 && is_digits(&zone[4..6]) && pair(&zone[4..6]) <= 59 {
+        out.extend_from_slice(&zone[4..6]);
+    } else {
+        return Option.None;
+    }
+    return Option.Some(out);
+}
+
+fn element(out: &mut vec.Vec<u8>, name: &str, open: &str, text: &str, close: &str) {
+    num.push_str(out, f"<{name}>{open}".as_str());
+    push_escaped(out, text);
+    num.push_str(out, f"{close}</{name}>\n".as_str());
+}
+
+// `info` in the order of CLEFW_INFO_*.
+pub fn metadata(info: &[Option<string.String>]) -> vec.Vec<u8> {
+    let mut out = vec.Vec::<u8>.new();
+    num.push_str(&mut out, "<?xpacket begin=\"\u{FEFF}\" id=\"W5M0MpCehiHzreSzNTczkc9d\"?>\n<x:xmpmeta xmlns:x=\"adobe:ns:meta/\">\n<rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">\n");
+    num.push_str(&mut out, "<rdf:Description rdf:about=\"\" xmlns:dc=\"http://purl.org/dc/elements/1.1/\" xmlns:pdf=\"http://ns.adobe.com/pdf/1.3/\" xmlns:xmp=\"http://ns.adobe.com/xap/1.0/\" xmlns:pdfaid=\"http://www.aiim.org/pdfa/ns/id/\">\n");
+    num.push_str(&mut out, "<pdfaid:part>2</pdfaid:part>\n<pdfaid:conformance>B</pdfaid:conformance>\n");
+    for i in 0..info.len() {
+        match &info[i] {
+            Option.Some(s) => {
+                let t = s.as_str();
+                if i == 0 {
+                    element(&mut out, "dc:title", "<rdf:Alt><rdf:li xml:lang=\"x-default\">", t, "</rdf:li></rdf:Alt>");
+                } else if i == 1 {
+                    element(&mut out, "dc:creator", "<rdf:Seq><rdf:li>", t, "</rdf:li></rdf:Seq>");
+                } else if i == 2 {
+                    element(&mut out, "dc:description", "<rdf:Alt><rdf:li xml:lang=\"x-default\">", t, "</rdf:li></rdf:Alt>");
+                } else if i < 6 {
+                    element(&mut out, if i == 3 then "pdf:Keywords" else if i == 4 then "xmp:CreatorTool" else "pdf:Producer", "", t, "");
+                } else {
+                    match iso_date(t) {
+                        Option.Some(d) => {
+                            let date = string.String.from_utf8(d).unwrap_or(string.String.new());
+                            element(&mut out, if i == 6 then "xmp:CreateDate" else "xmp:ModifyDate", "", date.as_str(), "");
+                        }
+                        Option.None => {}
+                    }
+                }
+            }
+            Option.None => {}
+        }
+    }
+    num.push_str(&mut out, "</rdf:Description>\n</rdf:RDF>\n</x:xmpmeta>\n<?xpacket end=\"r\"?>");
+    return out;
+}
+
+fn be(out: &mut vec.Vec<u8>, v: u32, bytes: u32) {
+    let mut k = bytes;
+    while k > 0 {
+        k = k - 1;
+        out.push(((v >>% (k * 8)) & 0xFF) as% u8);
+    }
+}
+
+fn fixed(out: &mut vec.Vec<u8>, v: f64) {
+    be(out, (math.round(v * 65536.0) as| i32) as% u32, 4);
+}
+
+fn typed(kind: &str) -> vec.Vec<u8> {
+    let mut t = vec.Vec::<u8>.new();
+    num.push_str(&mut t, kind);
+    be(&mut t, 0, 4);
+    return t;
+}
+
+// One English text.
+fn text_tag(s: &str) -> vec.Vec<u8> {
+    let mut t = typed("mluc");
+    be(&mut t, 1, 4);
+    be(&mut t, 12, 4);
+    num.push_str(&mut t, "enUS");
+    be(&mut t, (s.len() as% u32) * 2, 4);
+    be(&mut t, 28, 4);
+    for b in mem.str_bytes(s) {
+        be(&mut t, *b as u32, 2);
+    }
+    return t;
+}
+
+fn numbers_tag(kind: &str, v: &[f64]) -> vec.Vec<u8> {
+    let mut t = typed(kind);
+    for x in v {
+        fixed(&mut t, *x);
+    }
+    return t;
+}
+
+// An ICC version 4 display profile for the color space of IEC 61966-2-1: its primaries adapted to D50 with the Bradford matrix, and
+// its curve as a formula.
+pub fn srgb_profile() -> vec.Vec<u8> {
+    let mut curve = typed("para");
+    be(&mut curve, 3, 2);
+    be(&mut curve, 0, 2);
+    for v in &[2.4f64, 1.0f64 / 1.055, 0.055f64 / 1.055, 1.0f64 / 12.92, 0.04045f64] {
+        fixed(&mut curve, *v);
+    }
+    let blocks = [
+        text_tag("sRGB"),
+        text_tag("No copyright"),
+        numbers_tag("XYZ ", &[0.9642f64, 1.0f64, 0.8249f64]),
+        numbers_tag("sf32", &[1.04788f64, 0.02292f64, -0.05022f64, 0.02959f64, 0.99048f64, -0.01708f64, -0.00925f64, 0.01508f64, 0.75168f64]),
+        numbers_tag("XYZ ", &[0.43607f64, 0.22249f64, 0.01392f64]),
+        numbers_tag("XYZ ", &[0.38515f64, 0.71687f64, 0.09708f64]),
+        numbers_tag("XYZ ", &[0.14307f64, 0.06061f64, 0.71410f64]),
+        curve,
+    ];
+    // The three curves are one block.
+    let tags: [(&str, usize); 10] = [
+        ("desc", 0), ("cprt", 1), ("wtpt", 2), ("chad", 3), ("rXYZ", 4), ("gXYZ", 5), ("bXYZ", 6), ("rTRC", 7), ("gTRC", 7), ("bTRC", 7),
+    ];
+    let first = 128 + 4 + 12 * tags.len();
+    let mut data = vec.Vec::<u8>.new();
+    let mut at = vec.Vec::<usize>.new();
+    for b in &blocks {
+        at.push(first + data.len());
+        data.extend_from_slice(b.as_slice());
+        while (data.len() & 3) != 0 {
+            data.push(0);
+        }
+    }
+    let mut out = vec.Vec::<u8>.new();
+    be(&mut out, (first + data.len()) as% u32, 4);
+    be(&mut out, 0, 4);
+    be(&mut out, 0x0420_0000, 4);
+    num.push_str(&mut out, "mntrRGB XYZ ");
+    // A fixed date, so that equal documents give equal files.
+    for v in &[2022u32, 1, 1, 0, 0, 0] {
+        be(&mut out, *v, 2);
+    }
+    num.push_str(&mut out, "acsp");
+    while out.len() < 68 {
+        out.push(0);
+    }
+    for v in &[0.9642f64, 1.0f64, 0.8249f64] {
+        fixed(&mut out, *v);
+    }
+    while out.len() < 128 {
+        out.push(0);
+    }
+    be(&mut out, tags.len() as% u32, 4);
+    for t in &tags {
+        let (name, i) = *t;
+        num.push_str(&mut out, name);
+        be(&mut out, at[i] as% u32, 4);
+        be(&mut out, blocks[i].len() as% u32, 4);
+    }
+    out.extend_from_slice(data.as_slice());
+    return out;
+}

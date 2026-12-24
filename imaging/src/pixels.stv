@@ -1,0 +1,547 @@
+// Work on every pixel of an image: other sizes, blur, shadows, other orders and kinds of alpha. The results are those of the C#
+// code that this replaces (`tests/Imaging/Managed`), so the order of the floating point operations matters.
+
+import image;
+import std.math;
+import std.mem;
+import std.vec;
+
+pub const NEAREST: u32 = 0;
+pub const LINEAR: u32 = 1;
+pub const CUBIC: u32 = 2;
+
+fn floats(n: usize) -> Result<vec.Vec<f32>, image.Fail> {
+    match vec.Vec::<f32>.try_zeroed(n) {
+        Result.Ok(v) => {
+            return Result.Ok(v);
+        }
+        Result.Err(_) => {
+            return Result.Err(image.Fail.Memory);
+        }
+    }
+}
+
+fn doubles(n: usize) -> Result<vec.Vec<f64>, image.Fail> {
+    match vec.Vec::<f64>.try_zeroed(n) {
+        Result.Ok(v) => {
+            return Result.Ok(v);
+        }
+        Result.Err(_) => {
+            return Result.Err(image.Fail.Memory);
+        }
+    }
+}
+
+fn to_byte(v: f32) -> u8 {
+    return v as| u8;
+}
+
+// 0 to 255, as a float.
+fn limit(v: f32) -> f32 {
+    return if v < 255.0 then (if v > 0.0 then v else 0.0) else 255.0;
+}
+
+// ---- Size ----
+
+// The filter of Mitchell and Netravali without blur, or a triangle.
+fn weight(distance: f64, cubic: bool) -> f64 {
+    let x = distance.abs();
+    if !cubic {
+        return if x < 1.0 then 1.0 - x else 0.0;
+    }
+    if x < 1.0 {
+        return (7.0 * x * x * x - 12.0 * x * x + 16.0 / 3.0) / 6.0;
+    }
+    if x < 2.0 {
+        return (-7.0 / 3.0 * x * x * x + 12.0 * x * x - 20.0 * x + 32.0 / 3.0) / 6.0;
+    }
+    return 0.0;
+}
+
+// How much each old line counts for each new one along one side.
+struct Shares {
+    // For new line `begin` + i: at[i]..at[i + 1] in the two lists below.
+    at: vec.Vec<u32>,
+    line: vec.Vec<u32>,
+    share: vec.Vec<f64>,
+}
+
+fn shares(old: usize, new: usize, begin: usize, end: usize, cubic: bool) -> Result<Shares, image.Fail> {
+    let ratio = (old as~ f64) / (new as~ f64);
+    let stretch = if ratio > 1.0 then ratio else 1.0;
+    let reach = (if cubic then 2.0 else 1.0) * stretch;
+    // At most 2 * reach + 1 for each.
+    let most = (end - begin) * ((2.0 * reach) as| usize + 2);
+    let mut s = Shares.{
+        at: image.zeroed_words(end - begin + 1)?,
+        line: image.zeroed_words(most)?,
+        share: doubles(most)?,
+    };
+    let mut n: usize = 0;
+    for i in 0..end - begin {
+        let center = (((begin + i) as~ f64) + 0.5) * ratio - 0.5;
+        let first = (center - reach).ceil() as| i64;
+        let last = (center + reach).floor() as| i64;
+        let start = n;
+        let mut sum: f64 = 0.0;
+        for j in first..last + 1 {
+            let w = weight(((j as~ f64) - center) / stretch, cubic);
+            s.line[n] = j.max(0).min(old as% i64 - 1) as% u32;
+            s.share[n] = w;
+            sum += w;
+            n += 1;
+        }
+        for k in start..n {
+            s.share[k] = s.share[k] / sum;
+        }
+        s.at[i + 1] = n as% u32;
+    }
+    return Result.Ok(s);
+}
+
+// Colors times alpha: those of transparent pixels must not count.
+fn multiplied_row(rgba: &[u8], out: &mut [f32]) {
+    let mut i: usize = 0;
+    while i + 4 <= rgba.len() {
+        let alpha = rgba[i + 3] as f32;
+        out[i] = (rgba[i] as f32) * alpha / 255.0;
+        out[i + 1] = (rgba[i + 1] as f32) * alpha / 255.0;
+        out[i + 2] = (rgba[i + 2] as f32) * alpha / 255.0;
+        out[i + 3] = alpha;
+        i += 4;
+    }
+}
+
+// How many old rows a new image needs, from which row on; `rgba` has those only.
+pub struct Rows {
+    pub first: usize,
+    pub all: usize,
+}
+
+impl Copy for Rows {}
+
+// Rows `begin` to `end` of an image in another size.
+pub fn resize(rgba: &[u8], width: usize, old: Rows, new_width: usize, new_height: usize, begin: usize, end: usize, filter: u32, out: &mut [u8])
+    -> Result<(), image.Fail> {
+    let height = old.all;
+    if filter == NEAREST {
+        let mut at: usize = 0;
+        for y in begin..end {
+            let row = ((((y as~ f64) + 0.5) * (height as~ f64) / (new_height as~ f64)) as| usize) - old.first;
+            for x in 0..new_width {
+                let old = (row * width + ((((x as~ f64) + 0.5) * (width as~ f64) / (new_width as~ f64)) as| usize)) * 4;
+                out[at..at + 4].copy_from(&rgba[old..old + 4]);
+                at += 4;
+            }
+        }
+        return Result.Ok(());
+    }
+    let across = shares(width, new_width, 0, new_width, filter == CUBIC)?;
+    let down = shares(height, new_height, begin, end, filter == CUBIC)?;
+    // The old rows in the new width.
+    let line = new_width * 4;
+    let count = rgba.len() / 4 / width;
+    let mut rows = floats(count * line)?;
+    let mut source = floats(width * 4)?;
+    for y in 0..count {
+        multiplied_row(&rgba[y * width * 4..(y + 1) * width * 4], source.as_mut_slice());
+        let target = &mut rows[y * line..(y + 1) * line];
+        for x in 0..new_width {
+            let mut rg = f64x2.splat(0.0);
+            let mut ba = rg;
+            for k in (across.at[x] as usize)..(across.at[x + 1] as usize) {
+                let v = f32x4.load(source.as_slice(), (across.line[k] as usize) * 4);
+                let w = f64x2.splat(across.share[k]);
+                rg = rg + w * v.widen_lo();
+                ba = ba + w * v.widen_hi();
+            }
+            let to = x * 4;
+            target[to] = rg.extract::<0>() as~ f32;
+            target[to + 1] = rg.extract::<1>() as~ f32;
+            target[to + 2] = ba.extract::<0>() as~ f32;
+            target[to + 3] = ba.extract::<1>() as~ f32;
+        }
+    }
+    let mut sum = doubles(line)?;
+    for y in 0..end - begin {
+        sum.as_mut_slice().fill(0.0);
+        for k in (down.at[y] as usize)..(down.at[y + 1] as usize) {
+            let row = (down.line[k] as usize) - old.first;
+            add_row(sum.as_mut_slice(), &rows[row * line..(row + 1) * line], down.share[k]);
+        }
+        let target = &mut out[y * line..(y + 1) * line];
+        for x in 0..new_width {
+            let at = x * 4;
+            let alpha = limit(sum[at + 3] as~ f32);
+            for c in at..at + 3 {
+                target[c] = if alpha > 0.0 then to_byte(limit((sum[c] as~ f32) * 255.0 / alpha) + 0.5) else 0;
+            }
+            target[at + 3] = to_byte(alpha + 0.5);
+        }
+    }
+    return Result.Ok(());
+}
+
+// `row` has a multiple of 4 numbers.
+fn add_row(sum: &mut [f64], row: &[f32], share: f64) {
+    let w = f64x2.splat(share);
+    let mut i: usize = 0;
+    while i + 4 <= row.len() {
+        let v = f32x4.load(row, i);
+        (f64x2.load(sum, i) + w * v.widen_lo()).store(sum, i);
+        (f64x2.load(sum, i + 2) + w * v.widen_hi()).store(sum, i + 2);
+        i += 4;
+    }
+}
+
+// ---- Blur ----
+
+const LARGEST_EXACT: f64 = 6.0;
+const NO_BLUR: f64 = 0.03;
+// So many lines at a time.
+const LANES: usize = 4;
+
+// A Gaussian filter: with its own weights when it is small, else as three averages one after the other, whose effort does not
+// depend on sigma. Outside of the line everything is 0.
+struct Filter {
+    weights: vec.Vec<f64>,
+    reach: usize,
+    edge: f64,
+    divisor: f64,
+}
+
+fn filter(sigma: f64) -> Filter {
+    let mut f = Filter.{ weights: vec.Vec::<f64>.new(), reach: 0, edge: 0.0, divisor: 1.0 };
+    if sigma <= LARGEST_EXACT {
+        f.reach = (3.0 * sigma).ceil() as| usize;
+        let mut sum: f64 = 0.0;
+        for i in 0..=f.reach {
+            let x = i as~ f64;
+            let w = math.exp(-x * x / (2.0 * sigma * sigma));
+            f.weights.push(w);
+            sum += if i == 0 then w else 2.0 * w;
+        }
+        for i in 0..=f.reach {
+            f.weights[i] = f.weights[i] / sum;
+        }
+        return f;
+    }
+    // An average over 2 reach + 1 lines and a part of the next one on each side, with a third of the variance.
+    let variance = sigma * sigma / 3.0;
+    f.reach = (((12.0 * variance + 1.0).sqrt() - 1.0) / 2.0) as| usize;
+    let r = f.reach as~ f64;
+    let count = 2.0 * r + 1.0;
+    let inner = r * (r + 1.0) * count / 3.0;
+    let outer = 2.0 * (r + 1.0) * (r + 1.0);
+    f.edge = (count * variance - inner) / (outer - 2.0 * variance);
+    f.divisor = count + 2.0 * f.edge;
+    return f;
+}
+
+struct Pair {
+    lo: f64x2,
+    hi: f64x2,
+}
+
+impl Copy for Pair {}
+
+fn load(line: &[f32], i: usize) -> Pair {
+    let v = f32x4.load(line, i * LANES);
+    return Pair.{ lo: v.widen_lo(), hi: v.widen_hi() };
+}
+
+fn store(line: &mut [f32], i: usize, lo: f64x2, hi: f64x2) {
+    line[i * LANES] = lo.extract::<0>() as~ f32;
+    line[i * LANES + 1] = lo.extract::<1>() as~ f32;
+    line[i * LANES + 2] = hi.extract::<0>() as~ f32;
+    line[i * LANES + 3] = hi.extract::<1>() as~ f32;
+}
+
+impl Filter {
+    // `line` holds LANES lines side by side, each `n` long. The result is in `line` again.
+    fn apply(&self, line: &mut vec.Vec<f32>, spare: &mut vec.Vec<f32>, n: usize) {
+        if !self.weights.is_empty() {
+            self.weigh(line.as_slice(), spare.as_mut_slice(), n);
+            mem.swap(line, spare);
+            return;
+        }
+        for _pass in 0..3usize {
+            self.average(line.as_slice(), spare.as_mut_slice(), n);
+            mem.swap(line, spare);
+        }
+    }
+
+    fn weigh(&self, old: &[f32], new: &mut [f32], n: usize) {
+        for i in 0..n {
+            let w0 = f64x2.splat(self.weights[0]);
+            let v = load(old, i);
+            let mut lo = v.lo * w0;
+            let mut hi = v.hi * w0;
+            for j in 1..=self.reach {
+                let before = i >= j;
+                let after = i + j < n;
+                if !before && !after {
+                    break;
+                }
+                let w = f64x2.splat(self.weights[j]);
+                if before {
+                    let v = load(old, i - j);
+                    lo = lo + v.lo * w;
+                    hi = hi + v.hi * w;
+                }
+                if after {
+                    let v = load(old, i + j);
+                    lo = lo + v.lo * w;
+                    hi = hi + v.hi * w;
+                }
+            }
+            store(new, i, lo, hi);
+        }
+    }
+
+    fn average(&self, old: &[f32], new: &mut [f32], n: usize) {
+        let zero = f64x2.splat(0.0);
+        let edge = f64x2.splat(self.edge);
+        let divisor = f64x2.splat(self.divisor);
+        let mut lo = zero;
+        let mut hi = zero;
+        for i in 0..self.reach.min(n) {
+            let v = load(old, i);
+            lo = lo + v.lo;
+            hi = hi + v.hi;
+        }
+        for i in 0..n {
+            if i + self.reach < n {
+                let v = load(old, i + self.reach);
+                lo = lo + v.lo;
+                hi = hi + v.hi;
+            }
+            let mut side_lo = zero;
+            let mut side_hi = zero;
+            if i > self.reach {
+                let v = load(old, i - self.reach - 1);
+                side_lo = side_lo + v.lo;
+                side_hi = side_hi + v.hi;
+            }
+            if i + self.reach + 1 < n {
+                let v = load(old, i + self.reach + 1);
+                side_lo = side_lo + v.lo;
+                side_hi = side_hi + v.hi;
+            }
+            store(new, i, (lo + edge * side_lo) / divisor, (hi + edge * side_hi) / divisor);
+            if i >= self.reach {
+                let v = load(old, i - self.reach);
+                lo = lo - v.lo;
+                hi = hi - v.hi;
+            }
+        }
+    }
+}
+
+// Filters `count` lines of `n` numbers. A number and the next of its line are `step` apart, a line and the next one `gap`.
+fn blur_lines(values: &mut [f32], sigma: f64, count: usize, gap: usize, n: usize, step: usize) -> Result<(), image.Fail> {
+    if !(sigma > NO_BLUR) {
+        return Result.Ok(());
+    }
+    // Far beyond any image, so that lengths stay in range.
+    let f = filter(if sigma < 1e9 then sigma else 1e9);
+    let mut line = floats(n * LANES)?;
+    let mut spare = floats(n * LANES)?;
+    let mut first: usize = 0;
+    while first < count {
+        // Lanes without a line keep what is in them; nobody reads it.
+        let lanes = (count - first).min(LANES);
+        for i in 0..n {
+            for l in 0..lanes {
+                line[i * LANES + l] = values[(first + l) * gap + i * step];
+            }
+        }
+        f.apply(&mut line, &mut spare, n);
+        for i in 0..n {
+            for l in 0..lanes {
+                values[(first + l) * gap + i * step] = line[i * LANES + l];
+            }
+        }
+        first += LANES;
+    }
+    return Result.Ok(());
+}
+
+fn blur_plane(values: &mut [f32], width: usize, height: usize, sigma_x: f64, sigma_y: f64) -> Result<(), image.Fail> {
+    blur_lines(values, sigma_x, height, width, width, 1)?;
+    return blur_lines(values, sigma_y, width, 1, height, width);
+}
+
+// A blurred image, all four channels.
+pub fn blur(rgba: &mut [u8], width: usize, height: usize, sigma_x: f64, sigma_y: f64) -> Result<(), image.Fail> {
+    let n = width * height;
+    let mut alpha = floats(n)?;
+    let mut part = floats(n)?;
+    for i in 0..n {
+        alpha[i] = rgba[i * 4 + 3] as f32;
+    }
+    blur_plane(alpha.as_mut_slice(), width, height, sigma_x, sigma_y)?;
+    for c in 0..3usize {
+        for i in 0..n {
+            part[i] = (rgba[i * 4 + c] as f32) * ((rgba[i * 4 + 3] as f32) / 255.0);
+        }
+        blur_plane(part.as_mut_slice(), width, height, sigma_x, sigma_y)?;
+        for i in 0..n {
+            let a = alpha[i];
+            rgba[i * 4 + c] = if to_byte(limit(a + 0.5)) == 0 then 0 else to_byte(limit(part[i] * 255.0 / a + 0.5));
+        }
+    }
+    for i in 0..n {
+        rgba[i * 4 + 3] = to_byte(limit(alpha[i] + 0.5));
+    }
+    fill_transparent(rgba, width, height);
+    return Result.Ok(());
+}
+
+pub const STYLE_SOLID: u32 = 1;
+pub const STYLE_OUTER: u32 = 2;
+pub const STYLE_INNER: u32 = 3;
+
+// The blurred alpha of an image in one color. Transparent pixels have the color too.
+pub fn shadow(rgba: &mut [u8], width: usize, height: usize, sigma_x: f64, sigma_y: f64, style: u32, color: u32) -> Result<(), image.Fail> {
+    let n = width * height;
+    let mut mask = floats(n)?;
+    for i in 0..n {
+        mask[i] = rgba[i * 4 + 3] as f32;
+    }
+    blur_plane(mask.as_mut_slice(), width, height, sigma_x, sigma_y)?;
+    for i in 0..n {
+        let inside = rgba[i * 4 + 3] as u32;
+        let m = to_byte(limit(mask[i] + 0.5)) as u32;
+        let shown = if style == STYLE_SOLID then m + inside - image.mul255(m, inside)
+            else if style == STYLE_OUTER then image.mul255(m, 255 - inside)
+            else if style == STYLE_INNER then image.mul255(m, inside)
+            else m;
+        rgba[i * 4] = color as% u8;
+        rgba[i * 4 + 1] = (color >> 8) as% u8;
+        rgba[i * 4 + 2] = (color >> 16) as% u8;
+        rgba[i * 4 + 3] = shown as% u8;
+    }
+    return Result.Ok(());
+}
+
+// Gives transparent pixels the color of their neighbors. Premultiplied pixels have lost it, and a viewer that enlarges the
+// image would show a dark line around everything.
+pub fn fill_transparent(rgba: &mut [u8], width: usize, height: usize) {
+    for y in 0..height {
+        for x in 0..width {
+            let at = (y * width + x) * 4;
+            if rgba[at + 3] != 0 {
+                continue;
+            }
+            let mut sum: [u32; 3] = [0; 3];
+            let mut count: u32 = 0;
+            for v in (y -| 1)..(y + 2).min(height) {
+                for u in (x -| 1)..(x + 2).min(width) {
+                    let near = (v * width + u) * 4;
+                    if rgba[near + 3] != 0 {
+                        for c in 0..3usize {
+                            sum[c] += rgba[near + c] as u32;
+                        }
+                        count += 1;
+                    }
+                }
+            }
+            if count != 0 {
+                for c in 0..3usize {
+                    rgba[at + c] = (sum[c] / count) as% u8;
+                }
+            }
+        }
+    }
+}
+
+// ---- Kinds of pixels ----
+
+pub const BGRA: u32 = 1;
+// The colors are multiplied with alpha.
+pub const MULTIPLIED: u32 = 2;
+// The fourth byte says nothing; reading gives 255.
+pub const OPAQUE: u32 = 4;
+
+// Changes the kind of every pixel. OPAQUE as the target means MULTIPLIED, with alpha left in the fourth byte.
+pub fn convert(pixels: &mut [u8], kind: u32, wanted: u32) {
+    let swap = ((kind ^ wanted) & BGRA) != 0;
+    let multiplied = (wanted & (MULTIPLIED | OPAQUE)) != 0;
+    let divide = (kind & MULTIPLIED) != 0 && !multiplied;
+    let multiply = (kind & MULTIPLIED) == 0 && multiplied;
+    let opaque = (kind & OPAQUE) != 0;
+    // For the rounding of Skia: 255 / alpha with 24 bits after the point.
+    let mut scale: [u32; 256] = [0; 256];
+    for a in 1..256u32 {
+        scale[a as usize] = ((255u32 << 24) + a / 2) / a;
+    }
+    let mut i: usize = 0;
+    while i + 4 <= pixels.len() {
+        let mut c: [u32; 3] = [pixels[i] as u32, pixels[i + 1] as u32, pixels[i + 2] as u32];
+        let a = if opaque then 255u32 else pixels[i + 3] as u32;
+        if a != 255 {
+            for k in 0..3usize {
+                if divide {
+                    c[k] = (((scale[a as usize] as u64) * (c[k] as u64) + (1u64 << 23)) >> 24).min(255) as% u32;
+                }
+                if multiply {
+                    c[k] = image.mul255(c[k], a);
+                }
+            }
+        }
+        pixels[i] = (if swap then c[2] else c[0]) as% u8;
+        pixels[i + 1] = c[1] as% u8;
+        pixels[i + 2] = (if swap then c[0] else c[2]) as% u8;
+        pixels[i + 3] = a as% u8;
+        i += 4;
+    }
+}
+
+// Mixes one pixel into all others, as much as the alpha of `mask` says; without a mask it replaces them.
+pub fn cover(pixels: &mut [u8], pixel: u32, mask: Option<&[u8]>) {
+    let bytes: [u32; 4] = [pixel & 255, (pixel >> 8) & 255, (pixel >> 16) & 255, pixel >> 24];
+    let mut i: usize = 0;
+    while i + 4 <= pixels.len() {
+        let share = match mask {
+            Option.Some(m) => m[i + 3] as u32,
+            Option.None => 255,
+        };
+        for k in 0..4usize {
+            pixels[i + k] = (image.mul255(bytes[k], share) + image.mul255(pixels[i + k] as u32, 255 - share)) as% u8;
+        }
+        i += 4;
+    }
+}
+
+// Puts both images on a background and leaves of `after` only what is not the same in `before`; the rest becomes transparent.
+pub fn keep_changes(before: &[u8], after: &mut [u8], background: u32) {
+    let back: [u32; 3] = [background & 255, (background >> 8) & 255, (background >> 16) & 255];
+    let mut i: usize = 0;
+    while i + 4 <= after.len() {
+        let old = before[i + 3] as u32;
+        let new = after[i + 3] as u32;
+        let mut same = true;
+        for c in 0..3usize {
+            let was = ((before[i + c] as u32) * old + back[c] * (255 - old) + 127) / 255;
+            let now = ((after[i + c] as u32) * new + back[c] * (255 - new) + 127) / 255;
+            same = same && was == now;
+            after[i + c] = now as% u8;
+        }
+        after[i + 3] = if same then 0 else 255;
+        i += 4;
+    }
+}
+
+// Black, as opaque as the pixel was light on a black background.
+pub fn light_to_alpha(pixels: &mut [u8]) {
+    let mut i: usize = 0;
+    while i + 4 <= pixels.len() {
+        let light = ((pixels[i] as u32) * 30 + (pixels[i + 1] as u32) * 59 + (pixels[i + 2] as u32) * 11) * (pixels[i + 3] as u32);
+        pixels[i] = 0;
+        pixels[i + 1] = 0;
+        pixels[i + 2] = 0;
+        pixels[i + 3] = ((light + 12750) / 25500) as% u8;
+        i += 4;
+    }
+}

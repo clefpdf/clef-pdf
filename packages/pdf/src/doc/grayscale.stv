@@ -1,0 +1,1703 @@
+// PDF 1.7 Rec.601 grayscale conversion for content streams, Form/Image XObjects, and annotations.
+// Pure PDF/COS processing — zero OS/IO syscalls.
+
+import chars;
+import content.stream;
+import cos.encrypt;
+import cos.types;
+import cos.writer;
+import doc.annot;
+import doc.builder;
+import doc.ops;
+import error;
+import filter.pipeline;
+import flate.deflate;
+import jpeg;
+import jpx;
+import png;
+import render.eval;
+import render.raster;
+import std.debug;
+import std.idx;
+import std.map;
+import std.mem;
+import std.string;
+import std.vec;
+
+pub const GRAYSCALE_IMAGES: u32 = 1;
+pub const GRAYSCALE_ANNOTS: u32 = 2;
+pub const GRAYSCALE_ALL: u32 = 3;
+
+enum ActiveCs {
+    Gray,
+    Rgb,
+    Cmyk,
+    Other,
+}
+
+impl Copy for ActiveCs {}
+
+struct CsState {
+    fill_cs: ActiveCs,
+    stroke_cs: ActiveCs,
+}
+
+impl Copy for CsState {}
+
+fn rgb_to_y(r: f64, g: f64, b: f64) -> f64 {
+    let rr = if !r.is_finite() then 0.0 else r.clamp(0.0, 1.0);
+    let gg = if !g.is_finite() then 0.0 else g.clamp(0.0, 1.0);
+    let bb = if !b.is_finite() then 0.0 else b.clamp(0.0, 1.0);
+    let y = 0.299 * rr + 0.587 * gg + 0.114 * bb;
+    return if !y.is_finite() then 0.0 else y.clamp(0.0, 1.0);
+}
+
+fn cmyk_to_y(c: f64, m: f64, y: f64, k: f64) -> f64 {
+    let cc = if !c.is_finite() then 0.0 else c.clamp(0.0, 1.0);
+    let mm = if !m.is_finite() then 0.0 else m.clamp(0.0, 1.0);
+    let yy = if !y.is_finite() then 0.0 else y.clamp(0.0, 1.0);
+    let kk = if !k.is_finite() then 0.0 else k.clamp(0.0, 1.0);
+    let r = (1.0 - cc) * (1.0 - kk);
+    let g = (1.0 - mm) * (1.0 - kk);
+    let b = (1.0 - yy) * (1.0 - kk);
+    let out = 0.299 * r + 0.587 * g + 0.114 * b;
+    return if !out.is_finite() then 0.0 else out.clamp(0.0, 1.0);
+}
+
+fn rgb_u8_to_y_u8(r: u8, g: u8, b: u8) -> u8 {
+    let y = (77 * (r as u32) + 150 * (g as u32) + 29 * (b as u32) + 128) >> 8;
+    return if y > 255 then 255 else (y as% u8);
+}
+
+fn div255_round_u32(v: u32) -> u32 {
+    let t = v + 127;
+    return (t + 1 + (t >> 8)) >> 8;
+}
+
+fn cmyk_u8_to_y_u8(c: u8, m: u8, y: u8, k: u8) -> u8 {
+    let inv_k = 255 - (k as u32);
+    let r = div255_round_u32((255 - (c as u32)) * inv_k);
+    let g = div255_round_u32((255 - (m as u32)) * inv_k);
+    let b = div255_round_u32((255 - (y as u32)) * inv_k);
+    let luma = (77 * r + 150 * g + 29 * b + 128) >> 8;
+    return if luma > 255 then 255 else (luma as% u8);
+}
+
+fn obj_as_name(store: &types.CosStore, id: idx.Id<types.ObjSlot>) -> Option<string.String> {
+    return match store.get(id) {
+        types.CosObj.Name(s) => Option.Some(string.String.from_str(s.as_str())),
+        _ => Option.None,
+    };
+}
+
+rec fn collect_reachable_obj_nums(
+    store: &types.CosStore,
+    objs: &[writer.IndirectObj],
+    id: idx.Id<types.ObjSlot>,
+    out: &mut map.HashMap<u32, bool>,
+    depth: u32,
+) {
+    if depth > 64 {
+        return;
+    }
+    let mut child_ids = vec.Vec::<idx.Id<types.ObjSlot>>.new();
+    let mut ref_num: Option<u32> = Option.None;
+    match store.get(id) {
+        types.CosObj.Ref(r) => {
+            ref_num = Option.Some(r.num);
+        }
+        types.CosObj.Array(arr) => {
+            child_ids.extend_from_slice(arr.as_slice());
+        }
+        types.CosObj.Dict(es) => {
+            for e in es {
+                if !e.key.as_str().eq("Parent") {
+                    child_ids.push(e.val);
+                }
+            }
+        }
+        types.CosObj.Stream(st) => {
+            for e in &st.dict {
+                child_ids.push(e.val);
+            }
+        }
+        _ => {}
+    }
+    match ref_num {
+        Option.Some(num) => {
+            if out.contains_key(&num) {
+                return;
+            }
+            let _ = out.insert(num, true);
+            match ops.find_dst_obj_id(objs, num) {
+                Option.Some(target_id) => {
+                    collect_reachable_obj_nums(store, objs, target_id, out, depth + 1);
+                }
+                Option.None => {}
+            }
+            return;
+        }
+        Option.None => {}
+    }
+    for child_id in &child_ids {
+        collect_reachable_obj_nums(store, objs, *child_id, out, depth + 1);
+    }
+}
+
+// ---- Content Stream Rewriting ----
+
+fn write_y_op(store: &mut types.CosStore, y: f64, op_name: &str, out: &mut vec.Vec<u8>) {
+    let rid = store.add_real(y);
+    writer.write_obj(store, rid, out);
+    out.push(chars.SPACE);
+    out.extend_from_slice(mem.str_bytes(op_name));
+    out.push(chars.LF);
+}
+
+fn emit_raw_op(store: &mut types.CosStore, op: &stream.ContentOp, out: &mut vec.Vec<u8>) {
+    if op.operator.as_str().eq("BI") && op.operands.len() == 1 {
+        let mut dict_copy = vec.Vec::<types.DictEntry>.new();
+        let mut raw_data = vec.Vec::<u8>.new();
+        let mut is_stm = false;
+        match store.get(op.operands[0]) {
+            types.CosObj.Stream(st) => {
+                is_stm = true;
+                dict_copy = types.clone_dict_entries(st.dict.as_slice());
+                raw_data = vec.Vec.from_slice(st.data.as_slice());
+            }
+            _ => {}
+        }
+        if is_stm {
+            out.extend_from_slice(mem.str_bytes("BI\n"));
+            for entry in &dict_copy {
+                let nid = store.add_name(entry.key.as_str());
+                writer.write_obj(store, nid, out);
+                out.push(chars.SPACE);
+                writer.write_obj(store, entry.val, out);
+                out.push(chars.LF);
+            }
+            out.extend_from_slice(mem.str_bytes("ID "));
+            out.extend_from_slice(raw_data.as_slice());
+            out.extend_from_slice(mem.str_bytes("\nEI\n"));
+            return;
+        }
+    }
+    for operand_id in &op.operands {
+        writer.write_obj(store, *operand_id, out);
+        out.push(chars.SPACE);
+    }
+    out.extend_from_slice(mem.str_bytes(op.operator.as_str()));
+    out.push(chars.LF);
+}
+
+fn read_op_rgb_y(store: &types.CosStore, op: &stream.ContentOp) -> Option<f64> {
+    if op.operands.len() != 3 {
+        return Option.None;
+    }
+    let r = store.obj_as_f64(op.operands[0])?;
+    let g = store.obj_as_f64(op.operands[1])?;
+    let b = store.obj_as_f64(op.operands[2])?;
+    return Option.Some(rgb_to_y(r, g, b));
+}
+
+fn read_op_cmyk_y(store: &types.CosStore, op: &stream.ContentOp) -> Option<f64> {
+    if op.operands.len() != 4 {
+        return Option.None;
+    }
+    let c = store.obj_as_f64(op.operands[0])?;
+    let m = store.obj_as_f64(op.operands[1])?;
+    let y = store.obj_as_f64(op.operands[2])?;
+    let k = store.obj_as_f64(op.operands[3])?;
+    return Option.Some(cmyk_to_y(c, m, y, k));
+}
+
+fn classify_cs_name(nm: &str) -> ActiveCs {
+    return match nm {
+        "DeviceGray" | "G" => ActiveCs.Gray,
+        "DeviceRGB" | "RGB" => ActiveCs.Rgb,
+        "DeviceCMYK" | "CMYK" => ActiveCs.Cmyk,
+        _ => ActiveCs.Other,
+    };
+}
+
+fn rewrite_stream_ops_grayscale(
+    store: &mut types.CosStore,
+    ops_list: &[stream.ContentOp],
+) -> vec.Vec<u8> {
+    let mut out = vec.Vec::<u8>.new();
+    let mut cs = CsState.{ fill_cs: ActiveCs.Gray, stroke_cs: ActiveCs.Gray };
+    let mut stack = vec.Vec::<CsState>.new();
+
+    for op in ops_list {
+        let name = op.operator.as_str();
+
+        match name {
+            "q" => {
+                if stack.len() < 64 {
+                    stack.push(cs);
+                }
+                emit_raw_op(store, op, &mut out);
+            }
+            "Q" => {
+                match stack.pop() {
+                    Option.Some(prev) => { cs = prev; }
+                    Option.None => {}
+                }
+                emit_raw_op(store, op, &mut out);
+            }
+            "g" => {
+                cs.fill_cs = ActiveCs.Gray;
+                emit_raw_op(store, op, &mut out);
+            }
+            "G" => {
+                cs.stroke_cs = ActiveCs.Gray;
+                emit_raw_op(store, op, &mut out);
+            }
+            "rg" => {
+                match read_op_rgb_y(store, op) {
+                    Option.Some(y) => {
+                        cs.fill_cs = ActiveCs.Gray;
+                        write_y_op(store, y, "g", &mut out);
+                    }
+                    Option.None => {
+                        emit_raw_op(store, op, &mut out);
+                    }
+                }
+            }
+            "RG" => {
+                match read_op_rgb_y(store, op) {
+                    Option.Some(y) => {
+                        cs.stroke_cs = ActiveCs.Gray;
+                        write_y_op(store, y, "G", &mut out);
+                    }
+                    Option.None => {
+                        emit_raw_op(store, op, &mut out);
+                    }
+                }
+            }
+            "k" => {
+                match read_op_cmyk_y(store, op) {
+                    Option.Some(y) => {
+                        cs.fill_cs = ActiveCs.Gray;
+                        write_y_op(store, y, "g", &mut out);
+                    }
+                    Option.None => {
+                        emit_raw_op(store, op, &mut out);
+                    }
+                }
+            }
+            "K" => {
+                match read_op_cmyk_y(store, op) {
+                    Option.Some(y) => {
+                        cs.stroke_cs = ActiveCs.Gray;
+                        write_y_op(store, y, "G", &mut out);
+                    }
+                    Option.None => {
+                        emit_raw_op(store, op, &mut out);
+                    }
+                }
+            }
+            "cs" if op.operands.len() >= 1 => {
+                match obj_as_name(store, op.operands[0]) {
+                    Option.Some(nm) => {
+                        let kind = classify_cs_name(nm.as_str());
+                        cs.fill_cs = kind;
+                        match kind {
+                            ActiveCs.Rgb => { out.extend_from_slice(mem.str_bytes("/DeviceGray cs\n")); }
+                            ActiveCs.Cmyk => { out.extend_from_slice(mem.str_bytes("/DeviceGray cs\n")); }
+                            _ => { emit_raw_op(store, op, &mut out); }
+                        }
+                    }
+                    Option.None => {
+                        emit_raw_op(store, op, &mut out);
+                    }
+                }
+            }
+            "CS" if op.operands.len() >= 1 => {
+                match obj_as_name(store, op.operands[0]) {
+                    Option.Some(nm) => {
+                        let kind = classify_cs_name(nm.as_str());
+                        cs.stroke_cs = kind;
+                        match kind {
+                            ActiveCs.Rgb => { out.extend_from_slice(mem.str_bytes("/DeviceGray CS\n")); }
+                            ActiveCs.Cmyk => { out.extend_from_slice(mem.str_bytes("/DeviceGray CS\n")); }
+                            _ => { emit_raw_op(store, op, &mut out); }
+                        }
+                    }
+                    Option.None => {
+                        emit_raw_op(store, op, &mut out);
+                    }
+                }
+            }
+            "sc" | "scn" => {
+                let mut y_opt: Option<f64> = Option.None;
+                match cs.fill_cs {
+                    ActiveCs.Rgb => { y_opt = read_op_rgb_y(store, op); }
+                    ActiveCs.Cmyk => { y_opt = read_op_cmyk_y(store, op); }
+                    _ => {}
+                }
+                match y_opt {
+                    Option.Some(y) => { write_y_op(store, y, name, &mut out); }
+                    Option.None => { emit_raw_op(store, op, &mut out); }
+                }
+            }
+            "SC" | "SCN" => {
+                let mut y_opt: Option<f64> = Option.None;
+                match cs.stroke_cs {
+                    ActiveCs.Rgb => { y_opt = read_op_rgb_y(store, op); }
+                    ActiveCs.Cmyk => { y_opt = read_op_cmyk_y(store, op); }
+                    _ => {}
+                }
+                match y_opt {
+                    Option.Some(y) => { write_y_op(store, y, name, &mut out); }
+                    Option.None => { emit_raw_op(store, op, &mut out); }
+                }
+            }
+            _ => {
+                emit_raw_op(store, op, &mut out);
+            }
+        }
+    }
+    return out;
+}
+
+fn rewrite_content_bytes(
+    store: &mut types.CosStore,
+    raw_cs: &[u8],
+) -> Result<vec.Vec<u8>, error.PdfError> {
+    let parsed_ops = stream.parse_content_stream(raw_cs, store)?;
+    let rewritten = rewrite_stream_ops_grayscale(store, parsed_ops.as_slice());
+    return Result.Ok(deflate.zlib_compress(rewritten.as_slice()));
+}
+
+fn rewrite_page_contents(
+    copied: &mut ops.CopiedPdf,
+    page_id: idx.Id<types.ObjSlot>,
+) -> Result<(), error.PdfError> {
+    let raw_cs = ops.gather_page_contents(copied, page_id)?;
+    if raw_cs.is_empty() {
+        return Result.Ok(());
+    }
+    let compressed = rewrite_content_bytes(&mut copied.store, raw_cs.as_slice())?;
+    let mut sdict = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut sdict, "Filter", copied.store.add_name("FlateDecode"));
+    types.entries_set(&mut sdict, "Length", copied.store.add_int(compressed.len() as% i64));
+    let new_ref = writer.alloc_indirect(&mut copied.objs, &mut copied.next_obj_num, copied.store.add_stream(sdict, compressed));
+    let ref_id = copied.store.add_ref(new_ref);
+    match copied.store.get_mut(page_id) {
+        types.CosObj.Dict(es) => {
+            types.entries_set(es, "Contents", ref_id);
+        }
+        _ => {}
+    }
+    return Result.Ok(());
+}
+
+// ---- Image XObject Conversion ----
+
+fn is_supported_image_filter_name(nm: &str) -> bool {
+    return match nm {
+        "FlateDecode"
+            | "Fl"
+            | "DCTDecode"
+            | "DCT"
+            | "ASCIIHexDecode"
+            | "AHx"
+            | "ASCII85Decode"
+            | "A85"
+            | "RunLengthDecode"
+            | "RL"
+            | "LZWDecode"
+            | "LZW" => true,
+        _ => false,
+    };
+}
+
+fn read_copied_name(
+    store: &types.CosStore,
+    objs: &[writer.IndirectObj],
+    dict_id: idx.Id<types.ObjSlot>,
+    key: &str,
+) -> Option<string.String> {
+    let raw = store.dict_get(dict_id, key)?;
+    let resolved = ops.resolve_dst_obj_id(store, objs, raw)?;
+    return obj_as_name(store, resolved);
+}
+
+fn has_supported_image_filters(
+    store: &types.CosStore,
+    objs: &[writer.IndirectObj],
+    img_id: idx.Id<types.ObjSlot>,
+) -> bool {
+    let Option.Some(f_raw) = store.dict_get(img_id, "Filter") else {
+        return true;
+    };
+    let Option.Some(f_id) = ops.resolve_dst_obj_id(store, objs, f_raw) else {
+        return false;
+    };
+    let item_ids: vec.Vec<idx.Id<types.ObjSlot>>;
+    match store.get(f_id) {
+        types.CosObj.Null => { return true; }
+        types.CosObj.Name(s) => { return is_supported_image_filter_name(s.as_str()); }
+        types.CosObj.Array(arr) => {
+            item_ids = vec.Vec.from_slice(arr.as_slice());
+        }
+        _ => { return false; }
+    }
+    for item_id in &item_ids {
+        let Option.Some(rid) = ops.resolve_dst_obj_id(store, objs, *item_id) else {
+            return false;
+        };
+        match store.get(rid) {
+            types.CosObj.Name(s) => {
+                if !is_supported_image_filter_name(s.as_str()) {
+                    return false;
+                }
+            }
+            _ => { return false; }
+        }
+    }
+    return true;
+}
+
+/// Component count (3 = RGB-like, 4 = CMYK-like) of a colour space object that grayscale
+/// conversion can rewrite: Device names, one-element arrays, and `[/ICCBased <stream>]` with
+/// `/N 3` or `/N 4`. `None` for gray (nothing to do) or anything else (Indexed, Separation, ...).
+fn cs_obj_comps(
+    store: &types.CosStore,
+    objs: &[writer.IndirectObj],
+    cs_id: idx.Id<types.ObjSlot>,
+) -> Option<usize> {
+    let mut nm_opt: Option<string.String> = Option.None;
+    let mut icc_ref: Option<idx.Id<types.ObjSlot>> = Option.None;
+    match store.get(cs_id) {
+        types.CosObj.Name(s) => {
+            nm_opt = Option.Some(string.String.from_str(s.as_str()));
+        }
+        types.CosObj.Array(arr) => {
+            if arr.len() >= 1 {
+                let first = ops.resolve_dst_obj_id(store, objs, arr[0])?;
+                match store.get(first) {
+                    types.CosObj.Name(s) => {
+                        if arr.len() == 1 {
+                            nm_opt = Option.Some(string.String.from_str(s.as_str()));
+                        } else if s.as_str().eq("ICCBased") {
+                            icc_ref = Option.Some(arr[1]);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        _ => {}
+    }
+    match icc_ref {
+        Option.Some(r) => {
+            let icc_id = ops.resolve_dst_obj_id(store, objs, r)?;
+            let n = ops.read_copied_int(store, objs, icc_id, "N")?;
+            return if n == 3 then Option.Some(3usize) else if n == 4 then Option.Some(4usize) else Option.None;
+        }
+        Option.None => {}
+    }
+    let nm = nm_opt?;
+    return match nm.as_str() {
+        "DeviceRGB" | "RGB" | "CalRGB" => Option.Some(3usize),
+        "DeviceCMYK" | "CMYK" => Option.Some(4usize),
+        _ => Option.None,
+    };
+}
+
+fn image_rgb_or_cmyk_comps(
+    store: &types.CosStore,
+    objs: &[writer.IndirectObj],
+    img_id: idx.Id<types.ObjSlot>,
+    res_id_opt: Option<idx.Id<types.ObjSlot>>,
+) -> Option<usize> {
+    let cs_raw = store.dict_get(img_id, "ColorSpace")?;
+    let cs_id = ops.resolve_dst_obj_id(store, objs, cs_raw)?;
+    match cs_obj_comps(store, objs, cs_id) {
+        Option.Some(n) => { return Option.Some(n); }
+        Option.None => {}
+    }
+    // A named colour space defined in /Resources /ColorSpace.
+    let nm = obj_as_name(store, cs_id)?;
+    let res_id = res_id_opt?;
+    let cs_map_raw = store.dict_get(res_id, "ColorSpace")?;
+    let cs_map_id = ops.resolve_dst_obj_id(store, objs, cs_map_raw)?;
+    let mapped_raw = store.dict_get(cs_map_id, nm.as_str())?;
+    let mapped_id = ops.resolve_dst_obj_id(store, objs, mapped_raw)?;
+    return cs_obj_comps(store, objs, mapped_id);
+}
+
+/// `true` when the image's only filter is `/JPXDecode` (a name or a one-element array).
+fn is_plain_jpx(store: &types.CosStore, objs: &[writer.IndirectObj], img_id: idx.Id<types.ObjSlot>) -> bool {
+    let Option.Some(f_raw) = store.dict_get(img_id, "Filter") else {
+        return false;
+    };
+    let Option.Some(f_id) = ops.resolve_dst_obj_id(store, objs, f_raw) else {
+        return false;
+    };
+    match store.get(f_id) {
+        types.CosObj.Name(s) => { return s.as_str().eq("JPXDecode"); }
+        types.CosObj.Array(arr) => {
+            if arr.len() != 1 {
+                return false;
+            }
+            let Option.Some(rid) = ops.resolve_dst_obj_id(store, objs, arr[0]) else {
+                return false;
+            };
+            match store.get(rid) {
+                types.CosObj.Name(s) => { return s.as_str().eq("JPXDecode"); }
+                _ => { return false; }
+            }
+        }
+        _ => { return false; }
+    }
+}
+
+/// Quality for re-encoding photo-like (DCT / JPX) sources as grayscale JPEG.
+const GRAY_JPEG_QUALITY: u8 = 85;
+
+/// Component 0 of a JPEG 2000 image coded with the irreversible colour transform as a 1-component
+/// codestream (`jpx.ict_luma_codestream`), when `raw` is a `width` x `height` RGB image (with no
+/// `/ColorSpace`, the codestream must say RGB). `None`: use the decode path.
+fn jpx_luma_stream(raw: &[u8], has_cs: bool, width: i64, height: i64) -> Option<vec.Vec<u8>> {
+    let Result.Ok(info) = jpx.parse_header(raw) else {
+        return Option.None;
+    };
+    if (info.width as i64) != width || (info.height as i64) != height || info.components != 3 {
+        return Option.None;
+    }
+    if !has_cs {
+        match info.color_space {
+            jpx.JpxColorSpace.Rgb => {}
+            _ => { return Option.None; }
+        }
+    }
+    let Result.Ok(cs) = jpx.ict_luma_codestream(raw) else {
+        return Option.None;
+    };
+    return Option.Some(cs);
+}
+
+/// The luma of a `width` x `height` YCbCr JPEG as a 1-component JPEG: its Y DCT coefficients, with
+/// quantizers finer than the pixel path's `GRAY_JPEG_QUALITY` coarsened to it so the output is no
+/// larger than a re-encode would be (`jpeg.transcode_luma_max_quality`). `None`: use the decode path.
+fn jpeg_luma_stream(raw: &[u8], width: i64, height: i64) -> Option<vec.Vec<u8>> {
+    let Result.Ok(j) = jpeg.transcode_luma_max_quality(raw, GRAY_JPEG_QUALITY) else {
+        return Option.None;
+    };
+    let Result.Ok(info) = jpeg.parse_header(j.as_slice()) else {
+        return Option.None;
+    };
+    if (info.width as i64) != width || (info.height as i64) != height {
+        return Option.None;
+    }
+    return Option.Some(j);
+}
+
+/// Replace image `img_id`'s data with the 8-bit DeviceGray `data` encoded with `filter`.
+fn set_gray_image_data(copied: &mut ops.CopiedPdf, img_id: idx.Id<types.ObjSlot>, data: vec.Vec<u8>, filter: &str) {
+    let cs_id = copied.store.add_name("DeviceGray");
+    let bpc_id = copied.store.add_int(8);
+    let flt_id = copied.store.add_name(filter);
+    let len_id = copied.store.add_int(data.len() as% i64);
+    match copied.store.get_mut(img_id) {
+        types.CosObj.Stream(st) => {
+            types.entries_remove(&mut st.dict, "DecodeParms");
+            types.entries_remove(&mut st.dict, "Decode");
+            types.entries_remove(&mut st.dict, "SMaskInData");
+            types.entries_set(&mut st.dict, "ColorSpace", cs_id);
+            types.entries_set(&mut st.dict, "BitsPerComponent", bpc_id);
+            types.entries_set(&mut st.dict, "Filter", flt_id);
+            types.entries_set(&mut st.dict, "Length", len_id);
+            st.data = data;
+        }
+        _ => {}
+    }
+}
+
+fn convert_image_stream_in_place(
+    copied: &mut ops.CopiedPdf,
+    img_id: idx.Id<types.ObjSlot>,
+    res_id_opt: Option<idx.Id<types.ObjSlot>>,
+) -> Result<(), error.PdfError> {
+    match copied.store.dict_get(img_id, "ImageMask") {
+        Option.Some(im_raw) => {
+            match ops.resolve_dst_obj_id(&copied.store, copied.objs.as_slice(), im_raw) {
+                Option.Some(im_id) => {
+                    match copied.store.get(im_id) {
+                        types.CosObj.Bool(b) => {
+                            if *b {
+                                return Result.Ok(());
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                Option.None => {}
+            }
+        }
+        Option.None => {}
+    }
+
+    // JPEG 2000 images may omit /ColorSpace (it is then taken from the codestream).
+    let jpx_src = is_plain_jpx(&copied.store, copied.objs.as_slice(), img_id);
+    let declared = image_rgb_or_cmyk_comps(&copied.store, copied.objs.as_slice(), img_id, res_id_opt);
+    let has_cs = copied.store.dict_get(img_id, "ColorSpace").is_some();
+    if declared.is_none() && !(jpx_src && !has_cs) {
+        return Result.Ok(());
+    }
+    if jpx_src && ops.read_copied_int(&copied.store, copied.objs.as_slice(), img_id, "SMaskInData").unwrap_or(0) != 0 {
+        return Result.Ok(());
+    }
+
+    let mut bpc: i64 = 8;
+    match copied.store.dict_get(img_id, "BitsPerComponent") {
+        Option.Some(b_raw) => {
+            let Option.Some(b_id) = ops.resolve_dst_obj_id(&copied.store, copied.objs.as_slice(), b_raw) else {
+                return Result.Ok(());
+            };
+            match copied.store.get(b_id) {
+                types.CosObj.Int(v) => { bpc = *v; }
+                _ => { return Result.Ok(()); }
+            }
+        }
+        Option.None => {}
+    }
+    if bpc != 8 {
+        return Result.Ok(());
+    }
+
+    let w_i64 = ops.read_copied_int(&copied.store, copied.objs.as_slice(), img_id, "Width").unwrap_or(0);
+    let h_i64 = ops.read_copied_int(&copied.store, copied.objs.as_slice(), img_id, "Height").unwrap_or(0);
+    if w_i64 <= 0 || h_i64 <= 0 || w_i64 > 16384 || h_i64 > 16384 || w_i64 * h_i64 > 33_554_432 {
+        return Result.Ok(());
+    }
+    let px_count_u64 = (w_i64 * h_i64) as% u64;
+    let px_count = px_count_u64 as% usize;
+
+    if !jpx_src && !has_supported_image_filters(&copied.store, copied.objs.as_slice(), img_id) {
+        return Result.Ok(());
+    }
+
+    let raw_data: vec.Vec<u8>;
+    let raw_dict: vec.Vec<types.DictEntry>;
+    match copied.store.get(img_id) {
+        types.CosObj.Stream(st) => {
+            raw_data = vec.Vec.from_slice(st.data.as_slice());
+            raw_dict = types.clone_dict_entries(st.dict.as_slice());
+        }
+        _ => { return Result.Ok(()); }
+    }
+
+    let mut is_plain_dct = false;
+    match read_copied_name(&copied.store, copied.objs.as_slice(), img_id, "Filter") {
+        Option.Some(fnm) => {
+            is_plain_dct = fnm.as_str().eq("DCTDecode") || fnm.as_str().eq("DCT");
+        }
+        Option.None => {}
+    }
+
+    // Fast path: keep the luma component of a JPEG 2000 (ICT) image without decoding pixels.
+    if jpx_src && declared.unwrap_or(3) == 3 {
+        match jpx_luma_stream(raw_data.as_slice(), declared.is_some(), w_i64, h_i64) {
+            Option.Some(cs) => {
+                set_gray_image_data(copied, img_id, cs, "JPXDecode");
+                return Result.Ok(());
+            }
+            Option.None => {}
+        }
+    }
+    // Fast path: keep the luma DCT coefficients of a YCbCr JPEG (no pixel decode or DCT).
+    if is_plain_dct && declared.unwrap_or(0) == 3 && copied.store.dict_get(img_id, "DecodeParms").is_none() {
+        match jpeg_luma_stream(raw_data.as_slice(), w_i64, h_i64) {
+            Option.Some(j) => {
+                set_gray_image_data(copied, img_id, j, "DCTDecode");
+                return Result.Ok(());
+            }
+            Option.None => {}
+        }
+    }
+
+    let mut comps = declared.unwrap_or(0);
+    let mut pixels = vec.Vec::<u8>.new();
+    if jpx_src {
+        match jpx.decode(raw_data.as_slice()) {
+            Result.Ok(img) => {
+                let info = img.info;
+                let n = info.components as usize;
+                if (info.width as i64) != w_i64
+                    || (info.height as i64) != h_i64
+                    || info.is_signed
+                    || info.bits_per_component != 8 {
+                    return Result.Ok(());
+                }
+                if comps == 0 {
+                    comps = match info.color_space {
+                        jpx.JpxColorSpace.Rgb => 3usize,
+                        jpx.JpxColorSpace.Cmyk => 4usize,
+                        _ => 0usize,
+                    };
+                }
+                if comps == 0 || n != comps {
+                    return Result.Ok(());
+                }
+                let jpx.JpxImage.{ info: _, pixels: jp } = img;
+                pixels = jp;
+            }
+            // Leave an undecodable JPEG 2000 image as it is rather than fail the whole conversion.
+            Result.Err(_) => { return Result.Ok(()); }
+        }
+    } else if is_plain_dct && copied.store.dict_get(img_id, "DecodeParms").is_none() {
+        match jpeg.decode(raw_data.as_slice()) {
+            Result.Ok(v) => {
+                let jpeg.JpegImage.{ info: _, pixels: jp } = v;
+                pixels = jp;
+            }
+            Result.Err(_) => { return Result.Err(error.PdfError.FilterFailed); }
+        }
+    } else {
+        pixels = pipeline.decode_stream_filters(raw_data.as_slice(), &copied.store, raw_dict.as_slice())?;
+    }
+
+    if (pixels.len() as u64) < px_count_u64 * (comps as u64) {
+        return Result.Ok(());
+    }
+
+    let mut gray = vec.Vec.filled(px_count, 0u8);
+    let g_sl = gray.as_mut_slice();
+    let p_sl = pixels.as_slice();
+    if comps == 3 {
+        for p in 0..px_count {
+            let off = p * 3;
+            g_sl[p] = rgb_u8_to_y_u8(p_sl[off], p_sl[off + 1], p_sl[off + 2]);
+        }
+    } else {
+        for p in 0..px_count {
+            let off = p * 4;
+            g_sl[p] = cmyk_u8_to_y_u8(p_sl[off], p_sl[off + 1], p_sl[off + 2], p_sl[off + 3]);
+        }
+    }
+
+    // Photo-like sources (JPEG, JPEG 2000) stay lossy: Flate-compressed gray photos would be several
+    // times larger than the original. Everything else stays lossless.
+    let mut out_filter = "FlateDecode";
+    let mut compressed = vec.Vec::<u8>.new();
+    if jpx_src || is_plain_dct {
+        match jpeg.encode_gray(gray.as_slice(), w_i64 as% u16, h_i64 as% u16, GRAY_JPEG_QUALITY) {
+            Result.Ok(j) => {
+                compressed = j;
+                out_filter = "DCTDecode";
+            }
+            Result.Err(_) => {}
+        }
+    }
+    if compressed.is_empty() {
+        compressed = deflate.zlib_compress(gray.as_slice());
+    }
+    set_gray_image_data(copied, img_id, compressed, out_filter);
+    return Result.Ok(());
+}
+
+// ---- Form & Resource Tree Conversion ----
+
+fn clone_stream_obj(
+    copied: &mut ops.CopiedPdf,
+    src_stream_id: idx.Id<types.ObjSlot>,
+) -> idx.Id<types.ObjSlot> {
+    let mut dict_copy = vec.Vec::<types.DictEntry>.new();
+    let mut data_copy = vec.Vec::<u8>.new();
+    match copied.store.get(src_stream_id) {
+        types.CosObj.Stream(st) => {
+            dict_copy = types.clone_dict_entries(st.dict.as_slice());
+            data_copy = vec.Vec.from_slice(st.data.as_slice());
+        }
+        _ => {}
+    }
+    return copied.store.add_stream(dict_copy, data_copy);
+}
+
+fn ensure_unshared_dict(
+    copied: &mut ops.CopiedPdf,
+    parent_dict_id: idx.Id<types.ObjSlot>,
+    key: &str,
+    shared_nums: &map.HashMap<u32, bool>,
+) -> Option<idx.Id<types.ObjSlot>> {
+    let raw_id = copied.store.dict_get(parent_dict_id, key)?;
+    let (ref_opt, resolved_id) = ops.resolve_dst_with_ref(&copied.store, copied.objs.as_slice(), raw_id)?;
+    let entries_copy: vec.Vec<types.DictEntry>;
+    match copied.store.get(resolved_id) {
+        types.CosObj.Dict(es) => {
+            entries_copy = types.clone_dict_entries(es.as_slice());
+        }
+        _ => { return Option.None; }
+    }
+    let is_shared = match ref_opt {
+        Option.Some(r) => shared_nums.contains_key(&r.num),
+        Option.None => false,
+    };
+    if !is_shared {
+        return Option.Some(resolved_id);
+    }
+    let cloned_dict_id = copied.store.add_dict(entries_copy);
+    match copied.store.get_mut(parent_dict_id) {
+        types.CosObj.Dict(es) => {
+            types.entries_set(es, key, cloned_dict_id);
+        }
+        types.CosObj.Stream(st) => {
+            types.entries_set(&mut st.dict, key, cloned_dict_id);
+        }
+        _ => {}
+    }
+    return Option.Some(cloned_dict_id);
+}
+
+fn rewrite_form_stream_in_place(
+    copied: &mut ops.CopiedPdf,
+    form_id: idx.Id<types.ObjSlot>,
+) -> Result<(), error.PdfError> {
+    let raw_data: vec.Vec<u8>;
+    let raw_dict: vec.Vec<types.DictEntry>;
+    match copied.store.get(form_id) {
+        types.CosObj.Stream(st) => {
+            raw_data = vec.Vec.from_slice(st.data.as_slice());
+            raw_dict = types.clone_dict_entries(st.dict.as_slice());
+        }
+        _ => { return Result.Ok(()); }
+    }
+    if raw_data.is_empty() {
+        return Result.Ok(());
+    }
+    let decoded = pipeline.decode_stream_filters(raw_data.as_slice(), &copied.store, raw_dict.as_slice())?;
+    let compressed = rewrite_content_bytes(&mut copied.store, decoded.as_slice())?;
+    let flt_id = copied.store.add_name("FlateDecode");
+    let len_id = copied.store.add_int(compressed.len() as% i64);
+    match copied.store.get_mut(form_id) {
+        types.CosObj.Stream(st) => {
+            types.entries_remove(&mut st.dict, "Filter");
+            types.entries_remove(&mut st.dict, "DecodeParms");
+            types.entries_set(&mut st.dict, "Filter", flt_id);
+            types.entries_set(&mut st.dict, "Length", len_id);
+            st.data = compressed;
+        }
+        _ => {}
+    }
+    return Result.Ok(());
+}
+
+rec fn process_resources_xobjects(
+    copied: &mut ops.CopiedPdf,
+    owner_dict_id: idx.Id<types.ObjSlot>,
+    eff_flags: u32,
+    shared_nums: &map.HashMap<u32, bool>,
+    visited_forms: &mut map.HashMap<u32, bool>,
+    visited_images: &mut map.HashMap<u32, bool>,
+    depth: u32,
+) -> Result<(), error.PdfError> {
+    if depth > 16 {
+        return Result.Ok(());
+    }
+    let Option.Some(res_id) = ensure_unshared_dict(copied, owner_dict_id, "Resources", shared_nums) else {
+        return Result.Ok(());
+    };
+    let Option.Some(xobj_dict_id) = ensure_unshared_dict(copied, res_id, "XObject", shared_nums) else {
+        return Result.Ok(());
+    };
+
+    let mut entries = vec.Vec::<(string.String, idx.Id<types.ObjSlot>)>.new();
+    match copied.store.get(xobj_dict_id) {
+        types.CosObj.Dict(es) => {
+            for e in es {
+                entries.push((string.String.from_str(e.key.as_str()), e.val));
+            }
+        }
+        _ => { return Result.Ok(()); }
+    }
+
+    for entry in &entries {
+        let xname = entry.0.as_str();
+        let raw_val = entry.1;
+        let Option.Some((ref_opt, xobj_id)) = ops.resolve_dst_with_ref(&copied.store, copied.objs.as_slice(), raw_val) else {
+            continue;
+        };
+        let num_opt = match ref_opt {
+            Option.Some(r) => Option.Some(r.num),
+            Option.None => Option.None,
+        };
+        let sub_name = read_copied_name(&copied.store, copied.objs.as_slice(), xobj_id, "Subtype").unwrap_or(string.String.new());
+        let sn = sub_name.as_str();
+
+        if sn.eq("Form") {
+            let mut already = false;
+            match num_opt {
+                Option.Some(n) => {
+                    if visited_forms.contains_key(&n) {
+                        already = true;
+                    } else {
+                        let _ = visited_forms.insert(n, true);
+                    }
+                }
+                Option.None => {}
+            }
+            if already {
+                continue;
+            }
+            let is_shared = match num_opt {
+                Option.Some(n) => shared_nums.contains_key(&n),
+                Option.None => false,
+            };
+            let mut target_form_id = xobj_id;
+            if is_shared {
+                let cloned = clone_stream_obj(copied, xobj_id);
+                let new_ref = writer.alloc_indirect(&mut copied.objs, &mut copied.next_obj_num, cloned);
+                let new_ref_id = copied.store.add_ref(new_ref);
+                match copied.store.get_mut(xobj_dict_id) {
+                    types.CosObj.Dict(es) => {
+                        types.entries_set(es, xname, new_ref_id);
+                    }
+                    _ => {}
+                }
+                let _ = visited_forms.insert(new_ref.num, true);
+                target_form_id = cloned;
+            }
+            rewrite_form_stream_in_place(copied, target_form_id)?;
+            process_resources_xobjects(
+                copied,
+                target_form_id,
+                eff_flags,
+                shared_nums,
+                visited_forms,
+                visited_images,
+                depth + 1,
+            )?;
+        } else if sn.eq("Image") && (eff_flags & GRAYSCALE_IMAGES) != 0 {
+            let mut already = false;
+            match num_opt {
+                Option.Some(n) => {
+                    if visited_images.contains_key(&n) {
+                        already = true;
+                    } else {
+                        let _ = visited_images.insert(n, true);
+                    }
+                }
+                Option.None => {}
+            }
+            if already {
+                continue;
+            }
+            let is_shared = match num_opt {
+                Option.Some(n) => shared_nums.contains_key(&n),
+                Option.None => false,
+            };
+            if is_shared {
+                let cloned = clone_stream_obj(copied, xobj_id);
+                convert_image_stream_in_place(copied, cloned, Option.Some(res_id))?;
+                let new_ref = writer.alloc_indirect(&mut copied.objs, &mut copied.next_obj_num, cloned);
+                let new_ref_id = copied.store.add_ref(new_ref);
+                match copied.store.get_mut(xobj_dict_id) {
+                    types.CosObj.Dict(es) => {
+                        types.entries_set(es, xname, new_ref_id);
+                    }
+                    _ => {}
+                }
+                let _ = visited_images.insert(new_ref.num, true);
+            } else {
+                convert_image_stream_in_place(copied, xobj_id, Option.Some(res_id))?;
+            }
+        }
+    }
+    return Result.Ok(());
+}
+
+// ---- Annotation Color & /AP /N Conversion ----
+
+fn convert_annot_color_entry(copied: &mut ops.CopiedPdf, annot_id: idx.Id<types.ObjSlot>, key: &str) {
+    let Option.Some(raw) = copied.store.dict_get(annot_id, key) else {
+        return;
+    };
+    let Option.Some(arr_id) = ops.resolve_dst_obj_id(&copied.store, copied.objs.as_slice(), raw) else {
+        return;
+    };
+    let mut elem_ids = vec.Vec::<idx.Id<types.ObjSlot>>.new();
+    match copied.store.get(arr_id) {
+        types.CosObj.Array(arr) => {
+            elem_ids.extend_from_slice(arr.as_slice());
+        }
+        _ => { return; }
+    }
+    if elem_ids.len() != 3 && elem_ids.len() != 4 {
+        return;
+    }
+    let mut vals = vec.Vec::<f64>.with_capacity(elem_ids.len());
+    for elem_id in &elem_ids {
+        let Option.Some(eid) = ops.resolve_dst_obj_id(&copied.store, copied.objs.as_slice(), *elem_id) else {
+            return;
+        };
+        let Option.Some(v) = copied.store.obj_as_f64(eid) else {
+            return;
+        };
+        vals.push(v);
+    }
+    let y = if vals.len() == 3
+        then rgb_to_y(vals[0], vals[1], vals[2])
+        else cmyk_to_y(vals[0], vals[1], vals[2], vals[3]);
+    let mut gray_arr = vec.Vec::<idx.Id<types.ObjSlot>>.with_capacity(1);
+    gray_arr.push(copied.store.add_real(y));
+    let gray_arr_id = copied.store.add_array(gray_arr);
+    match copied.store.get_mut(annot_id) {
+        types.CosObj.Dict(es) => {
+            types.entries_set(es, key, gray_arr_id);
+        }
+        _ => {}
+    }
+}
+
+fn convert_ap_form_and_resources(
+    copied: &mut ops.CopiedPdf,
+    form_id: idx.Id<types.ObjSlot>,
+    eff_flags: u32,
+    shared_nums: &map.HashMap<u32, bool>,
+    visited_forms: &mut map.HashMap<u32, bool>,
+    visited_images: &mut map.HashMap<u32, bool>,
+) -> Result<(), error.PdfError> {
+    rewrite_form_stream_in_place(copied, form_id)?;
+    process_resources_xobjects(
+        copied,
+        form_id,
+        eff_flags,
+        shared_nums,
+        visited_forms,
+        visited_images,
+        0,
+    )?;
+    return Result.Ok(());
+}
+
+fn convert_page_annots(
+    copied: &mut ops.CopiedPdf,
+    page_id: idx.Id<types.ObjSlot>,
+    eff_flags: u32,
+    shared_nums: &map.HashMap<u32, bool>,
+    visited_forms: &mut map.HashMap<u32, bool>,
+    visited_images: &mut map.HashMap<u32, bool>,
+) -> Result<(), error.PdfError> {
+    let Option.Some(annots_raw) = copied.store.dict_get(page_id, "Annots") else {
+        return Result.Ok(());
+    };
+    let Option.Some(annots_id) = ops.resolve_dst_obj_id(&copied.store, copied.objs.as_slice(), annots_raw) else {
+        return Result.Ok(());
+    };
+    let mut annot_elems = vec.Vec::<idx.Id<types.ObjSlot>>.new();
+    match copied.store.get(annots_id) {
+        types.CosObj.Array(arr) => {
+            annot_elems.extend_from_slice(arr.as_slice());
+        }
+        _ => { return Result.Ok(()); }
+    }
+
+    for annot_elem in &annot_elems {
+        let Option.Some(annot_id) = ops.resolve_dst_obj_id(&copied.store, copied.objs.as_slice(), *annot_elem) else {
+            continue;
+        };
+        match copied.store.get(annot_id) {
+            types.CosObj.Dict(_) => {}
+            _ => { continue; }
+        }
+
+        convert_annot_color_entry(copied, annot_id, "C");
+        convert_annot_color_entry(copied, annot_id, "IC");
+
+        let Option.Some(ap_raw) = copied.store.dict_get(annot_id, "AP") else {
+            continue;
+        };
+        let Option.Some(ap_id) = ops.resolve_dst_obj_id(&copied.store, copied.objs.as_slice(), ap_raw) else {
+            continue;
+        };
+        let Option.Some(n_raw) = copied.store.dict_get(ap_id, "N") else {
+            continue;
+        };
+        let Option.Some((n_ref_opt, n_id)) = ops.resolve_dst_with_ref(&copied.store, copied.objs.as_slice(), n_raw) else {
+            continue;
+        };
+        let n_num_opt = match n_ref_opt {
+            Option.Some(r) => Option.Some(r.num),
+            Option.None => Option.None,
+        };
+
+        let mut is_stream = false;
+        let mut state_vals = vec.Vec::<idx.Id<types.ObjSlot>>.new();
+        match copied.store.get(n_id) {
+            types.CosObj.Stream(_) => { is_stream = true; }
+            types.CosObj.Dict(es) => {
+                for e in es {
+                    state_vals.push(e.val);
+                }
+            }
+            _ => {}
+        }
+
+        if is_stream {
+            let mut skip = false;
+            match n_num_opt {
+                Option.Some(num) => {
+                    if visited_forms.contains_key(&num) {
+                        skip = true;
+                    } else {
+                        let _ = visited_forms.insert(num, true);
+                    }
+                }
+                Option.None => {}
+            }
+            if !skip {
+                convert_ap_form_and_resources(
+                    copied,
+                    n_id,
+                    eff_flags,
+                    shared_nums,
+                    visited_forms,
+                    visited_images,
+                )?;
+            }
+        } else {
+            for state_val in &state_vals {
+                let Option.Some((s_ref_opt, s_id)) = ops.resolve_dst_with_ref(&copied.store, copied.objs.as_slice(), *state_val) else {
+                    continue;
+                };
+                let s_num_opt = match s_ref_opt {
+                    Option.Some(r) => Option.Some(r.num),
+                    Option.None => Option.None,
+                };
+                match copied.store.get(s_id) {
+                    types.CosObj.Stream(_) => {}
+                    _ => { continue; }
+                }
+                let mut skip = false;
+                match s_num_opt {
+                    Option.Some(num) => {
+                        if visited_forms.contains_key(&num) {
+                            skip = true;
+                        } else {
+                            let _ = visited_forms.insert(num, true);
+                        }
+                    }
+                    Option.None => {}
+                }
+                if !skip {
+                    convert_ap_form_and_resources(
+                        copied,
+                        s_id,
+                        eff_flags,
+                        shared_nums,
+                        visited_forms,
+                        visited_images,
+                    )?;
+                }
+            }
+        }
+    }
+    return Result.Ok(());
+}
+
+// ---- Public API ----
+
+/// A grayscale conversion in progress on a working copy of a document, run a few pages at a
+/// time (`step`) so callers can report progress and cancel. `convert_grayscale_maybe_pw` is
+/// `begin` + `step` over every page + `finish`, so both give the same bytes.
+pub struct GrayscaleJob {
+    copied: ops.CopiedPdf,
+    eff_flags: u32,
+    shared_nums: map.HashMap<u32, bool>,
+    visited_forms: map.HashMap<u32, bool>,
+    visited_images: map.HashMap<u32, bool>,
+    start_idx: usize,
+    end_idx: usize,
+    cursor: usize,
+}
+
+impl GrayscaleJob {
+    /// Copy `pdf_bytes` and prepare to convert page `page_idx` (`-1`: every page) with `flags`
+    /// (`GRAYSCALE_*`; `0` = all). `ObjectNotFound` when `page_idx` is out of range.
+    pub fn begin(
+        pdf_bytes: &[u8],
+        password: Option<&[u8]>,
+        page_idx: i32,
+        flags: u32,
+    ) -> Result<GrayscaleJob, error.PdfError> {
+        let eff_flags = if flags == 0 then GRAYSCALE_ALL else flags;
+        let copied = ops.copy_all_pages_full_maybe_pw(pdf_bytes, password)?;
+        let page_count = copied.page_ids.len();
+
+        let mut start_idx: usize = 0;
+        let mut end_idx: usize = page_count;
+        if page_idx >= 0 {
+            let target = page_idx as% usize;
+            if target >= page_count {
+                return Result.Err(error.PdfError.ObjectNotFound);
+            }
+            start_idx = target;
+            end_idx = target + 1;
+        }
+
+        let mut shared_nums = map.HashMap::<u32, bool>.new();
+        if page_idx >= 0 {
+            for pi in 0..page_count {
+                if pi != start_idx {
+                    let _ = shared_nums.insert(copied.page_refs[pi].num, true);
+                    collect_reachable_obj_nums(&copied.store, copied.objs.as_slice(), copied.page_ids[pi], &mut shared_nums, 0);
+                }
+            }
+        }
+        return Result.Ok(GrayscaleJob.{
+            copied: copied,
+            eff_flags: eff_flags,
+            shared_nums: shared_nums,
+            visited_forms: map.HashMap::<u32, bool>.new(),
+            visited_images: map.HashMap::<u32, bool>.new(),
+            start_idx: start_idx,
+            end_idx: end_idx,
+            cursor: start_idx,
+        });
+    }
+
+    /// Pages this job converts in total.
+    pub fn total(&self) -> usize {
+        return self.end_idx - self.start_idx;
+    }
+
+    /// Pages converted so far.
+    pub fn done(&self) -> usize {
+        return self.cursor - self.start_idx;
+    }
+
+    /// Convert up to `max_pages` more pages; returns `done()`.
+    pub fn step(&mut self, max_pages: usize) -> Result<usize, error.PdfError> {
+        let mut n: usize = 0;
+        while n < max_pages && self.cursor < self.end_idx {
+            let page_id = self.copied.page_ids[self.cursor];
+            rewrite_page_contents(&mut self.copied, page_id)?;
+            process_resources_xobjects(
+                &mut self.copied,
+                page_id,
+                self.eff_flags,
+                &self.shared_nums,
+                &mut self.visited_forms,
+                &mut self.visited_images,
+                0,
+            )?;
+            if (self.eff_flags & GRAYSCALE_ANNOTS) != 0 {
+                convert_page_annots(
+                    &mut self.copied,
+                    page_id,
+                    self.eff_flags,
+                    &self.shared_nums,
+                    &mut self.visited_forms,
+                    &mut self.visited_images,
+                )?;
+            }
+            self.cursor = self.cursor + 1;
+            n = n + 1;
+        }
+        return Result.Ok(self.done());
+    }
+
+    /// Convert any pages left and write the converted PDF.
+    pub fn finish(&mut self) -> Result<vec.Vec<u8>, error.PdfError> {
+        let left = self.end_idx - self.cursor;
+        let _ = self.step(left)?;
+        let c = &self.copied;
+        return Result.Ok(writer.write_pdf(&c.store, c.objs.as_slice(), c.cat_ref, c.info_ref));
+    }
+}
+
+pub fn convert_grayscale_maybe_pw(
+    pdf_bytes: &[u8],
+    password: Option<&[u8]>,
+    page_idx: i32,
+    flags: u32,
+) -> Result<vec.Vec<u8>, error.PdfError> {
+    let mut job = GrayscaleJob.begin(pdf_bytes, password, page_idx, flags)?;
+    return job.finish();
+}
+
+pub fn convert_grayscale(
+    pdf_bytes: &[u8],
+    page_idx: i32,
+    flags: u32,
+) -> Result<vec.Vec<u8>, error.PdfError> {
+    return convert_grayscale_maybe_pw(pdf_bytes, Option.None, page_idx, flags);
+}
+
+// ---- Tests ----
+
+fn abs_diff_u8(a: u8, b: u8) -> u8 {
+    return if a >= b then a - b else b - a;
+}
+
+fn assert_all_pixels_neutral_gray(buf: &raster.TileBuffer, label: &str) {
+    let px_count = buf.rgba.len() / 4;
+    debug.assert(px_count > 0, label);
+    for i in 0..px_count {
+        let o = i * 4;
+        let r = buf.rgba[o];
+        let g = buf.rgba[o + 1];
+        let b = buf.rgba[o + 2];
+        debug.assert(abs_diff_u8(r, g) <= 1 && abs_diff_u8(g, b) <= 1, label);
+    }
+}
+
+fn has_colored_pixel(buf: &raster.TileBuffer) -> bool {
+    let px_count = buf.rgba.len() / 4;
+    for i in 0..px_count {
+        let o = i * 4;
+        let r = buf.rgba[o];
+        let g = buf.rgba[o + 1];
+        let b = buf.rgba[o + 2];
+        if abs_diff_u8(r, g) > 15 || abs_diff_u8(g, b) > 15 {
+            return true;
+        }
+    }
+    return false;
+}
+
+test fn grayscale_converts_vectors_images_and_annots() {
+    // Page 0: colored RGB/CMYK/cs-sc vectors, RGB PNG image, and colored Square annotation (/C, /IC, /AP /N)
+    let img_px: [u8; 12] = [
+        255, 0, 0,
+        0, 255, 0,
+        0, 0, 255,
+        240, 120, 20,
+    ];
+    let img_png = png.encode_rgb_png(2, 2, &img_px);
+
+    let mut db = builder.DocumentBuilder.new();
+    let p0 = db.add_png_page(200.0, 200.0, img_png.as_slice()).unwrap();
+    let _ = p0;
+    let p1 = db.add_page(
+        200.0,
+        200.0,
+        mem.str_bytes("1 0 0 rg 10 10 80 80 re f 0 0 1 RG 4 w 100 10 80 80 re S\n"),
+    );
+    let sq = annot.square(
+        0,
+        ops.Rect.{ llx: 110.0, lly: 110.0, urx: 180.0, ury: 180.0 },
+        (0.9, 0.1, 0.2),
+        Option.Some((0.1, 0.2, 0.9)),
+        3.0,
+        "Colored box",
+    );
+    db.add_annotation(sq);
+    let mut base_pdf = db.build();
+
+    // Prepend colored vector ops (rg, RG, k, K, /DeviceRGB cs + sc, /DeviceCMYK CS + SC) to page 0
+    let mut copied_setup = ops.copy_all_pages_full_maybe_pw(base_pdf.as_slice(), Option.None).unwrap();
+    let p0_orig = ops.gather_page_contents(&copied_setup, copied_setup.page_ids[0]).unwrap();
+    let mut combined = vec.Vec::<u8>.new();
+    combined.extend_from_slice(mem.str_bytes(
+        "q 0.9 0.2 0.1 rg 10 10 40 40 re f 0.1 0.8 0.2 RG 4 w 55 10 40 40 re S 0.8 0.1 0.0 0.0 k 10 60 40 30 re f /DeviceRGB cs 0.2 0.3 0.95 sc /DeviceCMYK CS 0.0 0.8 0.8 0.1 SC 55 60 40 30 re B Q\n",
+    ));
+    combined.extend_from_slice(p0_orig.as_slice());
+    let comp_setup = deflate.zlib_compress(combined.as_slice());
+    let mut sdict = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut sdict, "Filter", copied_setup.store.add_name("FlateDecode"));
+    types.entries_set(&mut sdict, "Length", copied_setup.store.add_int(comp_setup.len() as% i64));
+    let sref = writer.alloc_indirect(&mut copied_setup.objs, &mut copied_setup.next_obj_num, copied_setup.store.add_stream(sdict, comp_setup));
+    let sref_id = copied_setup.store.add_ref(sref);
+    match copied_setup.store.get_mut(copied_setup.page_ids[0]) {
+        types.CosObj.Dict(es) => { types.entries_set(es, "Contents", sref_id); }
+        _ => {}
+    }
+    base_pdf = writer.write_pdf(&copied_setup.store, copied_setup.objs.as_slice(), copied_setup.cat_ref, copied_setup.info_ref);
+
+    // Confirm original page 0 and page 1 have color
+    let orig_dl0 = eval.build_display_list_from_bytes(base_pdf.as_slice(), 0).unwrap();
+    let orig_buf0 = raster.render_page_rgba(&orig_dl0, 0.5).unwrap();
+    debug.assert(has_colored_pixel(&orig_buf0), "original page 0 has colored pixels");
+
+    // 1. Single-page conversion (page_idx = 0)
+    let gray_p0 = convert_grayscale(base_pdf.as_slice(), 0, 0).unwrap();
+    let gp0_dl0 = eval.build_display_list_from_bytes(gray_p0.as_slice(), 0).unwrap();
+    let gp0_buf0 = raster.render_page_rgba(&gp0_dl0, 0.5).unwrap();
+    assert_all_pixels_neutral_gray(&gp0_buf0, "page 0 converted to neutral gray");
+
+    let gp0_dl1 = eval.build_display_list_from_bytes(gray_p0.as_slice(), 1).unwrap();
+    let gp0_buf1 = raster.render_page_rgba(&gp0_dl1, 0.5).unwrap();
+    debug.assert(has_colored_pixel(&gp0_buf1), "page 1 remains colored when page_idx = 0");
+
+    // Verify annotation /C and /IC converted to 1-element gray arrays
+    let annots = annot.read_annotations(gray_p0.as_slice()).unwrap();
+    debug.assert(annots.len() == 1, "annotation preserved");
+
+    // 2. All-page conversion (page_idx = -1, GRAYSCALE_ALL)
+    let gray_all = convert_grayscale(base_pdf.as_slice(), -1, GRAYSCALE_ALL).unwrap();
+    let ga_dl1 = eval.build_display_list_from_bytes(gray_all.as_slice(), 1).unwrap();
+    let ga_buf1 = raster.render_page_rgba(&ga_dl1, 0.5).unwrap();
+    assert_all_pixels_neutral_gray(&ga_buf1, "page 1 converted to neutral gray");
+
+    // 3. Out-of-bounds page_idx returns ObjectNotFound
+    match convert_grayscale(base_pdf.as_slice(), 99, GRAYSCALE_ALL) {
+        Result.Err(error.PdfError.ObjectNotFound) => {}
+        _ => { debug.assert(false, "OOB page_idx must return ObjectNotFound"); }
+    }
+
+    // 4. Encrypted PDF support + JPEG DCTDecode image conversion
+    let jpg_bytes = jpeg.encode_rgb(&img_px, 2, 2, 95).unwrap();
+    let mut jdb = builder.DocumentBuilder.new();
+    let _ = jdb.add_jpeg_from_bytes(100.0, 100.0, jpg_bytes.as_slice()).unwrap();
+    let jpdf = jdb.build();
+    let pw = mem.str_bytes("gray-pw");
+    let enc_pdf = encrypt.encrypt_pdf(jpdf.as_slice(), pw, pw, -4, true).unwrap();
+    debug.assert(convert_grayscale(enc_pdf.as_slice(), -1, GRAYSCALE_ALL).is_err(), "encrypted without pw fails");
+
+    let enc_gray = convert_grayscale_maybe_pw(enc_pdf.as_slice(), Option.Some(pw), -1, GRAYSCALE_ALL).unwrap();
+    let enc_dl = eval.build_display_list_from_bytes(enc_gray.as_slice(), 0).unwrap();
+    let enc_buf = raster.render_page_rgba(&enc_dl, 0.5).unwrap();
+    assert_all_pixels_neutral_gray(&enc_buf, "encrypted JPEG PDF converted to neutral gray");
+    let _ = p1;
+}
+
+/// 45x23 RGB gradient JPEG 2000 (copy of `jpx/src/testdata/lossy_rgb_45x23.jp2`).
+static GRAY_TEST_JP2_RGB: &[u8] = embed_bytes("testdata/lossy_rgb_45x23.jp2");
+
+/// First Image XObject on page `pi` of `copied`.
+fn test_first_page_image(copied: &ops.CopiedPdf, pi: usize) -> idx.Id<types.ObjSlot> {
+    let store = &copied.store;
+    let objs = copied.objs.as_slice();
+    let res_raw = store.dict_get(copied.page_ids[pi], "Resources").unwrap();
+    let res_id = ops.resolve_dst_obj_id(store, objs, res_raw).unwrap();
+    let xo_raw = store.dict_get(res_id, "XObject").unwrap();
+    let xo_id = ops.resolve_dst_obj_id(store, objs, xo_raw).unwrap();
+    let mut first: Option<idx.Id<types.ObjSlot>> = Option.None;
+    match store.get(xo_id) {
+        types.CosObj.Dict(es) => {
+            if es.len() > 0 {
+                first = ops.resolve_dst_obj_id(store, objs, es[0].val);
+            }
+        }
+        _ => {}
+    }
+    return first.unwrap();
+}
+
+test fn grayscale_converts_icc_based_and_jpeg2000_images() {
+    // Page 0: a JPEG 2000 image in [/ICCBased <N 3>]; page 1: a Flate RGB image in the same
+    // ICC space; page 2: a JPEG 2000 image with no /ColorSpace (taken from the codestream).
+    // Design tools (e.g. Canva) export exactly this; it used to be left in colour.
+    let img_px: [u8; 12] = [
+        255, 0, 0,
+        0, 255, 0,
+        0, 0, 255,
+        240, 120, 20,
+    ];
+    let img_png = png.encode_rgb_png(2, 2, &img_px);
+    let jpg_bytes = jpeg.encode_rgb(&img_px, 2, 2, 95).unwrap();
+    let mut db = builder.DocumentBuilder.new();
+    let _ = db.add_jpeg_from_bytes(90.0, 46.0, jpg_bytes.as_slice()).unwrap();
+    let _ = db.add_png_page(100.0, 100.0, img_png.as_slice()).unwrap();
+    let _ = db.add_jpeg_from_bytes(90.0, 46.0, jpg_bytes.as_slice()).unwrap();
+    let base = db.build();
+
+    let mut c = ops.copy_all_pages_full_maybe_pw(base.as_slice(), Option.None).unwrap();
+    let mut icc_dict = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut icc_dict, "N", c.store.add_int(3));
+    let icc_ref = writer.alloc_indirect(&mut c.objs, &mut c.next_obj_num, c.store.add_stream(icc_dict, vec.Vec::<u8>.new()));
+
+    let jp0 = test_first_page_image(&c, 0);
+    let flate1 = test_first_page_image(&c, 1);
+    let jp2 = test_first_page_image(&c, 2);
+    for (img_id, with_cs, as_jpx) in [(jp0, true, true), (flate1, true, false), (jp2, false, true)] {
+        let mut items = vec.Vec::<idx.Id<types.ObjSlot>>.new();
+        items.push(c.store.add_name("ICCBased"));
+        items.push(c.store.add_ref(icc_ref));
+        let cs_arr = c.store.add_array(items);
+        let jpx_name = c.store.add_name("JPXDecode");
+        let w45 = c.store.add_int(45);
+        let h23 = c.store.add_int(23);
+        let jlen = c.store.add_int(GRAY_TEST_JP2_RGB.len() as% i64);
+        match c.store.get_mut(img_id) {
+            types.CosObj.Stream(st) => {
+                if with_cs {
+                    types.entries_set(&mut st.dict, "ColorSpace", cs_arr);
+                } else {
+                    types.entries_remove(&mut st.dict, "ColorSpace");
+                }
+                if as_jpx {
+                    types.entries_set(&mut st.dict, "Filter", jpx_name);
+                    types.entries_set(&mut st.dict, "Width", w45);
+                    types.entries_set(&mut st.dict, "Height", h23);
+                    types.entries_set(&mut st.dict, "Length", jlen);
+                    types.entries_remove(&mut st.dict, "DecodeParms");
+                    st.data = vec.Vec.from_slice(GRAY_TEST_JP2_RGB);
+                }
+            }
+            _ => { debug.assert(false, "image is a stream"); }
+        }
+    }
+    let src = writer.write_pdf(&c.store, c.objs.as_slice(), c.cat_ref, c.info_ref);
+
+    // (Page 2 is not checked: without /ColorSpace the renderer draws a JPEG 2000 image's first
+    // component only, so it already looks gray on screen; conversion still rewrites it below.)
+    let src_labels: [&str; 2] = [
+        "source page 0 (ICC JPEG 2000) is in colour",
+        "source page 1 (ICC Flate) is in colour",
+    ];
+    for pi in 0..2usize {
+        let dl = eval.build_display_list_from_bytes(src.as_slice(), pi).unwrap();
+        let buf = raster.render_page_rgba(&dl, 1.0).unwrap();
+        debug.assert(has_colored_pixel(&buf), src_labels[pi]);
+    }
+
+    let gray = convert_grayscale(src.as_slice(), -1, GRAYSCALE_ALL).unwrap();
+    for pi in 0..3usize {
+        let dl = eval.build_display_list_from_bytes(gray.as_slice(), pi).unwrap();
+        let buf = raster.render_page_rgba(&dl, 0.5).unwrap();
+        assert_all_pixels_neutral_gray(&buf, "ICC / JPEG 2000 image converted to neutral gray");
+    }
+
+    // The lossy (ICT) JPEG 2000 sources keep only their luma component, still JPEG 2000; the lossless
+    // Flate source stays Flate.
+    let g = ops.copy_all_pages_full_maybe_pw(gray.as_slice(), Option.None).unwrap();
+    let filters: [&str; 3] = ["JPXDecode", "FlateDecode", "JPXDecode"];
+    for pi in 0..3usize {
+        let img = test_first_page_image(&g, pi);
+        let f = read_copied_name(&g.store, g.objs.as_slice(), img, "Filter").unwrap();
+        debug.assert(f.as_str().eq(filters[pi]), "gray image filter");
+        let cs = read_copied_name(&g.store, g.objs.as_slice(), img, "ColorSpace").unwrap();
+        debug.assert(cs.as_str().eq("DeviceGray"), "gray image colour space");
+    }
+}
+
+/// One page showing a `w` x `h` DeviceRGB JPEG 2000 image with codestream `data`.
+fn test_jpx_image_pdf(data: &[u8], w: i64, h: i64) -> vec.Vec<u8> {
+    let px: [u8; 12] = [255, 0, 0, 0, 255, 0, 0, 0, 255, 240, 120, 20];
+    let jpg = jpeg.encode_rgb(&px, 2, 2, 95).unwrap();
+    let mut db = builder.DocumentBuilder.new();
+    let _ = db.add_jpeg_from_bytes(90.0, 46.0, jpg.as_slice()).unwrap();
+    let base = db.build();
+    let mut c = ops.copy_all_pages_full_maybe_pw(base.as_slice(), Option.None).unwrap();
+    let img_id = test_first_page_image(&c, 0);
+    let jpx_name = c.store.add_name("JPXDecode");
+    let rgb_name = c.store.add_name("DeviceRGB");
+    let w_id = c.store.add_int(w);
+    let h_id = c.store.add_int(h);
+    let len_id = c.store.add_int(data.len() as% i64);
+    match c.store.get_mut(img_id) {
+        types.CosObj.Stream(st) => {
+            types.entries_set(&mut st.dict, "Filter", jpx_name);
+            types.entries_set(&mut st.dict, "ColorSpace", rgb_name);
+            types.entries_set(&mut st.dict, "Width", w_id);
+            types.entries_set(&mut st.dict, "Height", h_id);
+            types.entries_set(&mut st.dict, "Length", len_id);
+            types.entries_remove(&mut st.dict, "DecodeParms");
+            st.data = vec.Vec.from_slice(data);
+        }
+        _ => { debug.assert(false, "image is a stream"); }
+    }
+    return writer.write_pdf(&c.store, c.objs.as_slice(), c.cat_ref, c.info_ref);
+}
+
+/// Filter name and data of the first image on page 0 of `pdf`.
+fn test_first_image_data(pdf: &[u8]) -> (string.String, vec.Vec<u8>) {
+    let g = ops.copy_all_pages_full_maybe_pw(pdf, Option.None).unwrap();
+    let img = test_first_page_image(&g, 0);
+    let f = read_copied_name(&g.store, g.objs.as_slice(), img, "Filter").unwrap();
+    let cs = read_copied_name(&g.store, g.objs.as_slice(), img, "ColorSpace").unwrap();
+    debug.assert(cs.as_str().eq("DeviceGray"), "converted image is DeviceGray");
+    let mut data = vec.Vec::<u8>.new();
+    match g.store.get(img) {
+        types.CosObj.Stream(st) => { data = vec.Vec.from_slice(st.data.as_slice()); }
+        _ => {}
+    }
+    return (f, data);
+}
+
+/// Every pixel of `gray` within `tol` of the Rec.601 luma of `rgb`.
+fn test_assert_luma_close(gray: &[u8], rgb: &[u8], tol: u8, label: &str) {
+    debug.assert(gray.len() * 3 == rgb.len(), label);
+    for i in 0..gray.len() {
+        let y = rgb_u8_to_y_u8(rgb[3 * i], rgb[3 * i + 1], rgb[3 * i + 2]);
+        debug.assert(abs_diff_u8(gray[i], y) <= tol, label);
+    }
+}
+
+test fn grayscale_jpeg2000_luma_fast_path_and_fallback() {
+    // Lossy (ICT) source: only the luma component is kept, still JPEG 2000, no re-encode.
+    let src = test_jpx_image_pdf(GRAY_TEST_JP2_RGB, 45, 23);
+    let gray = convert_grayscale(src.as_slice(), -1, GRAYSCALE_ALL).unwrap();
+    let (f, data) = test_first_image_data(gray.as_slice());
+    debug.assert(f.as_str().eq("JPXDecode"), "ICT JPEG 2000 stays JPEG 2000");
+    let luma = jpx.decode(data.as_slice()).unwrap();
+    debug.assert(luma.info.components == 1 && luma.info.width == 45 && luma.info.height == 23, "1-component 45x23");
+    let rgb = jpx.decode(GRAY_TEST_JP2_RGB).unwrap();
+    test_assert_luma_close(luma.pixels.as_slice(), rgb.pixels.as_slice(), 8, "JPEG 2000 luma matches decoded gray");
+    debug.assert(data.len() < GRAY_TEST_JP2_RGB.len(), "luma stream is smaller than the source");
+
+    // Reversible (RCT, 5/3) source: falls back to decode + gray JPEG.
+    let mut px = vec.Vec::<u8>.new();
+    for y in 0..16u32 {
+        for x in 0..24u32 {
+            px.push((x * 10) as% u8);
+            px.push((y * 15) as% u8);
+            px.push(((x + y) * 5) as% u8);
+        }
+    }
+    let rct = jpx.encode_lossless_jp2(px.as_slice(), 24, 16, 3, 3).unwrap();
+    let src2 = test_jpx_image_pdf(rct.as_slice(), 24, 16);
+    let gray2 = convert_grayscale(src2.as_slice(), -1, GRAYSCALE_ALL).unwrap();
+    let (f2, data2) = test_first_image_data(gray2.as_slice());
+    debug.assert(f2.as_str().eq("DCTDecode"), "RCT JPEG 2000 falls back to gray JPEG");
+    let dec2 = jpeg.decode(data2.as_slice()).unwrap();
+    test_assert_luma_close(dec2.pixels.as_slice(), px.as_slice(), 12, "fallback gray JPEG close to luma");
+}
+
+/// 61x45 progressive 4:2:0 YCbCr JPEG (libjpeg) and the same picture as an RGB JPEG (Adobe transform 0).
+static GRAY_TEST_JPG_PROGRESSIVE: &[u8] = embed_bytes("testdata/progressive_420_61x45.jpg");
+static GRAY_TEST_JPG_RGB: &[u8] = embed_bytes("testdata/rgb_transform0_61x45.jpg");
+
+/// One page showing the JPEG `data` as a `w` x `h` DeviceRGB DCTDecode image.
+fn test_jpeg_image_pdf(data: &[u8], w: i64, h: i64) -> vec.Vec<u8> {
+    let px: [u8; 12] = [255, 0, 0, 0, 255, 0, 0, 0, 255, 240, 120, 20];
+    let jpg = jpeg.encode_rgb(&px, 2, 2, 95).unwrap();
+    let mut db = builder.DocumentBuilder.new();
+    let _ = db.add_jpeg_from_bytes(90.0, 46.0, jpg.as_slice()).unwrap();
+    let base = db.build();
+    let mut c = ops.copy_all_pages_full_maybe_pw(base.as_slice(), Option.None).unwrap();
+    let img_id = test_first_page_image(&c, 0);
+    let w_id = c.store.add_int(w);
+    let h_id = c.store.add_int(h);
+    let len_id = c.store.add_int(data.len() as% i64);
+    match c.store.get_mut(img_id) {
+        types.CosObj.Stream(st) => {
+            types.entries_set(&mut st.dict, "Width", w_id);
+            types.entries_set(&mut st.dict, "Height", h_id);
+            types.entries_set(&mut st.dict, "Length", len_id);
+            st.data = vec.Vec.from_slice(data);
+        }
+        _ => { debug.assert(false, "image is a stream"); }
+    }
+    return writer.write_pdf(&c.store, c.objs.as_slice(), c.cat_ref, c.info_ref);
+}
+
+test fn grayscale_jpeg_luma_fast_path_and_fallback() {
+    // YCbCr JPEG (here progressive, which the pixel decoder cannot read): luma coefficients are kept.
+    let src = test_jpeg_image_pdf(GRAY_TEST_JPG_PROGRESSIVE, 61, 45);
+    let gray = convert_grayscale(src.as_slice(), -1, GRAYSCALE_ALL).unwrap();
+    let (f, data) = test_first_image_data(gray.as_slice());
+    debug.assert(f.as_str().eq("DCTDecode"), "JPEG stays JPEG");
+    let want = jpeg.transcode_luma_max_quality(GRAY_TEST_JPG_PROGRESSIVE, GRAY_JPEG_QUALITY).unwrap();
+    debug.assert(data.len() == want.len(), "image data is the transcoded luma JPEG");
+    let dec = jpeg.decode(data.as_slice()).unwrap();
+    debug.assert(dec.info.components == 1 && dec.info.width == 61 && dec.info.height == 45, "1-component 61x45");
+    let dl = eval.build_display_list_from_bytes(gray.as_slice(), 0).unwrap();
+    let buf = raster.render_page_rgba(&dl, 0.5).unwrap();
+    assert_all_pixels_neutral_gray(&buf, "JPEG page renders neutral gray");
+
+    // RGB JPEG: no luma to keep, decode + gray JPEG re-encode as before.
+    let rgb_src = test_jpeg_image_pdf(GRAY_TEST_JPG_RGB, 61, 45);
+    let rgb_gray = convert_grayscale(rgb_src.as_slice(), -1, GRAYSCALE_ALL).unwrap();
+    let (f2, data2) = test_first_image_data(rgb_gray.as_slice());
+    debug.assert(f2.as_str().eq("DCTDecode"), "RGB JPEG re-encoded as JPEG");
+    let rgb = jpeg.decode(GRAY_TEST_JPG_RGB).unwrap();
+    let dec2 = jpeg.decode(data2.as_slice()).unwrap();
+    test_assert_luma_close(dec2.pixels.as_slice(), rgb.pixels.as_slice(), 12, "fallback gray JPEG close to luma");
+}

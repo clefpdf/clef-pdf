@@ -1,0 +1,392 @@
+// PDF 1.7 page geometry boxes (/MediaBox, /CropBox, /BleedBox, /TrimBox, /ArtBox),
+// /Rotate, and /UserUnit inspection.
+// Pure PDF/COS processing — zero OS/IO syscalls.
+
+import cos.doc;
+import cos.encrypt;
+import cos.types;
+import cos.writer;
+import doc.builder;
+import doc.ops;
+import error;
+import std.debug;
+import std.idx;
+import std.map;
+import std.mem;
+import std.vec;
+
+pub const BOX_FLAG_CROP: u32 = 1;
+pub const BOX_FLAG_BLEED: u32 = 2;
+pub const BOX_FLAG_TRIM: u32 = 4;
+pub const BOX_FLAG_ART: u32 = 8;
+pub const BOX_FLAG_USER_UNIT: u32 = 16;
+
+pub struct PageBoxes {
+    pub present_flags: u32,
+    pub rotation: i32,
+    pub user_unit: f64,
+    pub media_box: ops.Rect,
+    pub crop_box: ops.Rect,
+    pub bleed_box: ops.Rect,
+    pub trim_box: ops.Rect,
+    pub art_box: ops.Rect,
+}
+
+impl Copy for PageBoxes {}
+
+fn obj_as_finite_f64(store: &types.CosStore, id: idx.Id<types.ObjSlot>) -> Option<f64> {
+    let v = store.obj_as_f64(id)?;
+    return if v.is_finite() then Option.Some(v) else Option.None;
+}
+
+fn dict_get_rect_resolved(
+    d: &mut doc.PdfDocument,
+    dict_id: idx.Id<types.ObjSlot>,
+    key: &str,
+) -> Result<Option<ops.Rect>, error.PdfError> {
+    let Option.Some(raw_id) = d.store.dict_get(dict_id, key) else {
+        return Result.Ok(Option.None);
+    };
+    let arr_id = d.resolve_obj_id(raw_id)?;
+    let mut elem_ids = vec.Vec::<idx.Id<types.ObjSlot>>.new();
+    match d.store.get(arr_id) {
+        types.CosObj.Array(arr) => {
+            if arr.len() < 4 {
+                return Result.Ok(Option.None);
+            }
+            for i in 0..4usize {
+                elem_ids.push(arr[i]);
+            }
+        }
+        _ => {
+            return Result.Ok(Option.None);
+        }
+    }
+    let mut vals: [f64; 4] = [0.0; 4];
+    for i in 0..4usize {
+        let rid = d.resolve_obj_id(elem_ids[i])?;
+        let Option.Some(v) = obj_as_finite_f64(&d.store, rid) else {
+            return Result.Ok(Option.None);
+        };
+        vals[i] = v;
+    }
+    return Result.Ok(
+        Option.Some(
+            ops.Rect.{
+                llx: vals[0].min(vals[2]),
+                lly: vals[1].min(vals[3]),
+                urx: vals[0].max(vals[2]),
+                ury: vals[1].max(vals[3]),
+            },
+        ),
+    );
+}
+
+rec fn collect_page_boxes_rec(
+    d: &mut doc.PdfDocument,
+    node_ref: types.ObjRef,
+    inh_mbox: Option<ops.Rect>,
+    inh_cbox: Option<ops.Rect>,
+    inh_rot: i32,
+    visited: &mut map.HashMap<u32, bool>,
+    out: &mut vec.Vec<PageBoxes>,
+    depth: u32,
+) -> Result<(), error.PdfError> {
+    if depth > 128 || visited.contains_key(&node_ref.num) {
+        return Result.Ok(());
+    }
+    let _ = visited.insert(node_ref.num, true);
+
+    let Result.Ok(node_id) = d.get_object(node_ref.num) else {
+        return Result.Ok(());
+    };
+    let mut is_page = false;
+    if doc.is_page_leaf(&d.store, node_id) {
+        is_page = true;
+    }
+
+    let mut cur_mbox = inh_mbox;
+    match dict_get_rect_resolved(d, node_id, "MediaBox")? {
+        Option.Some(r) => { cur_mbox = Option.Some(r); }
+        Option.None => {}
+    }
+
+    let mut cur_cbox = inh_cbox;
+    match dict_get_rect_resolved(d, node_id, "CropBox")? {
+        Option.Some(r) => { cur_cbox = Option.Some(r); }
+        Option.None => {}
+    }
+
+    let mut cur_rot = inh_rot;
+    match d.store.dict_get(node_id, "Rotate") {
+        Option.Some(rot_raw) => {
+            let rot_id = d.resolve_obj_id(rot_raw)?;
+            match d.store.obj_as_i32(rot_id) {
+                Option.Some(rv) => { cur_rot = rv; }
+                Option.None => {}
+            }
+        }
+        Option.None => {}
+    }
+
+    if is_page {
+        let mut present_flags: u32 = 0;
+        let mbox = match cur_mbox {
+            Option.Some(b) => b,
+            Option.None => ops.Rect.{ llx: 0.0, lly: 0.0, urx: 612.0, ury: 792.0 },
+        };
+        let mut cbox = mbox;
+        match cur_cbox {
+            Option.Some(b) => {
+                present_flags = present_flags | BOX_FLAG_CROP;
+                cbox = b;
+            }
+            Option.None => {}
+        }
+        let mut bleed_box = cbox;
+        match dict_get_rect_resolved(d, node_id, "BleedBox")? {
+            Option.Some(b) => {
+                present_flags = present_flags | BOX_FLAG_BLEED;
+                bleed_box = b;
+            }
+            Option.None => {}
+        }
+        let mut trim_box = cbox;
+        match dict_get_rect_resolved(d, node_id, "TrimBox")? {
+            Option.Some(b) => {
+                present_flags = present_flags | BOX_FLAG_TRIM;
+                trim_box = b;
+            }
+            Option.None => {}
+        }
+        let mut art_box = cbox;
+        match dict_get_rect_resolved(d, node_id, "ArtBox")? {
+            Option.Some(b) => {
+                present_flags = present_flags | BOX_FLAG_ART;
+                art_box = b;
+            }
+            Option.None => {}
+        }
+        let mut user_unit: f64 = 1.0;
+        match d.store.dict_get(node_id, "UserUnit") {
+            Option.Some(uu_raw) => {
+                let uu_id = d.resolve_obj_id(uu_raw)?;
+                match obj_as_finite_f64(&d.store, uu_id) {
+                    Option.Some(v) => {
+                        if v > 0.0 {
+                            user_unit = v;
+                            present_flags = present_flags | BOX_FLAG_USER_UNIT;
+                        }
+                    }
+                    Option.None => {}
+                }
+            }
+            Option.None => {}
+        }
+
+        out.push(
+            PageBoxes.{
+                present_flags: present_flags,
+                rotation: cur_rot,
+                user_unit: user_unit,
+                media_box: mbox,
+                crop_box: cbox,
+                bleed_box: bleed_box,
+                trim_box: trim_box,
+                art_box: art_box,
+            },
+        );
+        return Result.Ok(());
+    }
+
+    let mut kid_refs = vec.Vec::<types.ObjRef>.new();
+    match d.store.dict_get(node_id, "Kids") {
+        Option.Some(k_id) => {
+            let kids_resolved = d.resolve_obj_id(k_id).unwrap_or(k_id);
+            match d.store.get(kids_resolved) {
+                types.CosObj.Array(arr) => {
+                    for item in arr {
+                        match d.store.get(*item) {
+                            types.CosObj.Ref(r) => { kid_refs.push(*r); }
+                            _ => {}
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        Option.None => {}
+    }
+
+    for kr in &kid_refs {
+        collect_page_boxes_rec(
+            d,
+            *kr,
+            cur_mbox,
+            cur_cbox,
+            cur_rot,
+            visited,
+            out,
+            depth + 1,
+        )?;
+    }
+    return Result.Ok(());
+}
+
+pub fn read_page_boxes_from_doc(
+    d: &mut doc.PdfDocument,
+) -> Result<vec.Vec<PageBoxes>, error.PdfError> {
+    // Runs page-tree recovery (once) if the tree is broken, so this walk sees the same pages.
+    let _ = d.page_count();
+    let mut out = vec.Vec::<PageBoxes>.new();
+    let Option.Some(root_ref) = d.trailer_ref("Root") else {
+        return Result.Ok(out);
+    };
+    let cat_id = d.get_object(root_ref.num)?;
+    let Option.Some(pages_ref) = d.store.dict_get_ref(cat_id, "Pages") else {
+        return Result.Ok(out);
+    };
+    let mut visited = map.HashMap::<u32, bool>.new();
+    collect_page_boxes_rec(
+        d,
+        pages_ref,
+        Option.None,
+        Option.None,
+        0,
+        &mut visited,
+        &mut out,
+        0,
+    )?;
+    return Result.Ok(out);
+}
+
+pub fn read_page_boxes_maybe_pw(
+    pdf_bytes: &[u8],
+    password: Option<&[u8]>,
+) -> Result<vec.Vec<PageBoxes>, error.PdfError> {
+    let mut d = doc.open_maybe_with_password(vec.Vec.from_slice(pdf_bytes), password)?;
+    return read_page_boxes_from_doc(&mut d);
+}
+
+pub fn read_page_boxes(pdf_bytes: &[u8]) -> Result<vec.Vec<PageBoxes>, error.PdfError> {
+    return read_page_boxes_maybe_pw(pdf_bytes, Option.None);
+}
+
+// ---- Unit tests ----
+
+fn make_test_rect(store: &mut types.CosStore, x0: f64, y0: f64, x1: f64, y1: f64) -> idx.Id<types.ObjSlot> {
+    let arr = vec.Vec.from_slice(&[store.add_real(x0), store.add_real(y0), store.add_real(x1), store.add_real(y1)]);
+    return store.add_array(arr);
+}
+
+fn rect_close(a: ops.Rect, x0: f64, y0: f64, x1: f64, y1: f64) -> bool {
+    let dx0 = if a.llx > x0 then a.llx - x0 else x0 - a.llx;
+    let dy0 = if a.lly > y0 then a.lly - y0 else y0 - a.lly;
+    let dx1 = if a.urx > x1 then a.urx - x1 else x1 - a.urx;
+    let dy1 = if a.ury > y1 then a.ury - y1 else y1 - a.ury;
+    return dx0 < 0.01 && dy0 < 0.01 && dx1 < 0.01 && dy1 < 0.01;
+}
+
+test fn page_boxes_explicit_inherited_userunit_rotate_and_encrypted() {
+    // Build a 3-page PDF with nested /Pages nodes:
+    // Root Pages (MediaBox=[0 0 600 800], CropBox=[10 10 590 790], Rotate=90)
+    //   Page 0: explicit all 5 boxes + UserUnit=2.5 + Rotate=180
+    //   SubPages (MediaBox=[0 0 400 500], no CropBox override -> inherits [10 10 590 790], Rotate=270)
+    //     Page 1: inherits MediaBox=[0 0 400 500], CropBox=[10 10 590 790], Rotate=270; no Bleed/Trim/Art/UserUnit
+    //   Page 2 (in a separate SubPages with NO CropBox anywhere): inherits Root MediaBox=[0 0 600 800] if root had no CropBox...
+    // Actually let's test omitted CropBox defaulting to MediaBox on a separate builder PDF too!
+    let mut store = types.CosStore.new();
+    let mut objs = vec.Vec::<writer.IndirectObj>.new();
+    let r_cat = types.ObjRef.{ num: 1, gen: 0 };
+    let r_root_pages = types.ObjRef.{ num: 2, gen: 0 };
+    let r_p0 = types.ObjRef.{ num: 3, gen: 0 };
+    let r_sub_pages = types.ObjRef.{ num: 4, gen: 0 };
+    let r_p1 = types.ObjRef.{ num: 5, gen: 0 };
+
+    let mut cat = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut cat, "Type", store.add_name("Catalog"));
+    types.entries_set(&mut cat, "Pages", store.add_ref(r_root_pages));
+    objs.push(writer.IndirectObj.{ obj_ref: r_cat, id: store.add_dict(cat) });
+
+    let mut root_kids = vec.Vec::<idx.Id<types.ObjSlot>>.new();
+    root_kids.push(store.add_ref(r_p0));
+    root_kids.push(store.add_ref(r_sub_pages));
+    let mut root_pages = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut root_pages, "Type", store.add_name("Pages"));
+    types.entries_set(&mut root_pages, "Kids", store.add_array(root_kids));
+    types.entries_set(&mut root_pages, "Count", store.add_int(2));
+    types.entries_set(&mut root_pages, "MediaBox", make_test_rect(&mut store, 0.0, 0.0, 600.0, 800.0));
+    types.entries_set(&mut root_pages, "CropBox", make_test_rect(&mut store, 10.0, 10.0, 590.0, 790.0));
+    types.entries_set(&mut root_pages, "Rotate", store.add_int(90));
+    objs.push(writer.IndirectObj.{ obj_ref: r_root_pages, id: store.add_dict(root_pages) });
+
+    // Page 0: all 5 boxes + UserUnit=2.5 + Rotate=180
+    let mut p0 = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut p0, "Type", store.add_name("Page"));
+    types.entries_set(&mut p0, "Parent", store.add_ref(r_root_pages));
+    types.entries_set(&mut p0, "MediaBox", make_test_rect(&mut store, 0.0, 0.0, 500.0, 700.0));
+    types.entries_set(&mut p0, "CropBox", make_test_rect(&mut store, 20.0, 20.0, 480.0, 680.0));
+    types.entries_set(&mut p0, "BleedBox", make_test_rect(&mut store, 15.0, 15.0, 485.0, 685.0));
+    types.entries_set(&mut p0, "TrimBox", make_test_rect(&mut store, 25.0, 25.0, 475.0, 675.0));
+    types.entries_set(&mut p0, "ArtBox", make_test_rect(&mut store, 30.0, 30.0, 470.0, 670.0));
+    types.entries_set(&mut p0, "UserUnit", store.add_real(2.5));
+    types.entries_set(&mut p0, "Rotate", store.add_int(180));
+    objs.push(writer.IndirectObj.{ obj_ref: r_p0, id: store.add_dict(p0) });
+
+    // SubPages: overrides MediaBox and Rotate, inherits CropBox from Root Pages
+    let mut sub_kids = vec.Vec::<idx.Id<types.ObjSlot>>.new();
+    sub_kids.push(store.add_ref(r_p1));
+    let mut sub_pages = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut sub_pages, "Type", store.add_name("Pages"));
+    types.entries_set(&mut sub_pages, "Parent", store.add_ref(r_root_pages));
+    types.entries_set(&mut sub_pages, "Kids", store.add_array(sub_kids));
+    types.entries_set(&mut sub_pages, "Count", store.add_int(1));
+    types.entries_set(&mut sub_pages, "MediaBox", make_test_rect(&mut store, 0.0, 0.0, 400.0, 500.0));
+    types.entries_set(&mut sub_pages, "Rotate", store.add_int(270));
+    objs.push(writer.IndirectObj.{ obj_ref: r_sub_pages, id: store.add_dict(sub_pages) });
+
+    // Page 1: inherits MediaBox=[0 0 400 500], CropBox=[10 10 590 790], Rotate=270
+    let mut p1 = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut p1, "Type", store.add_name("Page"));
+    types.entries_set(&mut p1, "Parent", store.add_ref(r_sub_pages));
+    objs.push(writer.IndirectObj.{ obj_ref: r_p1, id: store.add_dict(p1) });
+
+    let pdf_bytes = writer.write_pdf(&store, objs.as_slice(), r_cat, Option.None);
+    let boxes = read_page_boxes(pdf_bytes.as_slice()).unwrap();
+    debug.assert(boxes.len() == 2, "2 pages read");
+
+    let b0 = boxes[0];
+    let all_flags = BOX_FLAG_CROP | BOX_FLAG_BLEED | BOX_FLAG_TRIM | BOX_FLAG_ART | BOX_FLAG_USER_UNIT;
+    debug.assert(b0.present_flags == all_flags, "page 0 all 5 flags set");
+    debug.assert(b0.rotation == 180, "page 0 rotation 180");
+    debug.assert(b0.user_unit > 2.49 && b0.user_unit < 2.51, "page 0 UserUnit 2.5");
+    debug.assert(rect_close(b0.media_box, 0.0, 0.0, 500.0, 700.0), "page 0 MediaBox");
+    debug.assert(rect_close(b0.crop_box, 20.0, 20.0, 480.0, 680.0), "page 0 CropBox");
+    debug.assert(rect_close(b0.bleed_box, 15.0, 15.0, 485.0, 685.0), "page 0 BleedBox");
+    debug.assert(rect_close(b0.trim_box, 25.0, 25.0, 475.0, 675.0), "page 0 TrimBox");
+    debug.assert(rect_close(b0.art_box, 30.0, 30.0, 470.0, 670.0), "page 0 ArtBox");
+
+    let b1 = boxes[1];
+    debug.assert(b1.present_flags == BOX_FLAG_CROP, "page 1 inherited CropBox flag only");
+    debug.assert(b1.rotation == 270, "page 1 inherited rotation 270");
+    debug.assert(b1.user_unit == 1.0, "page 1 default UserUnit 1.0");
+    debug.assert(rect_close(b1.media_box, 0.0, 0.0, 400.0, 500.0), "page 1 inherited MediaBox");
+    debug.assert(rect_close(b1.crop_box, 10.0, 10.0, 590.0, 790.0), "page 1 inherited CropBox");
+    debug.assert(rect_close(b1.bleed_box, 10.0, 10.0, 590.0, 790.0), "page 1 BleedBox defaults to CropBox");
+    debug.assert(rect_close(b1.trim_box, 10.0, 10.0, 590.0, 790.0), "page 1 TrimBox defaults to CropBox");
+    debug.assert(rect_close(b1.art_box, 10.0, 10.0, 590.0, 790.0), "page 1 ArtBox defaults to CropBox");
+
+    // Encrypted PDF test + omitted CropBox defaulting to MediaBox
+    let mut db = builder.DocumentBuilder.new();
+    let _ = db.add_page(612.0, 792.0, mem.str_bytes("BT /F1 12 Tf 72 720 Td (Box) Tj ET\n"));
+    let plain = db.build();
+    let plain_boxes = read_page_boxes(plain.as_slice()).unwrap();
+    debug.assert(plain_boxes.len() == 1 && plain_boxes[0].present_flags == 0, "omitted CropBox -> flags 0");
+    debug.assert(rect_close(plain_boxes[0].crop_box, 0.0, 0.0, 612.0, 792.0), "omitted CropBox defaults to MediaBox");
+
+    let pw = mem.str_bytes("box-pw");
+    let enc = encrypt.encrypt_pdf(pdf_bytes.as_slice(), pw, pw, -4, true).unwrap();
+    debug.assert(read_page_boxes(enc.as_slice()).is_err(), "encrypted PDF without password fails");
+    let enc_boxes = read_page_boxes_maybe_pw(enc.as_slice(), Option.Some(pw)).unwrap();
+    debug.assert(enc_boxes.len() == 2 && enc_boxes[0].present_flags == all_flags, "encrypted PDF with password succeeds");
+}

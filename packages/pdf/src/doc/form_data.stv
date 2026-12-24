@@ -1,0 +1,917 @@
+// AcroForm data export and import in JSON and Adobe XFDF formats.
+// Pure PDF/COS processing — zero OS/IO syscalls.
+
+import chars;
+import cos.encrypt;
+import cos.writer;
+import doc.builder;
+import doc.form;
+import doc.ops;
+import error;
+import std.debug;
+import std.map;
+import std.mem;
+import std.string;
+import std.vec;
+
+pub const FORM_DATA_JSON: u32 = 0;
+pub const FORM_DATA_XFDF: u32 = 1;
+
+fn push_utf8_codepoint(out: &mut vec.Vec<u8>, cp: u32) -> bool {
+    if cp > 0x10_FFFF || (cp >= 0xD800 && cp <= 0xDFFF) {
+        return false;
+    }
+    if cp <= 0x7F {
+        out.push(cp as% u8);
+    } else if cp <= 0x7FF {
+        out.push((0xC0 | (cp >> 6)) as% u8);
+        out.push((0x80 | (cp & 0x3F)) as% u8);
+    } else if cp <= 0xFFFF {
+        out.extend_from_slice(&[(0xE0 | (cp >> 12)) as% u8, (0x80 | ((cp >> 6) & 0x3F)) as% u8, (0x80 | (cp & 0x3F)) as% u8]);
+    } else {
+        out.extend_from_slice(&[
+            (0xF0 | (cp >> 18)) as% u8,
+            (0x80 | ((cp >> 12) & 0x3F)) as% u8,
+            (0x80 | ((cp >> 6) & 0x3F)) as% u8,
+            (0x80 | (cp & 0x3F)) as% u8,
+        ]);
+    }
+    return true;
+}
+
+fn bytes_to_string(buf: vec.Vec<u8>) -> Result<string.String, error.PdfError> {
+    return string.String.from_utf8(buf).map_err(fn(_e: vec.Vec<u8>) -> error.PdfError {
+        return error.PdfError.InvalidSyntax;
+    });
+}
+
+fn collect_unique_field_pairs(fields: &[form.FormField]) -> vec.Vec<(string.String, string.String)> {
+    let mut pairs = vec.Vec::<(string.String, string.String)>.with_capacity(fields.len());
+    let mut seen = map.HashMap::<string.String, bool>.new();
+    for field in fields {
+        let name_str = field.name.as_str();
+        if !seen.contains_key(&field.name) {
+            let _ = seen.insert(string.String.from_str(name_str), true);
+            pairs.push((
+                string.String.from_str(name_str),
+                string.String.from_str(field.value.as_str()),
+            ));
+        }
+    }
+    return pairs;
+}
+
+// ---- JSON Export ----
+
+fn push_json_escaped(out: &mut vec.Vec<u8>, s: &str) {
+    out.push(0x22); // '"'
+    let bytes = mem.str_bytes(s);
+    for b_ref in bytes {
+        let b = *b_ref;
+        if b == 0x22 {
+            writer.push_bytes(out, "\\\"");
+        } else if b == 0x5C {
+            writer.push_bytes(out, "\\\\");
+        } else if b == 0x0A {
+            writer.push_bytes(out, "\\n");
+        } else if b == 0x0D {
+            writer.push_bytes(out, "\\r");
+        } else if b == 0x09 {
+            writer.push_bytes(out, "\\t");
+        } else if b < 0x20 {
+            writer.push_bytes(out, "\\u00");
+            out.push(chars.hex_upper(b >> 4));
+            out.push(chars.hex_upper(b & 0x0F));
+        } else {
+            out.push(b);
+        }
+    }
+    out.push(0x22);
+}
+
+pub fn export_form_data_json_maybe_pw(
+    pdf_bytes: &[u8],
+    password: Option<&[u8]>,
+) -> Result<string.String, error.PdfError> {
+    let fields = form.read_form_fields_maybe_pw(pdf_bytes, password)?;
+    let pairs = collect_unique_field_pairs(fields.as_slice());
+
+    let mut out = vec.Vec::<u8>.new();
+    if pairs.is_empty() {
+        writer.push_bytes(&mut out, "{}\n");
+        return bytes_to_string(out);
+    }
+
+    writer.push_bytes(&mut out, "{\n");
+    for i in 0..pairs.len() {
+        writer.push_bytes(&mut out, "  ");
+        push_json_escaped(&mut out, pairs[i].0.as_str());
+        writer.push_bytes(&mut out, ": ");
+        push_json_escaped(&mut out, pairs[i].1.as_str());
+        if i + 1 < pairs.len() {
+            out.push(0x2C); // ','
+        }
+        out.push(chars.LF);
+    }
+    writer.push_bytes(&mut out, "}\n");
+    return bytes_to_string(out);
+}
+
+pub fn export_form_data_json(pdf_bytes: &[u8]) -> Result<string.String, error.PdfError> {
+    return export_form_data_json_maybe_pw(pdf_bytes, Option.None);
+}
+
+// ---- XFDF Export ----
+
+fn push_xml_escaped(out: &mut vec.Vec<u8>, s: &str) {
+    let bytes = mem.str_bytes(s);
+    for b_ref in bytes {
+        let b = *b_ref;
+        if b == 0x26 {
+            writer.push_bytes(out, "&amp;");
+        } else if b == 0x3C {
+            writer.push_bytes(out, "&lt;");
+        } else if b == 0x3E {
+            writer.push_bytes(out, "&gt;");
+        } else if b == 0x22 {
+            writer.push_bytes(out, "&quot;");
+        } else if b == 0x27 {
+            writer.push_bytes(out, "&apos;");
+        } else {
+            out.push(b);
+        }
+    }
+}
+
+pub fn export_form_data_xfdf_maybe_pw(
+    pdf_bytes: &[u8],
+    password: Option<&[u8]>,
+) -> Result<string.String, error.PdfError> {
+    let fields = form.read_form_fields_maybe_pw(pdf_bytes, password)?;
+    let pairs = collect_unique_field_pairs(fields.as_slice());
+
+    let mut out = vec.Vec::<u8>.new();
+    writer.push_bytes(&mut out, "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
+    writer.push_bytes(&mut out, "<xfdf xmlns=\"http://ns.adobe.com/xfdf/\" xml:space=\"preserve\"><fields>\n");
+    for pair in &pairs {
+        writer.push_bytes(&mut out, "  <field name=\"");
+        push_xml_escaped(&mut out, pair.0.as_str());
+        writer.push_bytes(&mut out, "\"><value>");
+        push_xml_escaped(&mut out, pair.1.as_str());
+        writer.push_bytes(&mut out, "</value></field>\n");
+    }
+    writer.push_bytes(&mut out, "</fields></xfdf>\n");
+    return bytes_to_string(out);
+}
+
+pub fn export_form_data_xfdf(pdf_bytes: &[u8]) -> Result<string.String, error.PdfError> {
+    return export_form_data_xfdf_maybe_pw(pdf_bytes, Option.None);
+}
+
+// ---- JSON Parser ----
+
+fn is_ascii_ws(b: u8) -> bool {
+    return b == 0x20 || b == 0x09 || b == 0x0A || b == 0x0D;
+}
+
+fn skip_ws(b: &[u8], pos: &mut usize) {
+    while *pos < b.len() && is_ascii_ws(b[*pos]) {
+        *pos = *pos + 1;
+    }
+}
+
+fn parse_hex4(b: &[u8], pos: usize) -> Result<u32, error.PdfError> {
+    if pos + 4 > b.len() {
+        return Result.Err(error.PdfError.InvalidSyntax);
+    }
+    let mut val: u32 = 0;
+    for i in 0..4usize {
+        let Option.Some(d) = chars.hex_val(b[pos + i]) else {
+            return Result.Err(error.PdfError.InvalidSyntax);
+        };
+        val = (val << 4) | (d as u32);
+    }
+    return Result.Ok(val);
+}
+
+fn parse_json_string(b: &[u8], pos: &mut usize) -> Result<string.String, error.PdfError> {
+    if *pos >= b.len() || b[*pos] != 0x22 {
+        return Result.Err(error.PdfError.InvalidSyntax);
+    }
+    *pos = *pos + 1;
+    let mut out = vec.Vec::<u8>.new();
+    while *pos < b.len() {
+        let ch = b[*pos];
+        if ch == 0x22 {
+            *pos = *pos + 1;
+            return bytes_to_string(out);
+        }
+        if ch < 0x20 {
+            return Result.Err(error.PdfError.InvalidSyntax);
+        }
+        if ch == 0x5C {
+            *pos = *pos + 1;
+            if *pos >= b.len() {
+                return Result.Err(error.PdfError.InvalidSyntax);
+            }
+            let esc = b[*pos];
+            *pos = *pos + 1;
+            if esc == 0x22 {
+                out.push(0x22);
+            } else if esc == 0x5C {
+                out.push(0x5C);
+            } else if esc == 0x2F {
+                out.push(0x2F);
+            } else if esc == 0x62 {
+                out.push(0x08);
+            } else if esc == 0x66 {
+                out.push(0x0C);
+            } else if esc == 0x6E {
+                out.push(0x0A);
+            } else if esc == 0x72 {
+                out.push(0x0D);
+            } else if esc == 0x74 {
+                out.push(0x09);
+            } else if esc == 0x75 {
+                let cp1 = parse_hex4(b, *pos)?;
+                *pos = *pos + 4;
+                if cp1 >= 0xD800 && cp1 <= 0xDBFF {
+                    if *pos + 2 > b.len() || b[*pos] != 0x5C || b[*pos + 1] != 0x75 {
+                        return Result.Err(error.PdfError.InvalidSyntax);
+                    }
+                    *pos = *pos + 2;
+                    let cp2 = parse_hex4(b, *pos)?;
+                    *pos = *pos + 4;
+                    if cp2 < 0xDC00 || cp2 > 0xDFFF {
+                        return Result.Err(error.PdfError.InvalidSyntax);
+                    }
+                    let full = 0x10000 + (((cp1 - 0xD800) << 10) | (cp2 - 0xDC00));
+                    if !push_utf8_codepoint(&mut out, full) {
+                        return Result.Err(error.PdfError.InvalidSyntax);
+                    }
+                } else {
+                    if !push_utf8_codepoint(&mut out, cp1) {
+                        return Result.Err(error.PdfError.InvalidSyntax);
+                    }
+                }
+            } else {
+                return Result.Err(error.PdfError.InvalidSyntax);
+            }
+        } else {
+            out.push(ch);
+            *pos = *pos + 1;
+        }
+    }
+    return Result.Err(error.PdfError.InvalidSyntax);
+}
+
+fn parse_json_number_str(b: &[u8], pos: &mut usize) -> Result<string.String, error.PdfError> {
+    let start = *pos;
+    if *pos < b.len() && b[*pos] == 0x2D {
+        *pos = *pos + 1;
+    }
+    if *pos >= b.len() || !chars.is_digit(b[*pos]) {
+        return Result.Err(error.PdfError.InvalidSyntax);
+    }
+    if b[*pos] == chars.ZERO {
+        *pos = *pos + 1;
+    } else {
+        while *pos < b.len() && chars.is_digit(b[*pos]) {
+            *pos = *pos + 1;
+        }
+    }
+    if *pos < b.len() && b[*pos] == chars.DOT {
+        *pos = *pos + 1;
+        if *pos >= b.len() || !chars.is_digit(b[*pos]) {
+            return Result.Err(error.PdfError.InvalidSyntax);
+        }
+        while *pos < b.len() && chars.is_digit(b[*pos]) {
+            *pos = *pos + 1;
+        }
+    }
+    if *pos < b.len() && (b[*pos] == 0x65 || b[*pos] == 0x45) {
+        *pos = *pos + 1;
+        if *pos < b.len() && (b[*pos] == chars.PLUS || b[*pos] == chars.MINUS) {
+            *pos = *pos + 1;
+        }
+        if *pos >= b.len() || !chars.is_digit(b[*pos]) {
+            return Result.Err(error.PdfError.InvalidSyntax);
+        }
+        while *pos < b.len() && chars.is_digit(b[*pos]) {
+            *pos = *pos + 1;
+        }
+    }
+    let mut out = vec.Vec::<u8>.with_capacity(*pos - start);
+    out.extend_from_slice(&b[start..*pos]);
+    return bytes_to_string(out);
+}
+
+fn match_literal(b: &[u8], pos: &mut usize, lit: &str) -> bool {
+    let lb = mem.str_bytes(lit);
+    if *pos + lb.len() <= b.len() && b[*pos..(*pos + lb.len())].eq(lb) {
+        *pos = *pos + lb.len();
+        return true;
+    }
+    return false;
+}
+
+fn parse_json_value_as_string(b: &[u8], pos: &mut usize) -> Result<string.String, error.PdfError> {
+    skip_ws(b, pos);
+    if *pos >= b.len() {
+        return Result.Err(error.PdfError.InvalidSyntax);
+    }
+    let ch = b[*pos];
+    if ch == 0x22 {
+        return parse_json_string(b, pos);
+    }
+    if match_literal(b, pos, "true") {
+        return Result.Ok(string.String.from_str("Yes"));
+    }
+    if match_literal(b, pos, "false") {
+        return Result.Ok(string.String.from_str("Off"));
+    }
+    if match_literal(b, pos, "null") {
+        return Result.Ok(string.String.new());
+    }
+    if ch == chars.MINUS || chars.is_digit(ch) {
+        return parse_json_number_str(b, pos);
+    }
+    return Result.Err(error.PdfError.InvalidSyntax);
+}
+
+pub fn parse_form_data_json(json_str: &str) -> Result<vec.Vec<(string.String, string.String)>, error.PdfError> {
+    let b = mem.str_bytes(json_str);
+    let mut pos: usize = 0;
+    if b.len() >= 3 && b[0] == 0xEF && b[1] == 0xBB && b[2] == 0xBF {
+        pos = 3;
+    }
+    skip_ws(b, &mut pos);
+    if pos >= b.len() || b[pos] != chars.LBRACE {
+        return Result.Err(error.PdfError.InvalidSyntax);
+    }
+    pos = pos + 1;
+    skip_ws(b, &mut pos);
+
+    let mut pairs = vec.Vec::<(string.String, string.String)>.new();
+    if pos < b.len() && b[pos] == chars.RBRACE {
+        pos = pos + 1;
+        skip_ws(b, &mut pos);
+        if pos != b.len() {
+            return Result.Err(error.PdfError.InvalidSyntax);
+        }
+        return Result.Ok(pairs);
+    }
+
+    loop {
+        skip_ws(b, &mut pos);
+        let key = parse_json_string(b, &mut pos)?;
+        skip_ws(b, &mut pos);
+        if pos >= b.len() || b[pos] != 0x3A {
+            return Result.Err(error.PdfError.InvalidSyntax);
+        }
+        pos = pos + 1;
+        let val = parse_json_value_as_string(b, &mut pos)?;
+        pairs.push((key, val));
+
+        skip_ws(b, &mut pos);
+        if pos >= b.len() {
+            return Result.Err(error.PdfError.InvalidSyntax);
+        }
+        if b[pos] == 0x2C {
+            pos = pos + 1;
+        } else if b[pos] == chars.RBRACE {
+            pos = pos + 1;
+            break;
+        } else {
+            return Result.Err(error.PdfError.InvalidSyntax);
+        }
+    }
+
+    skip_ws(b, &mut pos);
+    if pos != b.len() {
+        return Result.Err(error.PdfError.InvalidSyntax);
+    }
+    return Result.Ok(pairs);
+}
+
+// ---- XFDF Parser ----
+
+fn is_xml_name_char(b: u8) -> bool {
+    return (b >= 0x41 && b <= 0x5A)
+        || (b >= 0x61 && b <= 0x7A)
+        || (b >= 0x30 && b <= 0x39)
+        || b == 0x3A
+        || b == 0x5F
+        || b == 0x2D
+        || b == 0x2E;
+}
+
+fn find_bytes_from(b: &[u8], start: usize, pat: &[u8]) -> Option<usize> {
+    if pat.len() == 0 || start + pat.len() > b.len() {
+        return Option.None;
+    }
+    let rel = b[start..b.len()].find_slice(pat)?;
+    return Option.Some(start + rel);
+}
+
+fn skip_xml_ws_and_misc(b: &[u8], pos: &mut usize) -> Result<(), error.PdfError> {
+    loop {
+        skip_ws(b, pos);
+        if *pos + 2 <= b.len() && b[*pos] == chars.LT && b[*pos + 1] == 0x3F {
+            // <?...?> processing instruction
+            let Option.Some(end_idx) = find_bytes_from(b, *pos + 2, mem.str_bytes("?>")) else {
+                return Result.Err(error.PdfError.InvalidSyntax);
+            };
+            *pos = end_idx + 2;
+        } else if *pos + 4 <= b.len() && b[*pos..(*pos + 4)].eq(mem.str_bytes("<!--")) {
+            // <!-- ... --> comment
+            let Option.Some(end_idx) = find_bytes_from(b, *pos + 4, mem.str_bytes("-->")) else {
+                return Result.Err(error.PdfError.InvalidSyntax);
+            };
+            *pos = end_idx + 3;
+        } else {
+            break;
+        }
+    }
+    return Result.Ok(());
+}
+
+fn unescape_xml_entity(b: &[u8], pos: &mut usize, out: &mut vec.Vec<u8>) -> Result<(), error.PdfError> {
+    // Assumes b[*pos] == '&'
+    *pos = *pos + 1;
+    let start = *pos;
+    while *pos < b.len() && b[*pos] != 0x3B {
+        if *pos - start > 32 {
+            return Result.Err(error.PdfError.InvalidSyntax);
+        }
+        *pos = *pos + 1;
+    }
+    if *pos >= b.len() || b[*pos] != 0x3B {
+        return Result.Err(error.PdfError.InvalidSyntax);
+    }
+    let ent = &b[start..*pos];
+    *pos = *pos + 1;
+
+    if ent.eq(mem.str_bytes("amp")) {
+        out.push(0x26);
+    } else if ent.eq(mem.str_bytes("lt")) {
+        out.push(0x3C);
+    } else if ent.eq(mem.str_bytes("gt")) {
+        out.push(0x3E);
+    } else if ent.eq(mem.str_bytes("quot")) {
+        out.push(0x22);
+    } else if ent.eq(mem.str_bytes("apos")) {
+        out.push(0x27);
+    } else if ent.len() >= 2 && ent[0] == chars.HASH {
+        let mut cp: u32 = 0;
+        if ent[1] == 0x78 || ent[1] == 0x58 {
+            if ent.len() < 3 {
+                return Result.Err(error.PdfError.InvalidSyntax);
+            }
+            for i in 2..ent.len() {
+                let Option.Some(d) = chars.hex_val(ent[i]) else {
+                    return Result.Err(error.PdfError.InvalidSyntax);
+                };
+                cp = (cp << 4) | (d as u32);
+                if cp > 0x10_FFFF {
+                    return Result.Err(error.PdfError.InvalidSyntax);
+                }
+            }
+        } else {
+            for i in 1..ent.len() {
+                if !chars.is_digit(ent[i]) {
+                    return Result.Err(error.PdfError.InvalidSyntax);
+                }
+                cp = cp * 10 + ((ent[i] - chars.ZERO) as u32);
+                if cp > 0x10_FFFF {
+                    return Result.Err(error.PdfError.InvalidSyntax);
+                }
+            }
+        }
+        if cp == 0 || !push_utf8_codepoint(out, cp) {
+            return Result.Err(error.PdfError.InvalidSyntax);
+        }
+    } else {
+        return Result.Err(error.PdfError.InvalidSyntax);
+    }
+    return Result.Ok(());
+}
+
+fn unescape_xml_slice(raw: &[u8]) -> Result<string.String, error.PdfError> {
+    let mut out = vec.Vec::<u8>.with_capacity(raw.len());
+    let mut i: usize = 0;
+    while i < raw.len() {
+        if raw[i] == 0x26 {
+            unescape_xml_entity(raw, &mut i, &mut out)?;
+        } else {
+            out.push(raw[i]);
+            i = i + 1;
+        }
+    }
+    return bytes_to_string(out);
+}
+
+fn read_xml_name(b: &[u8], pos: &mut usize) -> Result<(usize, usize), error.PdfError> {
+    let start = *pos;
+    while *pos < b.len() && is_xml_name_char(b[*pos]) {
+        *pos = *pos + 1;
+    }
+    if *pos == start {
+        return Result.Err(error.PdfError.InvalidSyntax);
+    }
+    return Result.Ok((start, *pos));
+}
+
+fn xml_local_name(name: &[u8]) -> &[u8] from name {
+    for i in 0..name.len() {
+        if name[i] == 0x3A {
+            return &name[(i + 1)..name.len()];
+        }
+    }
+    return name;
+}
+
+struct XmlOpenTag {
+    name: string.String,
+    attr_name: Option<string.String>,
+    self_closing: bool,
+}
+
+fn parse_xml_open_tag(b: &[u8], pos: &mut usize) -> Result<XmlOpenTag, error.PdfError> {
+    if *pos >= b.len() || b[*pos] != chars.LT {
+        return Result.Err(error.PdfError.InvalidSyntax);
+    }
+    *pos = *pos + 1;
+    if *pos >= b.len() || b[*pos] == chars.SLASH {
+        return Result.Err(error.PdfError.InvalidSyntax);
+    }
+    let (tag_start, tag_end) = read_xml_name(b, pos)?;
+    let raw_tag = &b[tag_start..tag_end];
+    let tag_local = xml_local_name(raw_tag);
+    let mut tag_buf = vec.Vec::<u8>.with_capacity(tag_local.len());
+    tag_buf.extend_from_slice(tag_local);
+    let tag_str = bytes_to_string(tag_buf)?;
+
+    let mut attr_name_val: Option<string.String> = Option.None;
+    loop {
+        skip_ws(b, pos);
+        if *pos >= b.len() {
+            return Result.Err(error.PdfError.InvalidSyntax);
+        }
+        if b[*pos] == chars.SLASH {
+            *pos = *pos + 1;
+            if *pos >= b.len() || b[*pos] != chars.GT {
+                return Result.Err(error.PdfError.InvalidSyntax);
+            }
+            *pos = *pos + 1;
+            return Result.Ok(XmlOpenTag.{ name: tag_str, attr_name: attr_name_val, self_closing: true });
+        }
+        if b[*pos] == chars.GT {
+            *pos = *pos + 1;
+            return Result.Ok(XmlOpenTag.{ name: tag_str, attr_name: attr_name_val, self_closing: false });
+        }
+
+        let (an_start, an_end) = read_xml_name(b, pos)?;
+        let aname = &b[an_start..an_end];
+        skip_ws(b, pos);
+        if *pos >= b.len() || b[*pos] != 0x3D {
+            return Result.Err(error.PdfError.InvalidSyntax);
+        }
+        *pos = *pos + 1;
+        skip_ws(b, pos);
+        if *pos >= b.len() {
+            return Result.Err(error.PdfError.InvalidSyntax);
+        }
+        let quote = b[*pos];
+        if quote != 0x22 && quote != 0x27 {
+            return Result.Err(error.PdfError.InvalidSyntax);
+        }
+        *pos = *pos + 1;
+        let vstart = *pos;
+        while *pos < b.len() && b[*pos] != quote {
+            *pos = *pos + 1;
+        }
+        if *pos >= b.len() || b[*pos] != quote {
+            return Result.Err(error.PdfError.InvalidSyntax);
+        }
+        let vraw = &b[vstart..*pos];
+        *pos = *pos + 1;
+
+        if aname.eq(mem.str_bytes("name")) {
+            attr_name_val = Option.Some(unescape_xml_slice(vraw)?);
+        }
+    }
+}
+
+fn parse_xml_close_tag(b: &[u8], pos: &mut usize, expected: &str) -> Result<(), error.PdfError> {
+    if *pos + 2 > b.len() || b[*pos] != chars.LT || b[*pos + 1] != chars.SLASH {
+        return Result.Err(error.PdfError.InvalidSyntax);
+    }
+    *pos = *pos + 2;
+    let (rn_start, rn_end) = read_xml_name(b, pos)?;
+    let raw_name = &b[rn_start..rn_end];
+    let local = xml_local_name(raw_name);
+    if !local.eq(mem.str_bytes(expected)) {
+        return Result.Err(error.PdfError.InvalidSyntax);
+    }
+    skip_ws(b, pos);
+    if *pos >= b.len() || b[*pos] != chars.GT {
+        return Result.Err(error.PdfError.InvalidSyntax);
+    }
+    *pos = *pos + 1;
+    return Result.Ok(());
+}
+
+rec fn skip_xml_element_body(b: &[u8], pos: &mut usize, tag_name: &str, depth: u32) -> Result<(), error.PdfError> {
+    if depth > 64 {
+        return Result.Err(error.PdfError.RecursionLimit);
+    }
+    loop {
+        while *pos < b.len() && b[*pos] != chars.LT {
+            *pos = *pos + 1;
+        }
+        if *pos >= b.len() {
+            return Result.Err(error.PdfError.InvalidSyntax);
+        }
+        if *pos + 4 <= b.len() && b[*pos..(*pos + 4)].eq(mem.str_bytes("<!--")) {
+            let ei = find_bytes_from(b, *pos + 4, mem.str_bytes("-->")).ok_or(error.PdfError.InvalidSyntax)?;
+            *pos = ei + 3;
+        } else if *pos + 9 <= b.len() && b[*pos..(*pos + 9)].eq(mem.str_bytes("<![CDATA[")) {
+            let ei = find_bytes_from(b, *pos + 9, mem.str_bytes("]]>")).ok_or(error.PdfError.InvalidSyntax)?;
+            *pos = ei + 3;
+        } else if *pos + 1 < b.len() && b[*pos + 1] == chars.SLASH {
+            return parse_xml_close_tag(b, pos, tag_name);
+        } else {
+            let child = parse_xml_open_tag(b, pos)?;
+            if !child.self_closing {
+                skip_xml_element_body(b, pos, child.name.as_str(), depth + 1)?;
+            }
+        }
+    }
+}
+
+fn parse_xfdf_value_text(b: &[u8], pos: &mut usize, self_closing: bool) -> Result<string.String, error.PdfError> {
+    if self_closing {
+        return Result.Ok(string.String.new());
+    }
+    let mut out = vec.Vec::<u8>.new();
+    while *pos < b.len() {
+        let ch = b[*pos];
+        if ch == chars.LT {
+            if *pos + 9 <= b.len() && b[*pos..(*pos + 9)].eq(mem.str_bytes("<![CDATA[")) {
+                let ei = find_bytes_from(b, *pos + 9, mem.str_bytes("]]>")).ok_or(error.PdfError.InvalidSyntax)?;
+                out.extend_from_slice(&b[(*pos + 9)..ei]);
+                *pos = ei + 3;
+            } else if *pos + 4 <= b.len() && b[*pos..(*pos + 4)].eq(mem.str_bytes("<!--")) {
+                let ei = find_bytes_from(b, *pos + 4, mem.str_bytes("-->")).ok_or(error.PdfError.InvalidSyntax)?;
+                *pos = ei + 3;
+            } else if *pos + 1 < b.len() && b[*pos + 1] == chars.SLASH {
+                parse_xml_close_tag(b, pos, "value")?;
+                return bytes_to_string(out);
+            } else {
+                return Result.Err(error.PdfError.InvalidSyntax);
+            }
+        } else if ch == 0x26 {
+            unescape_xml_entity(b, pos, &mut out)?;
+        } else {
+            out.push(ch);
+            *pos = *pos + 1;
+        }
+    }
+    return Result.Err(error.PdfError.InvalidSyntax);
+}
+
+fn join_xfdf_name(parent: &str, partial: &str) -> string.String {
+    let pb = mem.str_bytes(parent);
+    if pb.len() == 0 {
+        return string.String.from_str(partial);
+    }
+    let cb = mem.str_bytes(partial);
+    let mut buf = vec.Vec::<u8>.with_capacity(pb.len() + 1 + cb.len());
+    buf.extend_from_slice(pb);
+    buf.push(chars.DOT);
+    buf.extend_from_slice(cb);
+    return match string.String.from_utf8(buf) {
+        Result.Ok(s) => s,
+        Result.Err(_) => string.String.from_str(partial),
+    };
+}
+
+rec fn parse_xfdf_field_elem(
+    b: &[u8],
+    pos: &mut usize,
+    parent_name: &str,
+    tag: &XmlOpenTag,
+    out: &mut vec.Vec<(string.String, string.String)>,
+    depth: u32,
+) -> Result<(), error.PdfError> {
+    if depth > 64 {
+        return Result.Err(error.PdfError.RecursionLimit);
+    }
+    let Option.Some(nm) = &tag.attr_name else {
+        return Result.Err(error.PdfError.InvalidSyntax);
+    };
+    let full_name = join_xfdf_name(parent_name, nm.as_str());
+    if tag.self_closing {
+        out.push((full_name, string.String.new()));
+        return Result.Ok(());
+    }
+
+    let mut has_child_field = false;
+    let mut has_value = false;
+    loop {
+        skip_xml_ws_and_misc(b, pos)?;
+        if *pos >= b.len() {
+            return Result.Err(error.PdfError.InvalidSyntax);
+        }
+        if *pos + 1 < b.len() && b[*pos] == chars.LT && b[*pos + 1] == chars.SLASH {
+            parse_xml_close_tag(b, pos, "field")?;
+            break;
+        }
+        let child = parse_xml_open_tag(b, pos)?;
+        let cname = mem.str_bytes(child.name.as_str());
+        if cname.eq(mem.str_bytes("value")) {
+            let val = parse_xfdf_value_text(b, pos, child.self_closing)?;
+            if !has_value {
+                out.push((string.String.from_str(full_name.as_str()), val));
+                has_value = true;
+            }
+        } else if cname.eq(mem.str_bytes("field")) {
+            has_child_field = true;
+            parse_xfdf_field_elem(b, pos, full_name.as_str(), &child, out, depth + 1)?;
+        } else {
+            if !child.self_closing {
+                skip_xml_element_body(b, pos, child.name.as_str(), depth + 1)?;
+            }
+        }
+    }
+
+    if !has_value && !has_child_field {
+        out.push((full_name, string.String.new()));
+    }
+    return Result.Ok(());
+}
+
+pub fn parse_form_data_xfdf(xfdf_str: &str) -> Result<vec.Vec<(string.String, string.String)>, error.PdfError> {
+    let b = mem.str_bytes(xfdf_str);
+    let mut pos: usize = 0;
+    if b.len() >= 3 && b[0] == 0xEF && b[1] == 0xBB && b[2] == 0xBF {
+        pos = 3;
+    }
+    skip_xml_ws_and_misc(b, &mut pos)?;
+    if pos >= b.len() {
+        return Result.Err(error.PdfError.InvalidSyntax);
+    }
+
+    let root = parse_xml_open_tag(b, &mut pos)?;
+    if !root.name.as_str().eq("xfdf") || root.self_closing {
+        return Result.Err(error.PdfError.InvalidSyntax);
+    }
+
+    let mut out = vec.Vec::<(string.String, string.String)>.new();
+    let mut found_fields = false;
+    loop {
+        skip_xml_ws_and_misc(b, &mut pos)?;
+        if pos >= b.len() {
+            return Result.Err(error.PdfError.InvalidSyntax);
+        }
+        if pos + 1 < b.len() && b[pos] == chars.LT && b[pos + 1] == chars.SLASH {
+            parse_xml_close_tag(b, &mut pos, "xfdf")?;
+            break;
+        }
+        let elem = parse_xml_open_tag(b, &mut pos)?;
+        if elem.name.as_str().eq("fields") {
+            found_fields = true;
+            if !elem.self_closing {
+                loop {
+                    skip_xml_ws_and_misc(b, &mut pos)?;
+                    if pos >= b.len() {
+                        return Result.Err(error.PdfError.InvalidSyntax);
+                    }
+                    if pos + 1 < b.len() && b[pos] == chars.LT && b[pos + 1] == chars.SLASH {
+                        parse_xml_close_tag(b, &mut pos, "fields")?;
+                        break;
+                    }
+                    let ftag = parse_xml_open_tag(b, &mut pos)?;
+                    if !ftag.name.as_str().eq("field") {
+                        return Result.Err(error.PdfError.InvalidSyntax);
+                    }
+                    parse_xfdf_field_elem(b, &mut pos, "", &ftag, &mut out, 0)?;
+                }
+            }
+        } else if !elem.self_closing {
+            skip_xml_element_body(b, &mut pos, elem.name.as_str(), 0)?;
+        }
+    }
+
+    if !found_fields {
+        return Result.Err(error.PdfError.InvalidSyntax);
+    }
+    return Result.Ok(out);
+}
+
+// ---- Import ----
+
+pub fn import_form_data_maybe_pw(
+    pdf_bytes: &[u8],
+    password: Option<&[u8]>,
+    format: u32,
+    data_str: &str,
+) -> Result<vec.Vec<u8>, error.PdfError> {
+    let mut pairs = vec.Vec::<(string.String, string.String)>.new();
+    if format == FORM_DATA_JSON {
+        pairs = parse_form_data_json(data_str)?;
+    } else if format == FORM_DATA_XFDF {
+        pairs = parse_form_data_xfdf(data_str)?;
+    } else {
+        return Result.Err(error.PdfError.InvalidSyntax);
+    }
+    return form.fill_form_fields_maybe_pw(pdf_bytes, password, pairs.as_slice());
+}
+
+pub fn import_form_data(
+    pdf_bytes: &[u8],
+    format: u32,
+    data_str: &str,
+) -> Result<vec.Vec<u8>, error.PdfError> {
+    return import_form_data_maybe_pw(pdf_bytes, Option.None, format, data_str);
+}
+
+// ---- Tests ----
+
+test fn form_data_json_and_xfdf_roundtrip_and_errors() {
+    let mut db = builder.DocumentBuilder.new();
+    let p0 = db.add_page(612.0, 792.0, mem.str_bytes("BT /F1 12 Tf 72 720 Td (Form) Tj ET\n"));
+    db.add_form_field(form.text_field("user_name", p0, ops.Rect.{ llx: 72.0, lly: 680.0, urx: 250.0, ury: 704.0 }, "Alice \"A\"\nLine2\\<tag>&'"));
+    db.add_form_field(form.checkbox_field("agree", p0, ops.Rect.{ llx: 72.0, lly: 640.0, urx: 90.0, ury: 658.0 }, false));
+    let mut opts = vec.Vec::<string.String>.new();
+    opts.push(string.String.from_str("One"));
+    opts.push(string.String.from_str("Two"));
+    db.add_form_field(form.choice_field("tier", p0, ops.Rect.{ llx: 72.0, lly: 600.0, urx: 200.0, ury: 624.0 }, opts.as_slice(), "One"));
+    let base_pdf = db.build();
+
+    // 1. Export JSON + verify escaping + parse roundtrip
+    let json_out = export_form_data_json(base_pdf.as_slice()).unwrap();
+    debug.assert(json_out.as_str().contains("\\\"A\\\"\\nLine2\\\\"), "JSON escapes quotes/newline/backslash");
+    let parsed_json = parse_form_data_json(json_out.as_str()).unwrap();
+    debug.assert(parsed_json.len() == 3, "parsed 3 JSON fields");
+    debug.assert(parsed_json[0].0.as_str().eq("user_name") && parsed_json[0].1.as_str().eq("Alice \"A\"\nLine2\\<tag>&'"), "JSON roundtrip user_name");
+    debug.assert(parsed_json[1].0.as_str().eq("agree") && parsed_json[1].1.as_str().eq("Off"), "JSON roundtrip agree");
+    debug.assert(parsed_json[2].0.as_str().eq("tier") && parsed_json[2].1.as_str().eq("One"), "JSON roundtrip tier");
+
+    // 2. Import JSON with booleans, numbers, null, \uXXXX escapes
+    let json_in = "{\"user_name\": \"Bob\\t\\u0041\\n\", \"agree\": true, \"tier\": 2, \"extra\": null}";
+    let filled_json_pdf = import_form_data(base_pdf.as_slice(), FORM_DATA_JSON, json_in).unwrap();
+    let got_j = form.read_form_fields(filled_json_pdf.as_slice()).unwrap();
+    debug.assert(got_j.len() == 3, "3 fields after JSON import");
+    debug.assert(got_j[0].value.as_str().eq("Bob\tA\n"), "JSON import unescapes tab/unicode/newline");
+    debug.assert(got_j[1].value.as_str().eq("Yes"), "JSON boolean true -> Yes");
+    debug.assert(got_j[2].value.as_str().eq("2"), "JSON number -> string");
+
+    // 3. Export XFDF + verify XML escaping + parse roundtrip
+    let xfdf_out = export_form_data_xfdf(base_pdf.as_slice()).unwrap();
+    debug.assert(xfdf_out.as_str().contains("xmlns=\"http://ns.adobe.com/xfdf/\""), "XFDF namespace");
+    debug.assert(xfdf_out.as_str().contains("&lt;tag&gt;&amp;&apos;"), "XFDF XML escaping");
+    let parsed_xfdf = parse_form_data_xfdf(xfdf_out.as_str()).unwrap();
+    debug.assert(parsed_xfdf.len() == 3, "parsed 3 XFDF fields");
+    debug.assert(parsed_xfdf[0].1.as_str().eq("Alice \"A\"\nLine2\\<tag>&'"), "XFDF roundtrip user_name");
+
+    // 4. Nested XFDF <field> hierarchy, self-closing <field/> & <value/>, numeric entities
+    let nested_xfdf = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<xfdf xmlns=\"http://ns.adobe.com/xfdf/\"><fields>\n  <field name=\"user_name\"><value>Carol &#65;&#x21;</value></field>\n  <field name=\"agree\"><value>Off</value></field>\n  <field name=\"parent\"><field name=\"child\"><value>SubVal</value></field></field>\n  <field name=\"empty1\"/>\n  <field name=\"empty2\"><value/></field>\n</fields></xfdf>";
+    let parsed_nested = parse_form_data_xfdf(nested_xfdf).unwrap();
+    debug.assert(parsed_nested.len() == 5, "5 parsed XFDF items");
+    debug.assert(parsed_nested[0].1.as_str().eq("Carol A!"), "XFDF numeric decimal & hex entities");
+    debug.assert(parsed_nested[2].0.as_str().eq("parent.child") && parsed_nested[2].1.as_str().eq("SubVal"), "nested XFDF field joined with dot");
+    debug.assert(parsed_nested[3].0.as_str().eq("empty1") && parsed_nested[3].1.as_str().eq(""), "self-closing <field/>");
+    debug.assert(parsed_nested[4].0.as_str().eq("empty2") && parsed_nested[4].1.as_str().eq(""), "self-closing <value/>");
+
+    let filled_xfdf_pdf = import_form_data(filled_json_pdf.as_slice(), FORM_DATA_XFDF, nested_xfdf).unwrap();
+    let got_x = form.read_form_fields(filled_xfdf_pdf.as_slice()).unwrap();
+    debug.assert(got_x[0].value.as_str().eq("Carol A!"), "XFDF import updated user_name");
+    debug.assert(got_x[1].value.as_str().eq("Off"), "XFDF import updated agree");
+
+    // 5. Empty pairs returns valid copy
+    let empty_copy = import_form_data(base_pdf.as_slice(), FORM_DATA_JSON, "{}").unwrap();
+    debug.assert(form.read_form_fields(empty_copy.as_slice()).unwrap().len() == 3, "empty JSON preserves fields");
+
+    // 6. Malformed JSON / XFDF / invalid format errors
+    debug.assert(parse_form_data_json("[]").is_err(), "non-object JSON rejected");
+    debug.assert(parse_form_data_json("{\"a\": 1,}").is_err(), "trailing comma JSON rejected");
+    debug.assert(parse_form_data_json("{\"a\": ").is_err(), "truncated JSON rejected");
+    debug.assert(parse_form_data_xfdf("<notxfdf><fields/></notxfdf>").is_err(), "missing <xfdf> rejected");
+    debug.assert(parse_form_data_xfdf("<xfdf></xfdf>").is_err(), "missing <fields> rejected");
+    debug.assert(parse_form_data_xfdf("<xfdf><fields><field></field></fields></xfdf>").is_err(), "missing field name attr rejected");
+    debug.assert(import_form_data(base_pdf.as_slice(), 99, "{}").is_err(), "invalid format code rejected");
+
+    // 7. Encrypted PDF export & import
+    let pw = mem.str_bytes("fd-pw");
+    let enc_pdf = encrypt.encrypt_pdf(base_pdf.as_slice(), pw, pw, -4, true).unwrap();
+    debug.assert(export_form_data_json(enc_pdf.as_slice()).is_err(), "encrypted export without pw fails");
+    let enc_json = export_form_data_json_maybe_pw(enc_pdf.as_slice(), Option.Some(pw)).unwrap();
+    debug.assert(enc_json.as_str().contains("Alice"), "encrypted JSON export");
+    let enc_xfdf = export_form_data_xfdf_maybe_pw(enc_pdf.as_slice(), Option.Some(pw)).unwrap();
+    debug.assert(enc_xfdf.as_str().contains("<field name=\"user_name\">"), "encrypted XFDF export");
+    let enc_imported = import_form_data_maybe_pw(enc_pdf.as_slice(), Option.Some(pw), FORM_DATA_JSON, "{\"user_name\": \"EncBob\"}").unwrap();
+    let enc_fields = form.read_form_fields(enc_imported.as_slice()).unwrap();
+    debug.assert(enc_fields[0].value.as_str().eq("EncBob"), "encrypted JSON import");
+}

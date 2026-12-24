@@ -1,0 +1,2643 @@
+// High-level PDF 1.7 document loader, object stream resolver, page tree walker, and inspector.
+
+import chars;
+import cos.encrypt;
+import cos.lexer;
+import cos.parser;
+import cos.types;
+import crypto.pdf_sec;
+import crypto.sha256;
+import error;
+import cos.writer;
+import cos.xref;
+import filter.pipeline;
+import filter.predictor;
+import flate.deflate;
+import jpx;
+import std.debug;
+import std.idx;
+import std.map;
+import std.mem;
+import std.string;
+import std.vec;
+
+pub struct IncrementalMeta {
+    pub prev_xref_off: usize,
+    pub root_ref: types.ObjRef,
+    pub info_ref: Option<types.ObjRef>,
+    pub enc_ref: Option<types.ObjRef>,
+    pub file_id: Option<([u8; 16], [u8; 16])>,
+    pub next_num: u32,
+}
+
+impl Copy for IncrementalMeta {}
+
+/// Shallowly copy a COS object between stores while keeping indirect `ObjRef`s verbatim.
+pub rec fn clone_cos_obj_shallow(
+    src: &types.CosStore,
+    src_bytes: &[u8],
+    dst: &mut types.CosStore,
+    id: idx.Id<types.ObjSlot>,
+    depth: u32,
+) -> idx.Id<types.ObjSlot> {
+    if depth > 32 {
+        return dst.add_null();
+    }
+    match src.get(id) {
+        types.CosObj.Null => { return dst.add_null(); }
+        types.CosObj.Bool(b) => { return dst.add_bool(*b); }
+        types.CosObj.Int(n) => { return dst.add_int(*n); }
+        types.CosObj.Real(r) => { return dst.add_real(*r); }
+        types.CosObj.Name(s) => { return dst.add_name(s.as_str()); }
+        types.CosObj.Str(bytes) => { return dst.add_str(bytes.as_slice()); }
+        types.CosObj.Ref(r) => { return dst.add_ref(*r); }
+        types.CosObj.Array(arr) => {
+            let mut items = vec.Vec::<idx.Id<types.ObjSlot>>.with_capacity(arr.len());
+            for item in arr {
+                items.push(clone_cos_obj_shallow(src, src_bytes, dst, *item, depth + 1));
+            }
+            return dst.add_array(items);
+        }
+        types.CosObj.Dict(es) => {
+            let mut cloned = vec.Vec::<types.DictEntry>.with_capacity(es.len());
+            for e in es {
+                cloned.push(
+                    types.DictEntry.{
+                        key: string.String.from_str(e.key.as_str()),
+                        val: clone_cos_obj_shallow(src, src_bytes, dst, e.val, depth + 1),
+                    },
+                );
+            }
+            return dst.add_dict(cloned);
+        }
+        types.CosObj.Stream(st) => {
+            let mut cloned_dict = vec.Vec::<types.DictEntry>.with_capacity(st.dict.len());
+            for e in &st.dict {
+                cloned_dict.push(
+                    types.DictEntry.{
+                        key: string.String.from_str(e.key.as_str()),
+                        val: clone_cos_obj_shallow(src, src_bytes, dst, e.val, depth + 1),
+                    },
+                );
+            }
+            let raw_sl = if st.src_len > 0
+                then &src_bytes[st.src_off..(st.src_off + st.src_len)]
+                else st.data.as_slice();
+            let data_copy = vec.Vec::<u8>.from_slice(raw_sl);
+            return dst.add_stream(cloned_dict, data_copy);
+        }
+    }
+}
+
+pub struct PdfSummary {
+    pub version_major: u8,
+    pub version_minor: u8,
+    pub xref_count: usize,
+    pub encrypted: bool,
+    pub has_root: bool,
+    pub page_count: usize,
+}
+
+impl Copy for PdfSummary {}
+
+const OBJ_CACHE_BITSET_LIMIT: usize = 524_288;
+
+pub struct PdfDocument {
+    src: vec.Vec<u8>,
+    pub version_major: u8,
+    pub version_minor: u8,
+    pub xref_table: xref.XrefTable,
+    pub store: types.CosStore,
+    pub encrypt_ctx: Option<encrypt.EncryptContext>,
+    obj_cache_dense: vec.Vec<idx.Id<types.ObjSlot>>,
+    obj_cache_sparse: map.HashMap<u32, idx.Id<types.ObjSlot>>,
+    non_sig_annot_bits: vec.Vec<u64>,
+    objstm_loaded: map.HashMap<u32, bool>,
+    page_refs_cache: vec.Vec<types.ObjRef>,
+    page_refs_loaded: bool,
+    // Set once `recover_pages` has run, so a document without pages is scanned at most once.
+    pages_recovery_tried: bool,
+    decoded_stream_cache: map.HashMap<u32, vec.Vec<u8>>,
+    decoded_stream_cache_bytes: usize,
+    scratch_decoded_stream: vec.Vec<u8>,
+    inc_iv_seed: [u8; 32],
+}
+
+fn open_from_parts(
+    bytes: vec.Vec<u8>,
+    ver_major: u8,
+    ver_minor: u8,
+    tbl: xref.XrefTable,
+    store: types.CosStore,
+    encrypt_ctx: Option<encrypt.EncryptContext>,
+) -> PdfDocument {
+    return PdfDocument.{
+        src: bytes,
+        version_major: ver_major,
+        version_minor: ver_minor,
+        xref_table: tbl,
+        store: store,
+        encrypt_ctx: encrypt_ctx,
+        obj_cache_dense: vec.Vec::<idx.Id<types.ObjSlot>>.new(),
+        obj_cache_sparse: map.HashMap::<u32, idx.Id<types.ObjSlot>>.new(),
+        non_sig_annot_bits: vec.Vec::<u64>.new(),
+        objstm_loaded: map.HashMap::<u32, bool>.new(),
+        page_refs_cache: vec.Vec::<types.ObjRef>.new(),
+        page_refs_loaded: false,
+        pages_recovery_tried: false,
+        decoded_stream_cache: map.HashMap::<u32, vec.Vec<u8>>.new(),
+        decoded_stream_cache_bytes: 0,
+        scratch_decoded_stream: vec.Vec::<u8>.new(),
+        inc_iv_seed: [0; 32],
+    };
+}
+
+fn active_encrypt_entry(
+    src: &[u8],
+    tbl: &xref.XrefTable,
+    store: &mut types.CosStore,
+) -> Option<idx.Id<types.ObjSlot>> {
+    let enc_id = types.entries_get(tbl.trailer_dict.as_slice(), "Encrypt")?;
+    let mut ref_num: u32 = 0;
+    let mut is_ref = false;
+    match store.get(enc_id) {
+        types.CosObj.Null => { return Option.None; }
+        types.CosObj.Ref(r) => {
+            ref_num = r.num;
+            is_ref = true;
+        }
+        _ => { return Option.Some(enc_id); }
+    }
+    if is_ref {
+        match tbl.get(ref_num) {
+            Option.None => { return Option.Some(enc_id); }
+            Option.Some(xref.XrefEntry.Free) => { return Option.None; }
+            Option.Some(xref.XrefEntry.Uncompressed.{ offset, gen: _ }) => {
+                match parser.parse_indirect_object(src, offset, store) {
+                    Result.Ok((_, target_id)) => {
+                        match store.get(target_id) {
+                            types.CosObj.Null => { return Option.None; }
+                            _ => {}
+                        }
+                    }
+                    Result.Err(_) => {}
+                }
+            }
+            Option.Some(_) => {}
+        }
+    }
+    return Option.Some(enc_id);
+}
+
+// Header and cross-reference table, tolerating the damage real files carry: the strict xref
+// path is tried first; when it fails, or its offsets do not point at the objects they name, the
+// table is rebuilt from a full-file scan. A missing `%PDF` header is only fatal when no objects can
+// be found either (then the input is reported as `InvalidHeader`: it is not a PDF).
+fn load_header_and_table(
+    src: &[u8],
+    store: &mut types.CosStore,
+) -> Result<(u8, u8, xref.XrefTable), error.PdfError> {
+    let header = xref.find_header_lenient(src);
+    let (ver_major, ver_minor) = match header {
+        Option.Some(v) => v,
+        Option.None => (1u8, 7u8),
+    };
+    let fail = fn(e: error.PdfError) -> error.PdfError {
+        return if header.is_none() then error.PdfError.InvalidHeader else e;
+    };
+    match xref.load_xref(src, store) {
+        Result.Ok(tbl) => {
+            if !xref.has_bad_offsets(src, &tbl) {
+                return Result.Ok((ver_major, ver_minor, tbl));
+            }
+            return match xref.rebuild_xref(src, store, Option.Some(&tbl)) {
+                Result.Ok(fixed) => Result.Ok((ver_major, ver_minor, fixed)),
+                Result.Err(_) => Result.Ok((ver_major, ver_minor, tbl)),
+            };
+        }
+        Result.Err(e) => {
+            return match xref.rebuild_xref(src, store, Option.None) {
+                Result.Ok(fixed) => Result.Ok((ver_major, ver_minor, fixed)),
+                Result.Err(_) => Result.Err(fail(e)),
+            };
+        }
+    }
+}
+
+pub fn open(bytes: vec.Vec<u8>) -> Result<PdfDocument, error.PdfError> {
+    let mut store = types.CosStore.new();
+    let (ver_major, ver_minor, tbl) = load_header_and_table(bytes.as_slice(), &mut store)?;
+    if active_encrypt_entry(bytes.as_slice(), &tbl, &mut store).is_some() {
+        return Result.Err(error.PdfError.UnsupportedEncryption);
+    }
+    let mut d = open_from_parts(bytes, ver_major, ver_minor, tbl, store, Option.None);
+    d.finish_open();
+    return Result.Ok(d);
+}
+
+pub fn open_with_password(bytes: vec.Vec<u8>, password: &[u8]) -> Result<PdfDocument, error.PdfError> {
+    let mut store = types.CosStore.new();
+    let (ver_major, ver_minor, tbl) = load_header_and_table(bytes.as_slice(), &mut store)?;
+    let mut enc_ctx: Option<encrypt.EncryptContext> = Option.None;
+    match active_encrypt_entry(bytes.as_slice(), &tbl, &mut store) {
+        Option.Some(enc_id) => {
+            let ctx = encrypt.init_encrypt_context(bytes.as_slice(), &tbl, &mut store, enc_id, password)?;
+            enc_ctx = Option.Some(ctx);
+        }
+        Option.None => {}
+    }
+    let mut d = open_from_parts(bytes, ver_major, ver_minor, tbl, store, enc_ctx);
+    d.finish_open();
+    return Result.Ok(d);
+}
+
+pub fn open_maybe_with_password(
+    bytes: vec.Vec<u8>,
+    password_opt: Option<&[u8]>,
+) -> Result<PdfDocument, error.PdfError> {
+    return match password_opt {
+        Option.Some(pw) => open_with_password(bytes, pw),
+        Option.None => open(bytes),
+    };
+}
+
+impl PdfDocument {
+    pub fn resolve_obj_id(&mut self, id_in: idx.Id<types.ObjSlot>) -> Result<idx.Id<types.ObjSlot>, error.PdfError> {
+        let mut cur = id_in;
+        for _ in 0..32u32 {
+            let types.CosObj.Ref(r) = self.store.get(cur) else {
+                return Result.Ok(cur);
+            };
+            let next_num = r.num;
+            cur = self.get_object(next_num)?;
+        }
+        return Result.Err(error.PdfError.RecursionLimit);
+    }
+
+    pub fn dict_get_name_resolved(
+        &mut self,
+        dict_id: idx.Id<types.ObjSlot>,
+        key: &str,
+    ) -> Result<Option<string.String>, error.PdfError> {
+        let Option.Some(raw) = self.store.dict_get(dict_id, key) else {
+            return Result.Ok(Option.None);
+        };
+        let rid = self.resolve_obj_id(raw)?;
+        return match self.store.get(rid) {
+            types.CosObj.Name(s) => Result.Ok(Option.Some(string.String.from_str(s.as_str()))),
+            _ => Result.Ok(Option.None),
+        };
+    }
+
+    pub fn dict_get_int_resolved(
+        &mut self,
+        dict_id: idx.Id<types.ObjSlot>,
+        key: &str,
+    ) -> Result<Option<i64>, error.PdfError> {
+        let Option.Some(raw) = self.store.dict_get(dict_id, key) else {
+            return Result.Ok(Option.None);
+        };
+        let rid = self.resolve_obj_id(raw)?;
+        return match self.store.get(rid) {
+            types.CosObj.Int(v) => Result.Ok(Option.Some(*v)),
+            _ => Result.Ok(Option.None),
+        };
+    }
+
+    pub fn dict_get_bool_resolved(
+        &mut self,
+        dict_id: idx.Id<types.ObjSlot>,
+        key: &str,
+    ) -> Result<Option<bool>, error.PdfError> {
+        let Option.Some(raw) = self.store.dict_get(dict_id, key) else {
+            return Result.Ok(Option.None);
+        };
+        let rid = self.resolve_obj_id(raw)?;
+        return match self.store.get(rid) {
+            types.CosObj.Bool(b) => Result.Ok(Option.Some(*b)),
+            _ => Result.Ok(Option.None),
+        };
+    }
+
+    pub fn read_number_vec(
+        &mut self,
+        dict_id: idx.Id<types.ObjSlot>,
+        key: &str,
+    ) -> Result<vec.Vec<f32>, error.PdfError> {
+        let mut out = vec.Vec::<f32>.new();
+        let Option.Some(raw_id) = self.store.dict_get(dict_id, key) else {
+            return Result.Ok(out);
+        };
+        let arr_id = self.resolve_obj_id(raw_id)?;
+        let types.CosObj.Array(arr) = self.store.get(arr_id) else {
+            return Result.Ok(out);
+        };
+        let elems = vec.Vec::<idx.Id<types.ObjSlot>>.from_slice(arr.as_slice());
+        for elem in &elems {
+            let eid = self.resolve_obj_id(*elem)?;
+            match self.store.obj_as_f32(eid) {
+                Option.Some(v) => { out.push(v); }
+                Option.None => {}
+            }
+        }
+        return Result.Ok(out);
+    }
+
+    // Post-open repair: index object streams found by a rebuild, then make sure `/Root` reaches a
+    // catalog. If it does not and the table was not rebuilt yet, rebuild it once; as a last resort
+    // pick the last `/Type /Catalog` object in the file.
+    fn finish_open(&mut self) {
+        self.index_repaired_objstms();
+        let root_ok = self.root_is_catalog();
+        // Loading the catalog may itself have triggered a lazy rebuild.
+        self.index_repaired_objstms();
+        if root_ok {
+            return;
+        }
+        if !self.xref_table.repaired {
+            let _ = self.lazy_repair();
+            self.index_repaired_objstms();
+            if self.root_is_catalog() {
+                return;
+            }
+        }
+        self.recover_root();
+    }
+
+    // Called when the page tree yields no pages (broken or missing `/Pages`, dangling kids) and
+    // the file holds `/Type /Page` objects: gives the catalog an in-memory `/Pages` node listing
+    // them in object-number order, so every page walker sees the same pages. The document then
+    // counts as repaired (saves rewrite it fully). Runs once; returns whether pages were found.
+    pub fn recover_pages(&mut self) -> bool {
+        if self.pages_recovery_tried {
+            return false;
+        }
+        self.pages_recovery_tried = true;
+        let Option.Some(root) = self.trailer_ref("Root") else {
+            return false;
+        };
+        let Result.Ok(cat_id) = self.get_object(root.num) else {
+            return false;
+        };
+        if !self.store.is_dict(cat_id) {
+            return false;
+        }
+        // Both lists are ascending (dense part), so merging them keeps object-number order.
+        let found_u = self.page_objects_among(xref.uncompressed_nums(&self.xref_table).as_slice());
+        let found_c = self.page_objects_among(xref.compressed_nums(&self.xref_table).as_slice());
+        if found_u.is_empty() && found_c.is_empty() {
+            return false;
+        }
+        let mut found = vec.Vec::<u32>.with_capacity(found_u.len() + found_c.len());
+        let mut iu: usize = 0;
+        let mut ic: usize = 0;
+        while iu < found_u.len() || ic < found_c.len() {
+            if ic >= found_c.len() || (iu < found_u.len() && found_u[iu] < found_c[ic]) {
+                found.push(found_u[iu]);
+                iu = iu + 1;
+            } else {
+                found.push(found_c[ic]);
+                ic = ic + 1;
+            }
+        }
+        let mut kids = vec.Vec::<idx.Id<types.ObjSlot>>.with_capacity(found.len());
+        for k in 0..found.len() {
+            let num = found[k];
+            let gen: u16 = match self.xref_table.get(num) {
+                Option.Some(xref.XrefEntry.Uncompressed.{ offset: _, gen }) => gen,
+                _ => 0,
+            };
+            kids.push(self.store.add_ref(types.ObjRef.{ num: num, gen: gen }));
+        }
+        let n_kids = kids.len();
+        let mut entries = vec.Vec::<types.DictEntry>.new();
+        types.entries_set(&mut entries, "Type", self.store.add_name("Pages"));
+        types.entries_set(&mut entries, "Kids", self.store.add_array(kids));
+        types.entries_set(&mut entries, "Count", self.store.add_int(n_kids as% i64));
+        let pages_id = self.store.add_dict(entries);
+        let pages_num = if self.xref_table.size > 1 then self.xref_table.size else 1;
+        if pages_num == 0xFFFF_FFFF {
+            return false;
+        }
+        self.xref_table.size = pages_num + 1;
+        self.cache_set(pages_num, pages_id);
+        let pages_ref = self.store.add_ref(types.ObjRef.{ num: pages_num, gen: 0 });
+        match self.store.get_mut(cat_id) {
+            types.CosObj.Dict(entries_mut) => {
+                types.entries_set(entries_mut, "Pages", pages_ref);
+            }
+            _ => {}
+        }
+        self.xref_table.repaired = true;
+        self.page_refs_cache.clear();
+        self.page_refs_loaded = false;
+        return true;
+    }
+
+    fn page_objects_among(&mut self, nums: &[u32]) -> vec.Vec<u32> {
+        let mut out = vec.Vec::<u32>.new();
+        for k in 0..nums.len() {
+            let Result.Ok(id) = self.get_object(nums[k]) else {
+                continue;
+            };
+            let is_page = match self.store.dict_get_name(id, "Type") {
+                Option.Some(t) => t.eq("Page"),
+                Option.None => false,
+            };
+            if is_page {
+                out.push(nums[k]);
+            }
+        }
+        return out;
+    }
+
+    // Rebuild the table from a full scan, keeping the entries that check out. Runs at most once per
+    // document: afterwards `repaired` is set even if the scan found nothing. Object streams found by
+    // the scan are indexed by `index_repaired_objstms` (not from here: it loads objects itself).
+    fn lazy_repair(&mut self) -> bool {
+        if self.xref_table.repaired {
+            return false;
+        }
+        let src = mem.replace(&mut self.src, vec.Vec::<u8>.new());
+        let rebuilt = xref.rebuild_xref(src.as_slice(), &mut self.store, Option.Some(&self.xref_table));
+        self.src = src;
+        match rebuilt {
+            Result.Ok(tbl) => {
+                self.replace_xref_table(tbl);
+                return true;
+            }
+            Result.Err(_) => {
+                self.xref_table.repaired = true;
+                return false;
+            }
+        }
+    }
+
+    fn replace_xref_table(&mut self, tbl: xref.XrefTable) {
+        self.xref_table = tbl;
+        self.obj_cache_dense.clear();
+        self.obj_cache_sparse.clear();
+        self.non_sig_annot_bits.clear();
+        self.objstm_loaded.clear();
+        self.page_refs_cache.clear();
+        self.page_refs_loaded = false;
+        self.pages_recovery_tried = false;
+        self.decoded_stream_cache.clear();
+        self.decoded_stream_cache_bytes = 0;
+    }
+
+    fn is_catalog_obj(&mut self, num: u32) -> bool {
+        let Result.Ok(id) = self.get_object(num) else {
+            return false;
+        };
+        if !self.store.is_dict(id) || self.store.dict_get(id, "Pages").is_none() {
+            return false;
+        }
+        return match self.store.dict_get_name(id, "Type") {
+            Option.Some(t) => mem.str_bytes(t).eq(mem.str_bytes("Catalog")),
+            Option.None => true,
+        };
+    }
+
+    fn root_is_catalog(&mut self) -> bool {
+        let Option.Some(r) = self.trailer_ref("Root") else {
+            return false;
+        };
+        return self.is_catalog_obj(r.num);
+    }
+
+    fn recover_root(&mut self) {
+        let cands = vec.Vec::<u32>.from_slice(self.xref_table.repair_catalogs.as_slice());
+        let mut k = cands.len();
+        while k > 0 {
+            k = k - 1;
+            if self.is_catalog_obj(cands[k]) {
+                self.set_root(cands[k]);
+                return;
+            }
+        }
+        // Catalogs packed in object streams are only visible through compressed entries.
+        let comp = xref.compressed_nums(&self.xref_table);
+        for i in 0..comp.len() {
+            let num = comp[i];
+            if self.is_catalog_obj(num) {
+                self.set_root(num);
+                return;
+            }
+        }
+    }
+
+    fn set_root(&mut self, num: u32) {
+        let gen: u16 = match self.xref_table.get(num) {
+            Option.Some(xref.XrefEntry.Uncompressed.{ offset: _, gen }) => gen,
+            _ => 0,
+        };
+        let root_id = self.store.add_ref(types.ObjRef.{ num: num, gen: gen });
+        types.entries_set(&mut self.xref_table.trailer_dict, "Root", root_id);
+    }
+
+    // Object numbers stored in object stream `stm_num` with their index, from its header.
+    fn read_objstm_header(&mut self, stm_num: u32) -> Result<vec.Vec<u32>, error.PdfError> {
+        let id = self.get_object(stm_num)?;
+        let count_i = self.store.dict_get_int(id, "N").ok_or(error.PdfError.InvalidStream)?;
+        let first_i = self.store.dict_get_int(id, "First").ok_or(error.PdfError.InvalidStream)?;
+        let Option.Some(count) = count_i as? usize else {
+            return Result.Err(error.PdfError.InvalidStream);
+        };
+        let Option.Some(first) = first_i as? usize else {
+            return Result.Err(error.PdfError.InvalidStream);
+        };
+        let data = self.decode_stream(id)?;
+        if first > data.len() || count > first / 2 {
+            return Result.Err(error.PdfError.InvalidStream);
+        }
+        let mut hdr_lex = lexer.new(&data.as_slice()[0..first]);
+        let mut nums = vec.Vec::<u32>.with_capacity(count);
+        for _ in 0..count {
+            let lexer.Token.Int(num_i64) = hdr_lex.next_token()? else {
+                return Result.Err(error.PdfError.InvalidStream);
+            };
+            let lexer.Token.Int(_) = hdr_lex.next_token()? else {
+                return Result.Err(error.PdfError.InvalidStream);
+            };
+            let Option.Some(num) = num_i64 as? u32 else {
+                return Result.Err(error.PdfError.InvalidStream);
+            };
+            nums.push(num);
+        }
+        return Result.Ok(nums);
+    }
+
+    // After a rebuild, add a `Compressed` entry for every object found in an object stream,
+    // unless a definition later in the file (uncompressed, or in a later object stream) exists.
+    fn index_repaired_objstms(&mut self) {
+        let stms = mem.replace(&mut self.xref_table.repair_objstms, vec.Vec::<u32>.new());
+        for k in 0..stms.len() {
+            let stm_num = stms[k];
+            let Option.Some(stm_off) = self.xref_table.get_uncompressed_offset(stm_num) else {
+                continue;
+            };
+            let Result.Ok(nums) = self.read_objstm_header(stm_num) else {
+                continue;
+            };
+            for idx in 0..nums.len() {
+                let num = nums[idx];
+                if num == 0 || num == stm_num {
+                    continue;
+                }
+                let take = match self.xref_table.get(num) {
+                    Option.None => true,
+                    Option.Some(xref.XrefEntry.Free) => true,
+                    Option.Some(xref.XrefEntry.Uncompressed.{ offset, gen: _ }) => offset < stm_off,
+                    Option.Some(xref.XrefEntry.Compressed.{ objstm_num: owner, index: _ }) => match self.xref_table.get_uncompressed_offset(owner) {
+                        Option.Some(owner_off) => owner != stm_num && owner_off < stm_off,
+                        Option.None => true,
+                    },
+                };
+                if take {
+                    self.xref_table.insert(num, xref.XrefEntry.Compressed.{ objstm_num: stm_num, index: idx as% u32 });
+                    self.cache_remove(num);
+                    if num >= self.xref_table.size && num < 0xFFFF_FFFF {
+                        self.xref_table.size = num + 1;
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn trailer_ref(&self, key: &str) -> Option<types.ObjRef> {
+        let id = types.entries_get(self.xref_table.trailer_dict.as_slice(), key)?;
+        return match self.store.get(id) {
+            types.CosObj.Ref(r) => Option.Some(*r),
+            _ => Option.None,
+        };
+    }
+
+    fn load_objstm(&mut self, objstm_num: u32) -> Result<(), error.PdfError> {
+        if self.objstm_loaded.contains_key(&objstm_num) {
+            return Result.Ok(());
+        }
+        let stm_entry = self.xref_table.get(objstm_num).ok_or(error.PdfError.ObjectNotFound)?;
+        let xref.XrefEntry.Uncompressed.{ offset: stm_offset, gen: _ } = stm_entry else {
+            return Result.Err(error.PdfError.InvalidStream);
+        };
+
+        let stm_ref: types.ObjRef;
+        let stm_id: idx.Id<types.ObjSlot>;
+        if self.encrypt_ctx.is_none() {
+            let (r, id) = parser.parse_indirect_object_ref_stream(self.src.as_slice(), stm_offset, &mut self.store)?;
+            stm_ref = r;
+            stm_id = id;
+        } else {
+            let (r, id) = parser.parse_indirect_object(self.src.as_slice(), stm_offset, &mut self.store)?;
+            stm_ref = r;
+            stm_id = id;
+            match &self.encrypt_ctx {
+                Option.Some(ctx) => {
+                    encrypt.decrypt_cos_object(ctx, &mut self.store, stm_id, stm_ref.num, stm_ref.gen)?;
+                }
+                Option.None => {}
+            }
+        }
+        let types.CosObj.Stream(st) = self.store.get(stm_id) else {
+            return Result.Err(error.PdfError.InvalidStream);
+        };
+        let dict_sl = st.dict.as_slice();
+        let is_objstm = match types.entries_get(dict_sl, "Type") {
+            Option.Some(t_id) => match self.store.get(t_id) {
+                types.CosObj.Name(s) => mem.str_bytes(s.as_str()).eq(mem.str_bytes("ObjStm")),
+                _ => false,
+            },
+            Option.None => false,
+        };
+        if !is_objstm {
+            return Result.Err(error.PdfError.InvalidStream);
+        }
+        let Option.Some(n_id) = types.entries_get(dict_sl, "N") else {
+            return Result.Err(error.PdfError.InvalidStream);
+        };
+        let types.CosObj.Int(n_val) = self.store.get(n_id) else {
+            return Result.Err(error.PdfError.InvalidStream);
+        };
+        let n_i64 = *n_val;
+        let Option.Some(first_id) = types.entries_get(dict_sl, "First") else {
+            return Result.Err(error.PdfError.InvalidStream);
+        };
+        let types.CosObj.Int(first_val) = self.store.get(first_id) else {
+            return Result.Err(error.PdfError.InvalidStream);
+        };
+        let first_i64 = *first_val;
+        if n_i64 < 0 || first_i64 < 0 {
+            return Result.Err(error.PdfError.InvalidStream);
+        }
+        let raw_sl = if st.src_len > 0
+            then &self.src.as_slice()[st.src_off..(st.src_off + st.src_len)]
+            else st.data.as_slice();
+        let decoded = pipeline.decode_stream_filters(raw_sl, &self.store, dict_sl)?;
+        *self.store.get_mut(stm_id) = types.CosObj.Null;
+        let Option.Some(count) = n_i64 as? usize else {
+            return Result.Err(error.PdfError.InvalidStream);
+        };
+        let Option.Some(first) = first_i64 as? usize else {
+            return Result.Err(error.PdfError.InvalidStream);
+        };
+        let data = decoded.as_slice();
+        if first > data.len() || count > first / 2 {
+            return Result.Err(error.PdfError.InvalidStream);
+        }
+
+        let mut hdr_lex = lexer.new(&data[0..first]);
+        let mut pairs = vec.Vec::<(u32, usize)>.with_capacity(count);
+        for _ in 0..count {
+            let lexer.Token.Int(num_i64) = hdr_lex.next_token()? else {
+                return Result.Err(error.PdfError.InvalidStream);
+            };
+            let lexer.Token.Int(off_i64) = hdr_lex.next_token()? else {
+                return Result.Err(error.PdfError.InvalidStream);
+            };
+            if num_i64 < 0 || num_i64 > 0xFFFF_FFFF || off_i64 < 0 {
+                return Result.Err(error.PdfError.InvalidStream);
+            }
+            let Option.Some(rel_u) = off_i64 as? usize else {
+                return Result.Err(error.PdfError.InvalidStream);
+            };
+            pairs.push((num_i64 as% u32, rel_u));
+        }
+
+        for pair in &pairs {
+            let (obj_num, rel_off) = *pair;
+            if rel_off >= data.len() - first {
+                return Result.Err(error.PdfError.InvalidStream);
+            }
+            let mut belongs = false;
+            match self.xref_table.get(obj_num) {
+                Option.Some(xref.XrefEntry.Compressed.{ objstm_num: owner, index: _ }) => {
+                    belongs = owner == objstm_num;
+                }
+                _ => {}
+            }
+            if !belongs || self.is_obj_cached(obj_num) {
+                continue;
+            }
+            let abs_off = first + rel_off;
+            let mut obj_lex = lexer.at(data, abs_off);
+            let parsed_id = parser.parse_object(&mut obj_lex, &mut self.store, 0)?;
+            self.cache_set(obj_num, parsed_id);
+        }
+
+        let _ = self.objstm_loaded.insert(objstm_num, true);
+        return Result.Ok(());
+    }
+
+    fn can_use_dense_cache(&self, num: u32) -> bool {
+        let n = num as usize;
+        if n >= OBJ_CACHE_BITSET_LIMIT {
+            return false;
+        }
+        return n < self.obj_cache_dense.len()
+            || n < 16384
+            || n < self.xref_table.len() * 2 + 64;
+    }
+
+    fn cache_get(&self, num: u32) -> Option<idx.Id<types.ObjSlot>> {
+        let n = num as usize;
+        if n < self.obj_cache_dense.len() {
+            let id = self.obj_cache_dense[n];
+            if !id.is_none() {
+                return Option.Some(id);
+            }
+            if self.obj_cache_sparse.is_empty() {
+                return Option.None;
+            }
+        }
+        return match self.obj_cache_sparse.get(&num) {
+            Option.Some(id) => Option.Some(*id),
+            Option.None => Option.None,
+        };
+    }
+
+    fn cache_set(&mut self, num: u32, id: idx.Id<types.ObjSlot>) {
+        if self.can_use_dense_cache(num) {
+            let n = num as usize;
+            if n >= self.obj_cache_dense.len() {
+                let mut new_len = if self.obj_cache_dense.is_empty() then 256usize else self.obj_cache_dense.len();
+                while new_len <= n {
+                    new_len = new_len * 2;
+                }
+                if new_len > OBJ_CACHE_BITSET_LIMIT {
+                    new_len = OBJ_CACHE_BITSET_LIMIT;
+                }
+                self.obj_cache_dense.resize(new_len, idx.Id::<types.ObjSlot>.none());
+            }
+            self.obj_cache_dense.as_mut_slice()[n] = id;
+            if !self.obj_cache_sparse.is_empty() {
+                let _ = self.obj_cache_sparse.remove(&num);
+            }
+            return;
+        }
+        let _ = self.obj_cache_sparse.insert(num, id);
+    }
+
+    fn cache_remove(&mut self, num: u32) {
+        let n = num as usize;
+        if n < self.obj_cache_dense.len() {
+            self.obj_cache_dense.as_mut_slice()[n] = idx.Id::<types.ObjSlot>.none();
+        }
+        if !self.obj_cache_sparse.is_empty() {
+            let _ = self.obj_cache_sparse.remove(&num);
+        }
+    }
+
+    fn is_obj_cached(&self, num: u32) -> bool {
+        return self.cache_get(num).is_some();
+    }
+
+    pub fn is_known_non_sig_annot(&self, num: u32) -> bool {
+        return bitset_has(&self.non_sig_annot_bits, num);
+    }
+
+    pub fn mark_known_non_sig_annot(&mut self, num: u32) {
+        bitset_set(&mut self.non_sig_annot_bits, num);
+    }
+
+    fn clear_non_sig_annot(&mut self, num: u32) {
+        bitset_clear(&mut self.non_sig_annot_bits, num);
+    }
+
+    pub fn parse_uncompressed_ephemeral(
+        &self,
+        num: u32,
+        tmp_store: &mut types.CosStore,
+    ) -> Result<Option<idx.Id<types.ObjSlot>>, error.PdfError> {
+        if self.is_obj_cached(num) {
+            return Result.Ok(Option.None);
+        }
+        match self.xref_table.get_uncompressed_offset(num) {
+            Option.Some(offset) => {
+                let (obj_ref, id) = parser.parse_indirect_object(self.src.as_slice(), offset, tmp_store)?;
+                match &self.encrypt_ctx {
+                    Option.Some(ctx) => {
+                        encrypt.decrypt_cos_object(ctx, tmp_store, id, obj_ref.num, obj_ref.gen)?;
+                    }
+                    Option.None => {}
+                }
+                return Result.Ok(Option.Some(id));
+            }
+            Option.None => {
+                return Result.Ok(Option.None);
+            }
+        }
+    }
+
+    /// For a pass that loads many objects and needs each one once: call before `get_object(num)` and give the
+    /// result to `forget_object` when done with the object.
+    pub fn transient_mark(&self, num: u32) -> Option<usize> {
+        if self.uncompressed_offset_if_uncached(num).is_none() {
+            return Option.None;
+        }
+        return Option.Some(self.store.objs.len());
+    }
+
+    /// Drops object `num`, loaded since `mark`, from the store; it is parsed again when asked for. Nothing
+    /// else may have been added to the store in between.
+    pub fn forget_object(&mut self, num: u32, mark: Option<usize>) {
+        let Option.Some(len) = mark else {
+            return;
+        };
+        // A repair during the load put a new trailer in the store.
+        if self.xref_table.repaired {
+            return;
+        }
+        self.cache_remove(num);
+        self.store.objs.truncate(len);
+    }
+
+    /// Object `num` parsed into `tmp` (cleared first) instead of the document's store, for a pass over many
+    /// objects that needs each one once. Stream data stays in `src_bytes()`; when the result's flag is true
+    /// it is still RC4-encrypted there and `sbox` decrypts it. None (cached, in an object stream, or not
+    /// readable where the xref says): use `get_object`.
+    pub fn parse_ephemeral(
+        &self,
+        num: u32,
+        tmp: &mut types.CosStore,
+        sbox: &mut [u8; 256],
+    ) -> Option<(idx.Id<types.ObjSlot>, bool)> {
+        let offset = self.uncompressed_offset_if_uncached(num)?;
+        tmp.objs.clear();
+        let Result.Ok((obj_ref, id)) = parser.parse_indirect_object_ref_stream(self.src.as_slice(), offset, tmp) else {
+            return Option.None;
+        };
+        if obj_ref.num != num {
+            return Option.None;
+        }
+        return match &self.encrypt_ctx {
+            Option.Some(ctx) => match encrypt.decrypt_ref_stream_object(ctx, self.src.as_slice(), tmp, id, obj_ref, sbox) {
+                Result.Ok(sealed) => Option.Some((id, sealed)),
+                Result.Err(_) => Option.None,
+            },
+            Option.None => Option.Some((id, false)),
+        };
+    }
+
+    pub fn src_bytes(&self) -> &[u8] from self {
+        return self.src.as_slice();
+    }
+
+    pub fn take_src(&mut self) -> vec.Vec<u8> {
+        self.obj_cache_dense.clear();
+        self.obj_cache_sparse.clear();
+        self.non_sig_annot_bits.clear();
+        return mem.replace(&mut self.src, vec.Vec::<u8>.new());
+    }
+
+    pub fn stream_data_len(&self, obj_id: idx.Id<types.ObjSlot>) -> usize {
+        return match self.store.get(obj_id) {
+            types.CosObj.Stream(st) => if st.src_len > 0 then st.src_len else st.data.len(),
+            _ => 0,
+        };
+    }
+
+    pub fn stream_data_slice(&self, obj_id: idx.Id<types.ObjSlot>) -> &[u8] from self {
+        let mut src_off: usize = 0;
+        let mut src_len: usize = 0;
+        let mut has_src = false;
+        let mut is_stm = false;
+        match self.store.get(obj_id) {
+            types.CosObj.Stream(st) => {
+                is_stm = true;
+                if st.src_len > 0 {
+                    has_src = true;
+                    src_off = st.src_off;
+                    src_len = st.src_len;
+                }
+            }
+            _ => {}
+        }
+        if !is_stm {
+            return &self.src.as_slice()[0..0usize];
+        }
+        if has_src {
+            return &self.src.as_slice()[src_off..(src_off + src_len)];
+        }
+        return match self.store.get(obj_id) {
+            types.CosObj.Stream(st) => st.data.as_slice(),
+            _ => &self.src.as_slice()[0..0usize],
+        };
+    }
+
+    pub fn clone_stream_data(&self, obj_id: idx.Id<types.ObjSlot>) -> vec.Vec<u8> {
+        return vec.Vec::<u8>.from_slice(self.stream_data_slice(obj_id));
+    }
+
+    pub fn uncompressed_offset_if_uncached(&self, num: u32) -> Option<usize> {
+        if self.is_obj_cached(num) {
+            return Option.None;
+        }
+        return self.xref_table.get_uncompressed_offset(num);
+    }
+
+    pub fn try_scan_page_annots_refs_uncompressed(&self, page_num: u32, out: &mut vec.Vec<u32>) -> bool {
+        out.clear();
+        let Option.Some(offset) = self.uncompressed_offset_if_uncached(page_num) else {
+            return false;
+        };
+        let src = self.src.as_slice();
+        let mut lex = lexer.at(src, offset);
+        let Option.Some(n_val) = lex.scan_uint() else {
+            return false;
+        };
+        if n_val != (page_num as u64) {
+            return false;
+        }
+        let Option.Some(g_val) = lex.scan_uint() else {
+            return false;
+        };
+        if (g_val as? u16).is_none() {
+            return false;
+        }
+        if !lex.read_word_bytes().eq(mem.str_bytes("obj")) {
+            return false;
+        }
+        lex.skip_ws_and_comments();
+        let n = src.len();
+        if lex.pos + 2 > n || src[lex.pos] != chars.LT || src[lex.pos + 1] != chars.LT {
+            return false;
+        }
+        lex.pos = lex.pos + 2;
+
+        let mut annots_arr_ref: Option<u32> = Option.None;
+        let mut seen_annots = false;
+        loop {
+            lex.skip_ws_and_comments();
+            if lex.pos + 1 < n && src[lex.pos] == chars.GT && src[lex.pos + 1] == chars.GT {
+                lex.pos = lex.pos + 2;
+                break;
+            }
+            let Option.Some(kb) = lex.read_name_raw() else {
+                out.clear();
+                return false;
+            };
+            let key_end = lex.pos;
+            let key_start = key_end - kb.len();
+            let key_sl = &src[key_start..key_end];
+            if key_sl.eq(mem.str_bytes("Annots")) {
+                if seen_annots {
+                    out.clear();
+                    return false;
+                }
+                seen_annots = true;
+                lex.skip_ws_and_comments();
+                if lex.pos >= n {
+                    out.clear();
+                    return false;
+                }
+                if src[lex.pos] == chars.LBRACKET {
+                    lex.pos = lex.pos + 1;
+                    loop {
+                        lex.skip_ws_and_comments();
+                        if lex.pos >= n {
+                            out.clear();
+                            return false;
+                        }
+                        if src[lex.pos] == chars.RBRACKET {
+                            lex.pos = lex.pos + 1;
+                            break;
+                        }
+                        let Option.Some(ar) = lex.scan_obj_ref() else {
+                            out.clear();
+                            return false;
+                        };
+                        out.push(ar.num);
+                    }
+                } else {
+                    let saved = lex.pos;
+                    match lex.scan_obj_ref() {
+                        Option.Some(ar) => {
+                            annots_arr_ref = Option.Some(ar.num);
+                        }
+                        Option.None => {
+                            lex.pos = saved;
+                            if !lex.read_word_bytes().eq(mem.str_bytes("null")) {
+                                out.clear();
+                                return false;
+                            }
+                        }
+                    }
+                }
+            } else {
+                if !lex.skip_value(0) {
+                    out.clear();
+                    return false;
+                }
+            }
+        }
+
+        if !lex.read_word_bytes().eq(mem.str_bytes("endobj")) {
+            out.clear();
+            return false;
+        }
+
+        let Option.Some(arr_num) = annots_arr_ref else {
+            return true;
+        };
+        let Option.Some(arr_off) = self.uncompressed_offset_if_uncached(arr_num) else {
+            out.clear();
+            return false;
+        };
+        return scan_indirect_ref_array_uncompressed(src, arr_num, arr_off, out);
+    }
+
+    pub fn get_object(&mut self, num: u32) -> Result<idx.Id<types.ObjSlot>, error.PdfError> {
+        match self.cache_get(num) {
+            Option.Some(id) => {
+                return Result.Ok(id);
+            }
+            Option.None => {}
+        }
+        let res = self.load_object(num);
+        // An uncompressed entry whose offset does not hold object `num` (or holds nothing parsable)
+        // means the xref is damaged where the sampled check at open did not look: rebuild once.
+        let suspect = match &res {
+            Result.Ok((matched, _)) => !*matched,
+            Result.Err(_) => true,
+        };
+        if suspect && self.xref_table.get_uncompressed_offset(num).is_some() && self.lazy_repair() {
+            let (_, id) = self.load_object(num)?;
+            return Result.Ok(id);
+        }
+        let (_, id) = res?;
+        return Result.Ok(id);
+    }
+
+    // Load and cache object `num` from its xref entry; the bool is false when an uncompressed
+    // entry's offset holds a different object number (the object is still returned).
+    fn load_object(&mut self, num: u32) -> Result<(bool, idx.Id<types.ObjSlot>), error.PdfError> {
+        let entry = self.xref_table.get(num).ok_or(error.PdfError.ObjectNotFound)?;
+
+        match entry {
+            xref.XrefEntry.Free => {
+                return Result.Err(error.PdfError.ObjectNotFound);
+            }
+            xref.XrefEntry.Uncompressed.{ offset, gen: _ } => {
+                let obj_ref: types.ObjRef;
+                let id: idx.Id<types.ObjSlot>;
+                if self.encrypt_ctx.is_none() {
+                    let (r, oid) = parser.parse_indirect_object_ref_stream(self.src.as_slice(), offset, &mut self.store)?;
+                    obj_ref = r;
+                    id = oid;
+                } else {
+                    let (r, oid) = parser.parse_indirect_object(self.src.as_slice(), offset, &mut self.store)?;
+                    obj_ref = r;
+                    id = oid;
+                    match &self.encrypt_ctx {
+                        Option.Some(ctx) => {
+                            encrypt.decrypt_cos_object(ctx, &mut self.store, id, obj_ref.num, obj_ref.gen)?;
+                        }
+                        Option.None => {}
+                    }
+                }
+                self.cache_set(num, id);
+                return Result.Ok((obj_ref.num == num, id));
+            }
+            xref.XrefEntry.Compressed.{ objstm_num, index: _ } => {
+                self.load_objstm(objstm_num)?;
+                return match self.cache_get(num) {
+                    Option.Some(id) => Result.Ok((true, id)),
+                    Option.None => Result.Err(error.PdfError.ObjectNotFound),
+                };
+            }
+        }
+    }
+
+    pub fn decode_stream(&mut self, obj_id: idx.Id<types.ObjSlot>) -> Result<vec.Vec<u8>, error.PdfError> {
+        return self.decode_stream_depth(obj_id, 0);
+    }
+
+    pub fn decode_stream_cached_ref(
+        &mut self,
+        obj_num: u32,
+        obj_id: idx.Id<types.ObjSlot>,
+    ) -> Result<&[u8], error.PdfError> from self {
+        if obj_num != 0 && self.decoded_stream_cache.contains_key(&obj_num) {
+            return match self.decoded_stream_cache.get(&obj_num) {
+                Option.Some(cached) => Result.Ok(cached.as_slice()),
+                Option.None => Result.Ok(&self.scratch_decoded_stream.as_slice()[0..0usize]),
+            };
+        }
+        let decoded = self.decode_stream(obj_id)?;
+        if obj_num != 0
+            && decoded.len() <= 8_388_608
+            && self.decoded_stream_cache.len() < 64
+            && self.decoded_stream_cache_bytes + decoded.len() <= 33_554_432 {
+            self.decoded_stream_cache_bytes = self.decoded_stream_cache_bytes + decoded.len();
+            let _ = self.decoded_stream_cache.insert(obj_num, decoded);
+            return match self.decoded_stream_cache.get(&obj_num) {
+                Option.Some(cached) => Result.Ok(cached.as_slice()),
+                Option.None => Result.Ok(&self.scratch_decoded_stream.as_slice()[0..0usize]),
+            };
+        }
+        self.scratch_decoded_stream = decoded;
+        return Result.Ok(self.scratch_decoded_stream.as_slice());
+    }
+
+    pub fn decode_stream_cached_obj(
+        &mut self,
+        obj_num: u32,
+        obj_id: idx.Id<types.ObjSlot>,
+    ) -> Result<vec.Vec<u8>, error.PdfError> {
+        let bytes = self.decode_stream_cached_ref(obj_num, obj_id)?;
+        return Result.Ok(vec.Vec::<u8>.from_slice(bytes));
+    }
+
+    rec fn decode_stream_depth(&mut self, obj_id: idx.Id<types.ObjSlot>, depth: u32) -> Result<vec.Vec<u8>, error.PdfError> {
+        if depth > 4 {
+            return Result.Err(error.PdfError.RecursionLimit);
+        }
+        match self.store.get(obj_id) {
+            types.CosObj.Stream(st) => {
+                let dict_sl = st.dict.as_slice();
+                let mut fast_ok = true;
+                match types.entries_get(dict_sl, "Filter") {
+                    Option.Some(fid) => {
+                        match self.store.get(fid) {
+                            types.CosObj.Name(_) => {}
+                            types.CosObj.Array(arr) => {
+                                for item in arr {
+                                    match self.store.get(*item) {
+                                        types.CosObj.Ref(_) => {
+                                            fast_ok = false;
+                                            break;
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                            }
+                            _ => { fast_ok = false; }
+                        }
+                    }
+                    Option.None => {}
+                }
+                if fast_ok {
+                    match types.entries_get(dict_sl, "DecodeParms") {
+                        Option.Some(pid) => {
+                            match self.store.get(pid) {
+                                types.CosObj.Null => {}
+                                types.CosObj.Dict(_) => {
+                                    if self.store.dict_get_ref(pid, "JBIG2Globals").is_some() {
+                                        fast_ok = false;
+                                    }
+                                }
+                                types.CosObj.Array(arr) => {
+                                    for item in arr {
+                                        match self.store.get(*item) {
+                                            types.CosObj.Null => {}
+                                            types.CosObj.Dict(_) => {
+                                                if self.store.dict_get_ref(*item, "JBIG2Globals").is_some() {
+                                                    fast_ok = false;
+                                                    break;
+                                                }
+                                            }
+                                            _ => {
+                                                fast_ok = false;
+                                                break;
+                                            }
+                                        }
+                                    }
+                                }
+                                _ => { fast_ok = false; }
+                            }
+                        }
+                        Option.None => {}
+                    }
+                }
+                if fast_ok {
+                    let raw_sl = if st.src_len > 0
+                        then &self.src.as_slice()[st.src_off..(st.src_off + st.src_len)]
+                        else st.data.as_slice();
+                    return pipeline.decode_stream_filters(raw_sl, &self.store, dict_sl);
+                }
+            }
+            _ => {
+                return Result.Err(error.PdfError.InvalidStream);
+            }
+        }
+        let types.CosObj.Stream(st) = self.store.get(obj_id) else {
+            return Result.Err(error.PdfError.InvalidStream);
+        };
+        let mut dict = types.clone_dict_entries(st.dict.as_slice());
+        let raw_sl = if st.src_len > 0
+            then &self.src.as_slice()[st.src_off..(st.src_off + st.src_len)]
+            else st.data.as_slice();
+        let raw = vec.Vec::<u8>.from_slice(raw_sl);
+        match types.entries_get(dict.as_slice(), "Filter") {
+            Option.Some(fid) => {
+                let resolved_f = self.resolve_obj_id(fid)?;
+                types.entries_set(&mut dict, "Filter", resolved_f);
+            }
+            Option.None => {}
+        }
+        let mut jbig2_globals = vec.Vec::<u8>.new();
+        match types.entries_get(dict.as_slice(), "DecodeParms") {
+            Option.Some(pid) => {
+                let mut resolved_p = self.resolve_obj_id(pid)?;
+                let mut item_ids = vec.Vec::<idx.Id<types.ObjSlot>>.new();
+                let mut is_arr = false;
+                match self.store.get(resolved_p) {
+                    types.CosObj.Array(arr) => {
+                        is_arr = true;
+                        item_ids.extend_from_slice(arr.as_slice());
+                    }
+                    _ => {}
+                }
+                if is_arr {
+                    let mut new_items = vec.Vec::<idx.Id<types.ObjSlot>>.with_capacity(item_ids.len());
+                    for item_id in &item_ids {
+                        let r_item = self.resolve_obj_id(*item_id)?;
+                        if jbig2_globals.is_empty() {
+                            match self.store.dict_get_ref(r_item, "JBIG2Globals") {
+                                Option.Some(gref) => {
+                                    let g_id = self.get_object(gref.num)?;
+                                    jbig2_globals = self.decode_stream_depth(g_id, depth + 1)?;
+                                }
+                                Option.None => {}
+                            }
+                        }
+                        new_items.push(r_item);
+                    }
+                    resolved_p = self.store.add_array(new_items);
+                } else {
+                    match self.store.dict_get_ref(resolved_p, "JBIG2Globals") {
+                        Option.Some(gref) => {
+                            let g_id = self.get_object(gref.num)?;
+                            jbig2_globals = self.decode_stream_depth(g_id, depth + 1)?;
+                        }
+                        Option.None => {}
+                    }
+                }
+                types.entries_set(&mut dict, "DecodeParms", resolved_p);
+            }
+            Option.None => {}
+        }
+        return pipeline.decode_stream_filters_with_globals(
+            raw.as_slice(),
+            &self.store,
+            dict.as_slice(),
+            jbig2_globals.as_slice(),
+        );
+    }
+
+    /// The dictionary of stream `obj_id` with `/Filter` and `/DecodeParms` resolved.
+    fn filter_dict(&mut self, obj_id: idx.Id<types.ObjSlot>) -> Result<vec.Vec<types.DictEntry>, error.PdfError> {
+        let types.CosObj.Stream(st) = self.store.get(obj_id) else {
+            return Result.Err(error.PdfError.InvalidStream);
+        };
+        let mut dict = types.clone_dict_entries(st.dict.as_slice());
+        for key in &["Filter", "DecodeParms"] {
+            let Option.Some(raw_id) = types.entries_get(dict.as_slice(), *key) else {
+                continue;
+            };
+            let id = self.resolve_obj_id(raw_id)?;
+            types.entries_set(&mut dict, *key, id);
+            let mut items = vec.Vec::<idx.Id<types.ObjSlot>>.new();
+            let mut has_ref = false;
+            match self.store.get(id) {
+                types.CosObj.Array(arr) => {
+                    for item in arr {
+                        items.push(*item);
+                        match self.store.get(*item) {
+                            types.CosObj.Ref(_) => { has_ref = true; }
+                            _ => {}
+                        }
+                    }
+                }
+                _ => {}
+            }
+            if has_ref {
+                for i in 0..items.len() {
+                    items[i] = self.resolve_obj_id(items[i])?;
+                }
+                let arr_id = self.store.add_array(items);
+                types.entries_set(&mut dict, *key, arr_id);
+            }
+        }
+        return Result.Ok(dict);
+    }
+
+    /// `true` when the last filter of stream `obj_id` is `DCTDecode`.
+    pub fn is_dct_stream(&mut self, obj_id: idx.Id<types.ObjSlot>) -> bool {
+        let Result.Ok(dict) = self.filter_dict(obj_id) else {
+            return false;
+        };
+        return pipeline.ends_in_dct(&self.store, dict.as_slice());
+    }
+
+    /// `true` when the last filter of stream `obj_id` is `JPXDecode`. `decode_stream` then gives one byte per sample,
+    /// whatever `/BitsPerComponent` says.
+    pub fn is_jpx_stream(&mut self, obj_id: idx.Id<types.ObjSlot>) -> bool {
+        let Result.Ok(dict) = self.filter_dict(obj_id) else {
+            return false;
+        };
+        return pipeline.ends_in_jpx(&self.store, dict.as_slice());
+    }
+
+    /// The header of the JPEG 2000 image in stream `obj_id` (`is_jpx_stream`).
+    pub fn jpx_stream_info(&mut self, obj_id: idx.Id<types.ObjSlot>) -> Result<jpx.JpxInfo, error.PdfError> {
+        let dict = self.filter_dict(obj_id)?;
+        return pipeline.jpx_stream_info(self.stream_data_slice(obj_id), &self.store, dict.as_slice());
+    }
+
+    /// The rows of a `w` pixels wide `/ImageMask` in stream `obj_id`, one bit per pixel.
+    pub fn decode_stencil_bits(&mut self, obj_id: idx.Id<types.ObjSlot>, w: usize) -> Result<vec.Vec<u8>, error.PdfError> {
+        let raw = self.decode_stream(obj_id)?;
+        if w == 0 || !self.is_jpx_stream(obj_id) {
+            return Result.Ok(raw);
+        }
+        let stride = (w + 7) / 8;
+        let h = raw.len() / w;
+        let mut bits = vec.Vec.filled(stride * h, 0u8);
+        for y in 0..h {
+            for x in 0..w {
+                if raw[y * w + x] >= 128 {
+                    let at = y * stride + x / 8;
+                    bits[at] = bits[at] | (0x80u8 >> ((x % 8) as% u8));
+                }
+            }
+        }
+        return Result.Ok(bits);
+    }
+
+    /// The JPEG in stream `obj_id` (`is_dct_stream`), not decoded. Without `DctStream.unwrapped` the file is
+    /// `stream_data_slice(obj_id)`.
+    pub fn open_dct_stream(&mut self, obj_id: idx.Id<types.ObjSlot>) -> Result<pipeline.DctStream, error.PdfError> {
+        let dict = self.filter_dict(obj_id)?;
+        return pipeline.open_dct_stream(self.stream_data_slice(obj_id), &self.store, dict.as_slice());
+    }
+
+    pub fn trailer_file_id(&mut self) -> Option<([u8; 16], [u8; 16])> {
+        let id_entry = types.entries_get(self.xref_table.trailer_dict.as_slice(), "ID")?;
+        let arr_id = self.resolve_obj_id(id_entry).ok()?;
+        let types.CosObj.Array(arr) = self.store.get(arr_id) else {
+            return Option.None;
+        };
+        if arr.len() < 2 {
+            return Option.None;
+        }
+        let elem0 = arr[0];
+        let elem1 = arr[1];
+        let id0 = read_str_16(&self.store, elem0)?;
+        let id1 = read_str_16(&self.store, elem1)?;
+        return Option.Some((id0, id1));
+    }
+
+    pub fn set_trailer_info_ref(&mut self, info_ref: Option<types.ObjRef>) {
+        match info_ref {
+            Option.Some(r) => {
+                let rid = self.store.add_ref(r);
+                types.entries_set(&mut self.xref_table.trailer_dict, "Info", rid);
+            }
+            Option.None => {
+                types.entries_remove(&mut self.xref_table.trailer_dict, "Info");
+            }
+        }
+    }
+
+    pub fn apply_incremental_suffix(
+        &mut self,
+        suffix: &[u8],
+        written: &[(u32, u16, usize)],
+        new_size: u32,
+    ) {
+        let need = self.src.len() + suffix.len();
+        if need > self.src.capacity() {
+            // Growing would double the capacity, and with it the memory a large file takes for one edit.
+            let mut grown = vec.Vec::<u8>.with_capacity(need + need / 16 + 4096);
+            grown.extend_from_slice(self.src.as_slice());
+            self.src = grown;
+        }
+        self.src.extend_from_slice(suffix);
+        for w in written {
+            let (obj_num, gen, offset) = *w;
+            self.xref_table.insert(
+                obj_num,
+                xref.XrefEntry.Uncompressed.{ offset: offset, gen: gen },
+            );
+            let _ = self.objstm_loaded.remove(&obj_num);
+            self.cache_remove(obj_num);
+            self.clear_non_sig_annot(obj_num);
+            match self.decoded_stream_cache.remove(&obj_num) {
+                Option.Some(old_b) => {
+                    if self.decoded_stream_cache_bytes >= old_b.len() {
+                        self.decoded_stream_cache_bytes = self.decoded_stream_cache_bytes - old_b.len();
+                    } else {
+                        self.decoded_stream_cache_bytes = 0;
+                    }
+                }
+                Option.None => {}
+            }
+        }
+        if new_size > self.xref_table.size {
+            self.xref_table.size = new_size;
+        }
+    }
+
+    pub fn apply_incremental_suffix_with_info(
+        &mut self,
+        suffix: &[u8],
+        written: &[(u32, u16, usize)],
+        new_size: u32,
+        new_info_ref: Option<types.ObjRef>,
+    ) {
+        self.apply_incremental_suffix(suffix, written, new_size);
+        if !obj_ref_opts_equal(self.trailer_ref("Info"), new_info_ref) {
+            self.set_trailer_info_ref(new_info_ref);
+        }
+    }
+
+    pub fn rollback_incremental_suffix(
+        &mut self,
+        prev_len: usize,
+        prev_entries: &[(u32, Option<xref.XrefEntry>)],
+        prev_size: u32,
+        prev_info_ref: Option<types.ObjRef>,
+    ) {
+        self.src.truncate(prev_len);
+        for pe in prev_entries {
+            let (obj_num, prev_opt) = *pe;
+            match prev_opt {
+                Option.Some(e) => {
+                    match e {
+                        xref.XrefEntry.Compressed.{ objstm_num, index: _ } => {
+                            let _ = self.objstm_loaded.remove(&objstm_num);
+                        }
+                        _ => {}
+                    }
+                    self.xref_table.insert(obj_num, e);
+                }
+                Option.None => {
+                    self.xref_table.remove(obj_num);
+                }
+            }
+            let _ = self.objstm_loaded.remove(&obj_num);
+            self.cache_remove(obj_num);
+            self.clear_non_sig_annot(obj_num);
+            match self.decoded_stream_cache.remove(&obj_num) {
+                Option.Some(old_b) => {
+                    if self.decoded_stream_cache_bytes >= old_b.len() {
+                        self.decoded_stream_cache_bytes = self.decoded_stream_cache_bytes - old_b.len();
+                    } else {
+                        self.decoded_stream_cache_bytes = 0;
+                    }
+                }
+                Option.None => {}
+            }
+        }
+        self.xref_table.size = prev_size;
+        if !obj_ref_opts_equal(self.trailer_ref("Info"), prev_info_ref) {
+            self.set_trailer_info_ref(prev_info_ref);
+        }
+    }
+
+    pub fn has_page_refs_cached(&self) -> bool {
+        return self.page_refs_loaded;
+    }
+
+    pub fn set_page_refs_cache(&mut self, refs: vec.Vec<types.ObjRef>) {
+        self.page_refs_cache = refs;
+        self.page_refs_loaded = true;
+    }
+
+    pub fn page_refs(&mut self) -> Result<vec.Vec<types.ObjRef>, error.PdfError> {
+        if !self.page_refs_loaded {
+            let refs = self.walk_page_refs()?;
+            self.page_refs_cache = refs;
+            self.page_refs_loaded = true;
+            if self.page_refs_cache.is_empty() && self.recover_pages() {
+                let recovered = self.walk_page_refs()?;
+                self.page_refs_cache = recovered;
+                self.page_refs_loaded = true;
+            }
+        }
+        return Result.Ok(vec.Vec::<types.ObjRef>.from_slice(self.page_refs_cache.as_slice()));
+    }
+
+    fn walk_page_refs(&mut self) -> Result<vec.Vec<types.ObjRef>, error.PdfError> {
+        let mut refs = vec.Vec::<types.ObjRef>.new();
+        let Option.Some(root_ref) = self.trailer_ref("Root") else {
+            return Result.Ok(refs);
+        };
+        let cat_id = self.get_object(root_ref.num)?;
+        let Option.Some(pages_ref) = self.store.dict_get_ref(cat_id, "Pages") else {
+            return Result.Ok(refs);
+        };
+        let mut visited = map.HashMap::<u32, bool>.new();
+        collect_page_refs_node(self, pages_ref, &mut visited, &mut refs, 0)?;
+        return Result.Ok(refs);
+    }
+
+    pub fn page_count(&mut self) -> Result<usize, error.PdfError> {
+        if !self.page_refs_loaded {
+            let _ = self.page_refs()?;
+        }
+        return Result.Ok(self.page_refs_cache.len());
+    }
+
+    pub fn prepare_incremental(&mut self) -> Option<IncrementalMeta> {
+        // A repaired file's own xref is broken; appending an update with `/Prev` pointing at it
+        // would keep the damage. Callers fall back to a full rewrite.
+        if self.xref_table.repaired {
+            return Option.None;
+        }
+        let prev_xref_off = xref.find_last_startxref(self.src.as_slice())?;
+        let root_ref = self.trailer_ref("Root")?;
+        let info_ref = self.trailer_ref("Info");
+        let enc_ref = self.trailer_ref("Encrypt");
+        let file_id = self.trailer_file_id();
+
+        if self.encrypt_ctx.is_some() {
+            if enc_ref.is_none() || file_id.is_none() {
+                return Option.None;
+            }
+        } else if types.entries_get(self.xref_table.trailer_dict.as_slice(), "Encrypt").is_some() {
+            return Option.None;
+        }
+
+        let next_num: u32 = if self.xref_table.size > 1 then self.xref_table.size else 2;
+        return Option.Some(
+            IncrementalMeta.{
+                prev_xref_off: prev_xref_off,
+                root_ref: root_ref,
+                info_ref: info_ref,
+                enc_ref: enc_ref,
+                file_id: file_id,
+                next_num: next_num,
+            },
+        );
+    }
+
+    pub fn set_inc_iv_seed(&mut self, seed: [u8; 32]) {
+        self.inc_iv_seed = seed;
+    }
+
+    pub fn finalize_incremental(
+        &self,
+        meta: IncrementalMeta,
+        tmp_store: &mut types.CosStore,
+        updated_objs: &[writer.IndirectObj],
+        next_num: u32,
+    ) -> Result<(vec.Vec<u8>, vec.Vec<(u32, u16, usize)>, u32), error.PdfError> {
+        match &self.encrypt_ctx {
+            Option.Some(ctx) => {
+                let enc_ctx = ctx.clone();
+                let mut seed_zero: u8 = 0;
+                for i in 0..32usize {
+                    seed_zero = seed_zero | self.inc_iv_seed[i];
+                }
+                let mut h = sha256.Sha256.new();
+                h.update(mem.str_bytes("clef-pdf-inc-iv-v1"));
+                h.update(&self.inc_iv_seed[0..32usize]);
+                if seed_zero == 0 {
+                    h.update(enc_ctx.file_key.as_slice());
+                }
+                let src_len_u64 = self.src.len() as u64;
+                let prev_off_u64 = meta.prev_xref_off as u64;
+                let ctx_bytes: [u8; 20] = [
+                    (src_len_u64 & 0xFF) as% u8,
+                    ((src_len_u64 >> 8) & 0xFF) as% u8,
+                    ((src_len_u64 >> 16) & 0xFF) as% u8,
+                    ((src_len_u64 >> 24) & 0xFF) as% u8,
+                    ((src_len_u64 >> 32) & 0xFF) as% u8,
+                    ((src_len_u64 >> 40) & 0xFF) as% u8,
+                    ((src_len_u64 >> 48) & 0xFF) as% u8,
+                    ((src_len_u64 >> 56) & 0xFF) as% u8,
+                    (prev_off_u64 & 0xFF) as% u8,
+                    ((prev_off_u64 >> 8) & 0xFF) as% u8,
+                    ((prev_off_u64 >> 16) & 0xFF) as% u8,
+                    ((prev_off_u64 >> 24) & 0xFF) as% u8,
+                    ((prev_off_u64 >> 32) & 0xFF) as% u8,
+                    ((prev_off_u64 >> 40) & 0xFF) as% u8,
+                    ((prev_off_u64 >> 48) & 0xFF) as% u8,
+                    ((prev_off_u64 >> 56) & 0xFF) as% u8,
+                    (next_num & 0xFF) as% u8,
+                    ((next_num >> 8) & 0xFF) as% u8,
+                    ((next_num >> 16) & 0xFF) as% u8,
+                    ((next_num >> 24) & 0xFF) as% u8,
+                ];
+                h.update(&ctx_bytes);
+                let iv_seed = h.finalize();
+                for uo in updated_objs {
+                    encrypt.encrypt_cos_object_with_iv_seed(
+                        &enc_ctx,
+                        tmp_store,
+                        uo.id,
+                        uo.obj_ref.num,
+                        uo.obj_ref.gen,
+                        &iv_seed,
+                    )?;
+                }
+            }
+            Option.None => {}
+        }
+        return Result.Ok(
+            writer.build_incremental_suffix_with_trailer(
+                self.src.as_slice(),
+                meta.prev_xref_off,
+                next_num,
+                tmp_store,
+                updated_objs,
+                meta.root_ref,
+                meta.info_ref,
+                meta.enc_ref,
+                meta.file_id,
+            ),
+        );
+    }
+}
+
+fn bitset_has(bits: &vec.Vec<u64>, num: u32) -> bool {
+    let idx = num as usize;
+    if idx >= OBJ_CACHE_BITSET_LIMIT {
+        return false;
+    }
+    let word_idx = idx >> 6;
+    let sl = bits.as_slice();
+    if word_idx < sl.len() {
+        let bit = 1 << ((idx & 63) as u64);
+        return (sl[word_idx] & bit) != 0;
+    }
+    return false;
+}
+
+fn bitset_set(bits: &mut vec.Vec<u64>, num: u32) {
+    let idx = num as usize;
+    if idx >= OBJ_CACHE_BITSET_LIMIT {
+        return;
+    }
+    let word_idx = idx >> 6;
+    if bits.len() <= word_idx {
+        bits.resize(word_idx + 1, 0);
+    }
+    let sl = bits.as_mut_slice();
+    if word_idx < sl.len() {
+        let bit = 1 << ((idx & 63) as u64);
+        sl[word_idx] = sl[word_idx] | bit;
+    }
+}
+
+fn bitset_clear(bits: &mut vec.Vec<u64>, num: u32) {
+    let idx = num as usize;
+    if idx >= OBJ_CACHE_BITSET_LIMIT {
+        return;
+    }
+    let word_idx = idx >> 6;
+    let sl = bits.as_mut_slice();
+    if word_idx < sl.len() {
+        let bit = 1 << ((idx & 63) as u64);
+        sl[word_idx] = sl[word_idx] & (~bit);
+    }
+}
+
+fn obj_ref_opts_equal(a: Option<types.ObjRef>, b: Option<types.ObjRef>) -> bool {
+    match (a, b) {
+        (Option.Some(ra), Option.Some(rb)) => {
+            return ra.num == rb.num && ra.gen == rb.gen;
+        }
+        (Option.None, Option.None) => { return true; }
+        _ => { return false; }
+    }
+}
+
+fn read_str_16(store: &types.CosStore, id: idx.Id<types.ObjSlot>) -> Option<[u8; 16]> {
+    let types.CosObj.Str(s) = store.get(id) else {
+        return Option.None;
+    };
+    if s.len() != 16 {
+        return Option.None;
+    }
+    let mut out: [u8; 16] = [0; 16];
+    for i in 0..16usize {
+        out[i] = s[i];
+    }
+    return Option.Some(out);
+}
+
+fn scan_indirect_ref_array_uncompressed(
+    src: &[u8],
+    rnum: u32,
+    offset: usize,
+    out: &mut vec.Vec<u32>,
+) -> bool {
+    out.clear();
+    let mut lex = lexer.at(src, offset);
+    let Option.Some(n_val) = lex.scan_uint() else {
+        return false;
+    };
+    if n_val != (rnum as u64) {
+        return false;
+    }
+    let Option.Some(g_val) = lex.scan_uint() else {
+        return false;
+    };
+    if (g_val as? u16).is_none() {
+        return false;
+    }
+    if !lex.read_word_bytes().eq(mem.str_bytes("obj")) {
+        return false;
+    }
+    lex.skip_ws_and_comments();
+    let n = src.len();
+    if lex.pos >= n || src[lex.pos] != chars.LBRACKET {
+        return false;
+    }
+    lex.pos = lex.pos + 1;
+    loop {
+        lex.skip_ws_and_comments();
+        if lex.pos >= n {
+            out.clear();
+            return false;
+        }
+        if src[lex.pos] == chars.RBRACKET {
+            lex.pos = lex.pos + 1;
+            break;
+        }
+        let Option.Some(rr) = lex.scan_obj_ref() else {
+            out.clear();
+            return false;
+        };
+        out.push(rr.num);
+    }
+    if !lex.read_word_bytes().eq(mem.str_bytes("endobj")) {
+        out.clear();
+        return false;
+    }
+    return true;
+}
+
+fn try_scan_page_refs_node_uncompressed(
+    src: &[u8],
+    rnum: u32,
+    offset: usize,
+) -> Option<(bool, vec.Vec<types.ObjRef>)> {
+    let mut lex = lexer.at(src, offset);
+    if lex.scan_uint()? != (rnum as u64) {
+        return Option.None;
+    }
+    let _ = (lex.scan_uint()? as? u16)?;
+    if !lex.read_word_bytes().eq(mem.str_bytes("obj")) {
+        return Option.None;
+    }
+    lex.skip_ws_and_comments();
+    let n = src.len();
+    if lex.pos + 2 > n || src[lex.pos] != chars.LT || src[lex.pos + 1] != chars.LT {
+        return Option.None;
+    }
+    lex.pos = lex.pos + 2;
+
+    let mut seen_type = false;
+    let mut seen_kids = false;
+    let mut is_page = false;
+    let mut kids = vec.Vec::<types.ObjRef>.new();
+
+    loop {
+        lex.skip_ws_and_comments();
+        if lex.pos + 1 < n && src[lex.pos] == chars.GT && src[lex.pos + 1] == chars.GT {
+            lex.pos = lex.pos + 2;
+            break;
+        }
+        let kb_len = lex.read_name_raw()?.len();
+        let key_end = lex.pos;
+        let key_start = key_end - kb_len;
+        let key_sl = &src[key_start..key_end];
+        if key_sl.eq(mem.str_bytes("Type")) {
+            if seen_type {
+                return Option.None;
+            }
+            seen_type = true;
+            let vb_len = lex.read_name_raw()?.len();
+            let v_end = lex.pos;
+            let v_start = v_end - vb_len;
+            let val_sl = &src[v_start..v_end];
+            if val_sl.eq(mem.str_bytes("Page")) {
+                is_page = true;
+            } else if val_sl.eq(mem.str_bytes("Pages")) {
+                is_page = false;
+            } else {
+                return Option.None;
+            }
+        } else if key_sl.eq(mem.str_bytes("Kids")) {
+            if seen_kids {
+                return Option.None;
+            }
+            seen_kids = true;
+            lex.skip_ws_and_comments();
+            if lex.pos >= n || src[lex.pos] != chars.LBRACKET {
+                return Option.None;
+            }
+            lex.pos = lex.pos + 1;
+            loop {
+                lex.skip_ws_and_comments();
+                if lex.pos >= n {
+                    return Option.None;
+                }
+                if src[lex.pos] == chars.RBRACKET {
+                    lex.pos = lex.pos + 1;
+                    break;
+                }
+                kids.push(lex.scan_obj_ref()?);
+            }
+        } else {
+            if !lex.skip_value(0) {
+                return Option.None;
+            }
+        }
+    }
+
+    if !seen_type || !lex.read_word_bytes().eq(mem.str_bytes("endobj")) {
+        return Option.None;
+    }
+    return Option.Some((is_page, kids));
+}
+
+// Page-tree leaf test shared by every walker so page N means the same page everywhere:
+// `/Type /Page`, or a dictionary with neither `/Type` nor `/Kids` (a page that lost its type).
+// A node with some other explicit type (e.g. `/Template`) is not a page.
+pub fn is_page_leaf(store: &types.CosStore, node_id: idx.Id<types.ObjSlot>) -> bool {
+    return match store.dict_get_name(node_id, "Type") {
+        Option.Some(t) => t.eq("Page"),
+        Option.None => store.is_dict(node_id)
+            && store.dict_get(node_id, "Type").is_none()
+            && store.dict_get(node_id, "Kids").is_none(),
+    };
+}
+
+// Page-tree walkers skip what they cannot use instead of failing the whole tree: a node seen
+// before (cycle), nested too deep, or not loadable contributes no pages.
+rec fn collect_page_refs_node(
+    doc: &mut PdfDocument,
+    node_ref: types.ObjRef,
+    visited: &mut map.HashMap<u32, bool>,
+    out: &mut vec.Vec<types.ObjRef>,
+    depth: u32,
+) -> Result<(), error.PdfError> {
+    if depth > 64 || visited.contains_key(&node_ref.num) {
+        return Result.Ok(());
+    }
+    let _ = visited.insert(node_ref.num, true);
+
+    match doc.uncompressed_offset_if_uncached(node_ref.num) {
+        Option.Some(offset) => {
+            match try_scan_page_refs_node_uncompressed(doc.src_bytes(), node_ref.num, offset) {
+                Option.Some((is_page, kids)) => {
+                    if is_page {
+                        out.push(node_ref);
+                        return Result.Ok(());
+                    }
+                    for kid in &kids {
+                        collect_page_refs_node(doc, *kid, visited, out, depth + 1)?;
+                    }
+                    return Result.Ok(());
+                }
+                Option.None => {}
+            }
+        }
+        Option.None => {}
+    }
+
+    let Result.Ok(node_id) = doc.get_object(node_ref.num) else {
+        return Result.Ok(());
+    };
+    if is_page_leaf(&doc.store, node_id) {
+        out.push(node_ref);
+        return Result.Ok(());
+    }
+
+    let mut kid_refs = vec.Vec::<types.ObjRef>.new();
+    match doc.store.dict_get(node_id, "Kids") {
+        Option.Some(kids_raw) => {
+            let mut kids_id = kids_raw;
+            let mut indirect_num: u32 = 0;
+            let mut is_indirect = false;
+            match doc.store.get(kids_raw) {
+                types.CosObj.Ref(kr) => {
+                    indirect_num = kr.num;
+                    is_indirect = true;
+                }
+                _ => {}
+            }
+            if is_indirect {
+                let Result.Ok(k) = doc.get_object(indirect_num) else {
+                    return Result.Ok(());
+                };
+                kids_id = k;
+            }
+            match doc.store.get(kids_id) {
+                types.CosObj.Array(arr) => {
+                    for item in arr {
+                        match doc.store.get(*item) {
+                            types.CosObj.Ref(r) => {
+                                kid_refs.push(*r);
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        Option.None => {}
+    }
+
+    for kr in &kid_refs {
+        collect_page_refs_node(doc, *kr, visited, out, depth + 1)?;
+    }
+    return Result.Ok(());
+}
+
+pub fn inspect_owned(bytes: vec.Vec<u8>) -> Result<PdfSummary, error.PdfError> {
+    let mut store = types.CosStore.new();
+    let (ver_major, ver_minor, tbl) = load_header_and_table(bytes.as_slice(), &mut store)?;
+    let xref_count = tbl.len();
+    let encrypted = active_encrypt_entry(bytes.as_slice(), &tbl, &mut store).is_some();
+
+    if encrypted {
+        let has_root = types.entries_get(tbl.trailer_dict.as_slice(), "Root").is_some();
+        return Result.Ok(
+            PdfSummary.{
+                version_major: ver_major,
+                version_minor: ver_minor,
+                xref_count: xref_count,
+                encrypted: encrypted,
+                has_root: has_root,
+                page_count: 0,
+            },
+        );
+    }
+
+    let mut doc = open_from_parts(bytes, ver_major, ver_minor, tbl, store, Option.None);
+    doc.finish_open();
+    let has_root = doc.trailer_ref("Root").is_some();
+    let pages = if has_root then doc.page_count()? else 0;
+    return Result.Ok(
+        PdfSummary.{
+            version_major: ver_major,
+            version_minor: ver_minor,
+            xref_count: xref_count,
+            encrypted: false,
+            has_root: has_root,
+            page_count: pages,
+        },
+    );
+}
+
+rec fn count_pages_uncompressed_rec(
+    src: &[u8],
+    tbl: &xref.XrefTable,
+    store: &mut types.CosStore,
+    node_ref: types.ObjRef,
+    visited: &mut map.HashMap<u32, bool>,
+    depth: u32,
+) -> Result<Option<usize>, error.PdfError> {
+    // Anything unusual (cycle, unparsable node) is "unknown": the caller falls back to a full open.
+    if depth > 128 || visited.contains_key(&node_ref.num) {
+        return Result.Ok(Option.None);
+    }
+    let _ = visited.insert(node_ref.num, true);
+
+    let Option.Some(offset) = tbl.get_uncompressed_offset(node_ref.num) else {
+        return Result.Ok(Option.None);
+    };
+    let Result.Ok((_, node_id)) = parser.parse_indirect_object_ref_stream(src, offset, store) else {
+        return Result.Ok(Option.None);
+    };
+    match store.dict_get_name(node_id, "Type") {
+        Option.Some(tname) => {
+            if mem.str_bytes(tname).eq(mem.str_bytes("Page")) {
+                return Result.Ok(Option.Some(1));
+            }
+            if !mem.str_bytes(tname).eq(mem.str_bytes("Pages")) {
+                return Result.Ok(Option.Some(0));
+            }
+        }
+        Option.None => {
+            return Result.Ok(Option.None);
+        }
+    }
+
+    let mut kids = vec.Vec::<types.ObjRef>.new();
+    match store.dict_get(node_id, "Kids") {
+        Option.Some(kids_id) => {
+            let mut resolved_kids = kids_id;
+            match store.get(kids_id) {
+                types.CosObj.Ref(kr) => {
+                    let Option.Some(koff) = tbl.get_uncompressed_offset(kr.num) else {
+                        return Result.Ok(Option.None);
+                    };
+                    let Result.Ok((_, kid_arr_id)) = parser.parse_indirect_object_ref_stream(src, koff, store) else {
+                        return Result.Ok(Option.None);
+                    };
+                    resolved_kids = kid_arr_id;
+                }
+                _ => {}
+            }
+            match store.get(resolved_kids) {
+                types.CosObj.Array(arr) => {
+                    for item in arr {
+                        match store.get(*item) {
+                            types.CosObj.Ref(r) => {
+                                kids.push(*r);
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        Option.None => {}
+    }
+
+    let mut total: usize = 0;
+    for k in &kids {
+        let Option.Some(sub) = count_pages_uncompressed_rec(src, tbl, store, *k, visited, depth + 1)? else {
+            return Result.Ok(Option.None);
+        };
+        total = total + sub;
+    }
+    return Result.Ok(Option.Some(total));
+}
+
+pub fn inspect(src: &[u8]) -> Result<PdfSummary, error.PdfError> {
+    let mut store = types.CosStore.new();
+    let (ver_major, ver_minor, tbl) = load_header_and_table(src, &mut store)?;
+    // Anything off the fast path (repaired table, missing or unusual /Root) goes through the full
+    // open, which runs the post-open repair.
+    if tbl.repaired {
+        return inspect_owned(vec.Vec::<u8>.from_slice(src));
+    }
+    let xref_count = tbl.len();
+    let encrypted = active_encrypt_entry(src, &tbl, &mut store).is_some();
+    let has_root = types.entries_get(tbl.trailer_dict.as_slice(), "Root").is_some();
+
+    if !encrypted && !has_root {
+        return inspect_owned(vec.Vec::<u8>.from_slice(src));
+    }
+    if encrypted {
+        return Result.Ok(
+            PdfSummary.{
+                version_major: ver_major,
+                version_minor: ver_minor,
+                xref_count: xref_count,
+                encrypted: encrypted,
+                has_root: has_root,
+                page_count: 0,
+            },
+        );
+    }
+
+    let mut fast_pages: Option<usize> = Option.None;
+    match types.entries_get(tbl.trailer_dict.as_slice(), "Root") {
+        Option.Some(root_id) => {
+            match store.get(root_id) {
+                types.CosObj.Ref(root_ref) => {
+                    match tbl.get_uncompressed_offset(root_ref.num) {
+                        Option.Some(root_off) => {
+                            let Result.Ok((_, cat_id)) = parser.parse_indirect_object_ref_stream(src, root_off, &mut store) else {
+                                return inspect_owned(vec.Vec::<u8>.from_slice(src));
+                            };
+                            match store.dict_get_ref(cat_id, "Pages") {
+                                Option.Some(pages_ref) => {
+                                    let mut visited = map.HashMap::<u32, bool>.new();
+                                    fast_pages = count_pages_uncompressed_rec(src, &tbl, &mut store, pages_ref, &mut visited, 0)?;
+                                }
+                                Option.None => {}
+                            }
+                        }
+                        Option.None => {}
+                    }
+                }
+                _ => {}
+            }
+        }
+        Option.None => {}
+    }
+
+    let mut pages: usize = 0;
+    match fast_pages {
+        // Zero pages may be a broken tree that the full open recovers (`recover_pages`).
+        Option.Some(p) => {
+            if p == 0 {
+                return inspect_owned(vec.Vec::<u8>.from_slice(src));
+            }
+            pages = p;
+        }
+        Option.None => {
+            return inspect_owned(vec.Vec::<u8>.from_slice(src));
+        }
+    }
+    return Result.Ok(
+        PdfSummary.{
+            version_major: ver_major,
+            version_minor: ver_minor,
+            xref_count: xref_count,
+            encrypted: false,
+            has_root: true,
+            page_count: pages,
+        },
+    );
+}
+
+pub fn create_hello_pdf(message: &str) -> vec.Vec<u8> {
+    let mut store = types.CosStore.new();
+
+    let ref1 = types.ObjRef.{ num: 1, gen: 0 };
+    let ref2 = types.ObjRef.{ num: 2, gen: 0 };
+    let ref3 = types.ObjRef.{ num: 3, gen: 0 };
+    let ref4 = types.ObjRef.{ num: 4, gen: 0 };
+    let ref5 = types.ObjRef.{ num: 5, gen: 0 };
+
+    // 1: Catalog
+    let mut cat = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut cat, "Type", store.add_name("Catalog"));
+    types.entries_set(&mut cat, "Pages", store.add_ref(ref2));
+    let id1 = store.add_dict(cat);
+
+    // 2: Pages
+    let mut kids = vec.Vec::<idx.Id<types.ObjSlot>>.new();
+    kids.push(store.add_ref(ref3));
+    let mut pages = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut pages, "Type", store.add_name("Pages"));
+    types.entries_set(&mut pages, "Kids", store.add_array(kids));
+    types.entries_set(&mut pages, "Count", store.add_int(1));
+    let id2 = store.add_dict(pages);
+
+    // 3: Page
+    let mbox = vec.Vec.from_slice(&[store.add_int(0), store.add_int(0), store.add_int(612), store.add_int(792)]);
+
+    let mut font_map = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut font_map, "F1", store.add_ref(ref4));
+    let mut resources = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut resources, "Font", store.add_dict(font_map));
+
+    let mut page = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut page, "Type", store.add_name("Page"));
+    types.entries_set(&mut page, "Parent", store.add_ref(ref2));
+    types.entries_set(&mut page, "MediaBox", store.add_array(mbox));
+    types.entries_set(&mut page, "Resources", store.add_dict(resources));
+    types.entries_set(&mut page, "Contents", store.add_ref(ref5));
+    let id3 = store.add_dict(page);
+
+    // 4: Font
+    let mut font = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut font, "Type", store.add_name("Font"));
+    types.entries_set(&mut font, "Subtype", store.add_name("Type1"));
+    types.entries_set(&mut font, "BaseFont", store.add_name("Helvetica"));
+    let id4 = store.add_dict(font);
+
+    // 5: Compressed content stream
+    let mut content = vec.Vec::<u8>.new();
+    content.extend_from_slice(mem.str_bytes("BT\n/F1 18 Tf\n72 720 Td\n("));
+    let msg_bytes = mem.str_bytes(message);
+    for b_ref in msg_bytes {
+        let b = *b_ref;
+        if b == chars.LPAREN || b == chars.RPAREN || b == chars.BACKSLASH {
+            content.push(chars.BACKSLASH);
+        }
+        content.push(b);
+    }
+    content.extend_from_slice(mem.str_bytes(") Tj\nET\n"));
+    let compressed = deflate.zlib_compress(content.as_slice());
+
+    let mut st_dict = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut st_dict, "Filter", store.add_name("FlateDecode"));
+    let id5 = store.add_stream(st_dict, compressed);
+
+    let mut objs = vec.Vec::<writer.IndirectObj>.new();
+    objs.push(writer.IndirectObj.{ obj_ref: ref1, id: id1 });
+    objs.push(writer.IndirectObj.{ obj_ref: ref2, id: id2 });
+    objs.push(writer.IndirectObj.{ obj_ref: ref3, id: id3 });
+    objs.push(writer.IndirectObj.{ obj_ref: ref4, id: id4 });
+    objs.push(writer.IndirectObj.{ obj_ref: ref5, id: id5 });
+
+    return writer.write_pdf(&store, objs.as_slice(), ref1, Option.None);
+}
+
+test fn hello_pdf_roundtrip_and_decode() {
+    let bytes = create_hello_pdf("Hello (PDF)!");
+    let summary = inspect(bytes.as_slice()).unwrap();
+    debug.assert(summary.version_major == 1 && summary.version_minor == 7, "PDF 1.7");
+    debug.assert(!summary.encrypted && summary.has_root && summary.page_count == 1, "1 page unencrypted");
+
+    let mut doc = open(bytes).unwrap();
+    let st_id = doc.get_object(5).unwrap();
+    let decoded = doc.decode_stream(st_id).unwrap();
+    debug.assert(
+        decoded.as_slice().eq(mem.str_bytes("BT\n/F1 18 Tf\n72 720 Td\n(Hello \\(PDF\\)!) Tj\nET\n")),
+        "decoded Flate content stream matches",
+    );
+}
+
+test fn encrypt_detection_and_objstm_pages() {
+    // 1) Encrypted trailer -> open returns UnsupportedEncryption, inspect reports encrypted=true.
+    let enc_pdf = mem.str_bytes(
+        "%PDF-1.7\n1 0 obj\n<< /Type /Catalog >>\nendobj\nxref\n0 2\n0000000000 65535 f \n0000000009 00000 n \ntrailer\n<< /Size 2 /Root 1 0 R /Encrypt 99 0 R >>\nstartxref\n44\n%%EOF\n",
+    );
+    let mut enc_vec = vec.Vec::<u8>.new();
+    enc_vec.extend_from_slice(enc_pdf);
+    match open(enc_vec) {
+        Result.Err(error.PdfError.UnsupportedEncryption) => {}
+        _ => { debug.assert(false, "expected UnsupportedEncryption"); }
+    }
+    let enc_sum = inspect(enc_pdf).unwrap();
+    debug.assert(enc_sum.encrypted && enc_sum.has_root && enc_sum.page_count == 0, "inspect flags encrypted");
+
+    // 2) PDF 1.5 ObjStm + Flate/Predictor-12 XRef stream with 2 pages.
+    let objstm_raw = mem.str_bytes(
+        "1 0 2 45 3 97 << /Type /Catalog /Pages 2 0 R >> << /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >> << /Type /Page /Parent 2 0 R >> ",
+    );
+    // Verify exact offsets inside objstm_raw:
+    // "1 0 2 45 3 97 " is 14 bytes? Let's place objects cleanly with known offsets:
+    let mut stm_body = vec.Vec::<u8>.new();
+    let o1 = "<< /Type /Catalog /Pages 2 0 R >> ";
+    let o2 = "<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >> ";
+    let o3 = "<< /Type /Page /Parent 2 0 R >> ";
+    let off1: usize = 0;
+    let off2: usize = mem.str_bytes(o1).len();
+    let off3: usize = off2 + mem.str_bytes(o2).len();
+    let _ = objstm_raw;
+    let hdr = "1 0 2 34 3 82 ";
+    let first_off = mem.str_bytes(hdr).len();
+    debug.assert(off2 == 34 && off3 == 82, "precomputed objstm offsets");
+    stm_body.extend_from_slice(mem.str_bytes(hdr));
+    stm_body.extend_from_slice(mem.str_bytes(o1));
+    stm_body.extend_from_slice(mem.str_bytes(o2));
+    stm_body.extend_from_slice(mem.str_bytes(o3));
+    let stm_comp = deflate.zlib_compress(stm_body.as_slice());
+
+    let mut pdf = vec.Vec::<u8>.new();
+    pdf.extend_from_slice(mem.str_bytes("%PDF-1.5\n"));
+
+    // Obj 4 (uncompressed page 2)
+    let obj4_off = pdf.len();
+    pdf.extend_from_slice(mem.str_bytes("4 0 obj\n<< /Type /Page /Parent 2 0 R >>\nendobj\n"));
+
+    // Obj 5 (ObjStm holding 1, 2, 3)
+    let obj5_off = pdf.len();
+    pdf.extend_from_slice(mem.str_bytes("5 0 obj\n<< /Type /ObjStm /N 3 /First "));
+    // push first_off decimal
+    let mut tmp = vec.Vec::<u8>.new();
+    let mut fv = first_off;
+    while fv > 0 {
+        tmp.push(0x30 + ((fv % 10) as% u8));
+        fv = fv / 10;
+    }
+    let mut ti = tmp.len();
+    while ti > 0 {
+        ti = ti - 1;
+        pdf.push(tmp[ti]);
+    }
+    pdf.extend_from_slice(mem.str_bytes(" /Filter /FlateDecode /Length "));
+    let mut tmp_l = vec.Vec::<u8>.new();
+    let mut lv = stm_comp.len();
+    while lv > 0 {
+        tmp_l.push(0x30 + ((lv % 10) as% u8));
+        lv = lv / 10;
+    }
+    let mut li = tmp_l.len();
+    while li > 0 {
+        li = li - 1;
+        pdf.push(tmp_l[li]);
+    }
+    pdf.extend_from_slice(mem.str_bytes(" >>\nstream\n"));
+    pdf.extend_from_slice(stm_comp.as_slice());
+    pdf.extend_from_slice(mem.str_bytes("\nendstream\nendobj\n"));
+
+    // Obj 6 (XRef stream for 0..7)
+    let xref_off = pdf.len();
+    let mut xrows = vec.Vec.from_slice(&[
+        // 0: free
+        0u8, 0, 0, 0xFF, 0xFF,
+        // 1: compressed in 5, idx 0
+        2, 0, 5, 0, 0,
+        // 2: compressed in 5, idx 1
+        2, 0, 5, 0, 1,
+        // 3: compressed in 5, idx 2
+        2, 0, 5, 0, 2,
+        // 4: uncompressed at obj4_off
+        1, ((obj4_off >> 8) & 0xFF) as% u8, (obj4_off & 0xFF) as% u8, 0, 0,
+        // 5: uncompressed at obj5_off
+        1, ((obj5_off >> 8) & 0xFF) as% u8, (obj5_off & 0xFF) as% u8, 0, 0,
+        // 6: uncompressed at xref_off
+        1, ((xref_off >> 8) & 0xFF) as% u8, (xref_off & 0xFF) as% u8, 0, 0,
+    ]);
+
+    let xpred = predictor.predict_png_up(xrows.as_slice(), 5);
+    let xcomp = deflate.zlib_compress(xpred.as_slice());
+
+    pdf.extend_from_slice(mem.str_bytes("6 0 obj\n<< /Type /XRef /Size 7 /W [1 2 2] /Filter /FlateDecode /DecodeParms << /Predictor 12 /Columns 5 >> /Root 1 0 R /Length "));
+    let mut tmp_xl = vec.Vec::<u8>.new();
+    let mut xlv = xcomp.len();
+    while xlv > 0 {
+        tmp_xl.push(0x30 + ((xlv % 10) as% u8));
+        xlv = xlv / 10;
+    }
+    let mut xli = tmp_xl.len();
+    while xli > 0 {
+        xli = xli - 1;
+        pdf.push(tmp_xl[xli]);
+    }
+    pdf.extend_from_slice(mem.str_bytes(" >>\nstream\n"));
+    pdf.extend_from_slice(xcomp.as_slice());
+    pdf.extend_from_slice(mem.str_bytes("\nendstream\nendobj\nstartxref\n"));
+
+    let mut tmp_xo = vec.Vec::<u8>.new();
+    let mut xov = xref_off;
+    while xov > 0 {
+        tmp_xo.push(0x30 + ((xov % 10) as% u8));
+        xov = xov / 10;
+    }
+    let mut xoi = tmp_xo.len();
+    while xoi > 0 {
+        xoi = xoi - 1;
+        pdf.push(tmp_xo[xoi]);
+    }
+    pdf.extend_from_slice(mem.str_bytes("\n%%EOF\n"));
+
+    let sum = inspect(pdf.as_slice()).unwrap();
+    debug.assert(sum.version_major == 1 && sum.version_minor == 5, "PDF 1.5");
+    debug.assert(!sum.encrypted && sum.has_root && sum.page_count == 2, "2 pages via ObjStm");
+}
+
+test fn encrypted_objstm_decrypts_before_flate_decode() {
+    let o1 = "<< /Type /Catalog /Pages 2 0 R >> ";
+    let o2 = "<< /Type /Pages /Kids [3 0 R] /Count 1 >> ";
+    let o3 = "<< /Type /Page /Parent 2 0 R >> ";
+    let hdr = "1 0 2 34 3 76 ";
+    let first_off = mem.str_bytes(hdr).len();
+    let mut stm_body = vec.Vec::<u8>.new();
+    stm_body.extend_from_slice(mem.str_bytes(hdr));
+    stm_body.extend_from_slice(mem.str_bytes(o1));
+    stm_body.extend_from_slice(mem.str_bytes(o2));
+    stm_body.extend_from_slice(mem.str_bytes(o3));
+    let stm_comp = deflate.zlib_compress(stm_body.as_slice());
+
+    let file_id: [u8; 16] = [0x11; 16];
+    let pw = mem.str_bytes("objstm-pw");
+    let o_entry = pdf_sec.compute_owner_entry(pw, pw, 4, 16);
+    let fk = pdf_sec.compute_encryption_key(pw, &o_entry, -4, &file_id, 4, 16, true);
+    let u_entry = pdf_sec.compute_user_entry(fk.as_slice(), &file_id, 4);
+    let iv: [u8; 16] = [0x5A; 16];
+    let enc_stm = pdf_sec.encrypt_pdf_bytes(
+        fk.as_slice(),
+        4,
+        0,
+        pdf_sec.CipherKind.Aes128,
+        &iv,
+        stm_comp.as_slice(),
+    ).unwrap();
+
+    // Build Obj 4 (encrypted ObjStm) and Obj 5 (/Encrypt) and Obj 6 (XRef stream)
+    let mut pdf = vec.Vec::<u8>.new();
+    pdf.extend_from_slice(mem.str_bytes("%PDF-1.5\n"));
+
+    let obj4_off = pdf.len();
+    pdf.extend_from_slice(mem.str_bytes("4 0 obj\n<< /Type /ObjStm /N 3 /First "));
+    let f_str = f"{first_off}";
+    pdf.extend_from_slice(mem.str_bytes(f_str.as_str()));
+    pdf.extend_from_slice(mem.str_bytes(" /Filter /FlateDecode /Length "));
+    let enc_len = enc_stm.len();
+    let l_str = f"{enc_len}";
+    pdf.extend_from_slice(mem.str_bytes(l_str.as_str()));
+    pdf.extend_from_slice(mem.str_bytes(" >>\nstream\n"));
+    pdf.extend_from_slice(enc_stm.as_slice());
+    pdf.extend_from_slice(mem.str_bytes("\nendstream\nendobj\n"));
+
+    let mut store_tmp = types.CosStore.new();
+    let mut stdcf = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut stdcf, "CFM", store_tmp.add_name("AESV2"));
+    types.entries_set(&mut stdcf, "Length", store_tmp.add_int(16));
+    let mut cf = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut cf, "StdCF", store_tmp.add_dict(stdcf));
+    let mut enc_dict = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut enc_dict, "Filter", store_tmp.add_name("Standard"));
+    types.entries_set(&mut enc_dict, "V", store_tmp.add_int(4));
+    types.entries_set(&mut enc_dict, "R", store_tmp.add_int(4));
+    types.entries_set(&mut enc_dict, "Length", store_tmp.add_int(128));
+    types.entries_set(&mut enc_dict, "P", store_tmp.add_int(-4));
+    types.entries_set(&mut enc_dict, "O", store_tmp.add_str(&o_entry));
+    types.entries_set(&mut enc_dict, "U", store_tmp.add_str(&u_entry));
+    types.entries_set(&mut enc_dict, "CF", store_tmp.add_dict(cf));
+    types.entries_set(&mut enc_dict, "StmF", store_tmp.add_name("StdCF"));
+    types.entries_set(&mut enc_dict, "StrF", store_tmp.add_name("StdCF"));
+    let enc_id_tmp = store_tmp.add_dict(enc_dict);
+
+    let obj5_off = pdf.len();
+    pdf.extend_from_slice(mem.str_bytes("5 0 obj\n"));
+    writer.write_obj(&store_tmp, enc_id_tmp, &mut pdf);
+    pdf.extend_from_slice(mem.str_bytes("\nendobj\n"));
+
+    let xref_off = pdf.len();
+    // 0: free
+    let mut xrows = vec.Vec.from_slice(&[0u8, 0, 0, 0xFF, 0xFF]);
+    // 1..3: compressed in 4
+    for idx_i in 0..3u8 {
+        xrows.extend_from_slice(&[2u8, 0, 4, 0, idx_i]);
+    }
+    xrows.extend_from_slice(&[
+        // 4: uncompressed at obj4_off
+        1u8, ((obj4_off >> 8) & 0xFF) as% u8, (obj4_off & 0xFF) as% u8, 0, 0,
+        // 5: uncompressed at obj5_off
+        1, ((obj5_off >> 8) & 0xFF) as% u8, (obj5_off & 0xFF) as% u8, 0, 0,
+        // 6: uncompressed at xref_off
+        1, ((xref_off >> 8) & 0xFF) as% u8, (xref_off & 0xFF) as% u8, 0, 0,
+    ]);
+
+    let xcomp = deflate.zlib_compress(xrows.as_slice());
+    pdf.extend_from_slice(mem.str_bytes("6 0 obj\n<< /Type /XRef /Size 7 /W [1 2 2] /Filter /FlateDecode /Root 1 0 R /Encrypt 5 0 R /ID ["));
+    pdf.extend_from_slice(mem.str_bytes("<11111111111111111111111111111111> <11111111111111111111111111111111>"));
+    pdf.extend_from_slice(mem.str_bytes("] /Length "));
+    let xcomp_len = xcomp.len();
+    let xl_str = f"{xcomp_len}";
+    pdf.extend_from_slice(mem.str_bytes(xl_str.as_str()));
+    pdf.extend_from_slice(mem.str_bytes(" >>\nstream\n"));
+    pdf.extend_from_slice(xcomp.as_slice());
+    pdf.extend_from_slice(mem.str_bytes("\nendstream\nendobj\nstartxref\n"));
+    let xo_str = f"{xref_off}";
+    pdf.extend_from_slice(mem.str_bytes(xo_str.as_str()));
+    pdf.extend_from_slice(mem.str_bytes("\n%%EOF\n"));
+
+    let mut d = open_with_password(pdf, pw).unwrap();
+    debug.assert(d.page_count().unwrap() == 1, "encrypted ObjStm decoded 1 page");
+}
+
+test fn encrypt_null_and_free_ignored() {
+    // 1) Direct /Encrypt null in trailer -> open succeeds and inspect reports encrypted=false.
+    let mut direct_null = vec.Vec::<u8>.new();
+    let dn_body = "%PDF-1.7\n1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n2 0 obj\n<< /Type /Pages /Kids [] /Count 0 >>\nendobj\n";
+    let dn_xref_off = mem.str_bytes(dn_body).len();
+    direct_null.extend_from_slice(mem.str_bytes(dn_body));
+    let dn_tail = f"xref\n0 3\n0000000000 65535 f \n0000000009 00000 n \n0000000058 00000 n \ntrailer\n<< /Size 3 /Root 1 0 R /Encrypt null >>\nstartxref\n{dn_xref_off}\n%%EOF\n";
+    direct_null.extend_from_slice(mem.str_bytes(dn_tail.as_str()));
+    let dn_sum = inspect(direct_null.as_slice()).unwrap();
+    debug.assert(!dn_sum.encrypted && dn_sum.has_root && dn_sum.page_count == 0, "direct /Encrypt null unencrypted");
+    let mut dn_doc = open(direct_null).unwrap();
+    debug.assert(dn_doc.page_count().unwrap() == 0, "direct /Encrypt null opens");
+
+    // 2) Indirect /Encrypt 3 0 R pointing to free xref entry -> open succeeds and encrypted=false.
+    let mut free_ref = vec.Vec::<u8>.new();
+    free_ref.extend_from_slice(mem.str_bytes(dn_body));
+    let fr_xref_off = mem.str_bytes(dn_body).len();
+    let fr_tail = f"xref\n0 4\n0000000000 65535 f \n0000000009 00000 n \n0000000058 00000 n \n0000000000 65535 f \ntrailer\n<< /Size 4 /Root 1 0 R /Encrypt 3 0 R >>\nstartxref\n{fr_xref_off}\n%%EOF\n";
+    free_ref.extend_from_slice(mem.str_bytes(fr_tail.as_str()));
+    let fr_sum = inspect(free_ref.as_slice()).unwrap();
+    debug.assert(!fr_sum.encrypted && fr_sum.has_root, "free /Encrypt ref unencrypted");
+    let mut fr_doc = open(free_ref).unwrap();
+    debug.assert(fr_doc.page_count().unwrap() == 0, "free /Encrypt ref opens");
+
+    // 3) Indirect /Encrypt 3 0 R resolving to `3 0 obj\nnull\nendobj` -> open succeeds and encrypted=false.
+    let mut ind_null = vec.Vec::<u8>.new();
+    ind_null.extend_from_slice(mem.str_bytes(dn_body));
+    let obj3_off = ind_null.len();
+    ind_null.extend_from_slice(mem.str_bytes("3 0 obj\nnull\nendobj\n"));
+    let in_xref_off = ind_null.len();
+    let obj3_off_s = f"{obj3_off}";
+    let mut pad_off = string.String.new();
+    let pad_n = 10 - mem.str_bytes(obj3_off_s.as_str()).len();
+    for _ in 0..pad_n {
+        pad_off.push_str("0");
+    }
+    pad_off.push_str(obj3_off_s.as_str());
+    let po = pad_off.as_str();
+    let in_tail = f"xref\n0 4\n0000000000 65535 f \n0000000009 00000 n \n0000000058 00000 n \n{po} 00000 n \ntrailer\n<< /Size 4 /Root 1 0 R /Encrypt 3 0 R >>\nstartxref\n{in_xref_off}\n%%EOF\n";
+    ind_null.extend_from_slice(mem.str_bytes(in_tail.as_str()));
+    let in_sum = inspect(ind_null.as_slice()).unwrap();
+    debug.assert(!in_sum.encrypted && in_sum.has_root, "indirect null /Encrypt unencrypted");
+    let mut in_doc = open(ind_null).unwrap();
+    debug.assert(in_doc.page_count().unwrap() == 0, "indirect null /Encrypt opens");
+}
+
+test fn scan_page_annots_refs_uncompressed_inline_indirect_absent_and_fallback() {
+    let mut store = types.CosStore.new();
+    let cat_ref = types.ObjRef.{ num: 1, gen: 0 };
+    let pages_ref = types.ObjRef.{ num: 2, gen: 0 };
+    let p0_ref = types.ObjRef.{ num: 3, gen: 0 }; // inline /Annots [6 0 R 7 0 R]
+    let p1_ref = types.ObjRef.{ num: 4, gen: 0 }; // indirect /Annots 8 0 R
+    let p2_ref = types.ObjRef.{ num: 5, gen: 0 }; // no /Annots
+    let a1_ref = types.ObjRef.{ num: 6, gen: 0 };
+    let a2_ref = types.ObjRef.{ num: 7, gen: 0 };
+    let ann_arr_ref = types.ObjRef.{ num: 8, gen: 0 };
+    let p3_ref = types.ObjRef.{ num: 9, gen: 0 }; // inline dict inside /Annots -> fallback false
+
+    let mut cat = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut cat, "Type", store.add_name("Catalog"));
+    types.entries_set(&mut cat, "Pages", store.add_ref(pages_ref));
+
+    let kids = vec.Vec.from_slice(&[store.add_ref(p0_ref), store.add_ref(p1_ref), store.add_ref(p2_ref), store.add_ref(p3_ref)]);
+    let mut pages = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut pages, "Type", store.add_name("Pages"));
+    types.entries_set(&mut pages, "Kids", store.add_array(kids));
+    types.entries_set(&mut pages, "Count", store.add_int(4));
+
+    let mbox = vec.Vec.from_slice(&[store.add_int(0), store.add_int(0), store.add_int(200), store.add_int(200)]);
+    let mbox_id = store.add_array(mbox);
+
+    let mut p0_ann = vec.Vec::<idx.Id<types.ObjSlot>>.new();
+    p0_ann.push(store.add_ref(a1_ref));
+    p0_ann.push(store.add_ref(a2_ref));
+    let mut p0 = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut p0, "Type", store.add_name("Page"));
+    types.entries_set(&mut p0, "Parent", store.add_ref(pages_ref));
+    types.entries_set(&mut p0, "MediaBox", mbox_id);
+    types.entries_set(&mut p0, "Annots", store.add_array(p0_ann));
+
+    let mut p1 = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut p1, "Type", store.add_name("Page"));
+    types.entries_set(&mut p1, "Parent", store.add_ref(pages_ref));
+    types.entries_set(&mut p1, "MediaBox", mbox_id);
+    types.entries_set(&mut p1, "Annots", store.add_ref(ann_arr_ref));
+
+    let mut p2 = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut p2, "Type", store.add_name("Page"));
+    types.entries_set(&mut p2, "Parent", store.add_ref(pages_ref));
+    types.entries_set(&mut p2, "MediaBox", mbox_id);
+
+    let mut inline_an = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut inline_an, "Subtype", store.add_name("Text"));
+    let mut p3_ann = vec.Vec::<idx.Id<types.ObjSlot>>.new();
+    p3_ann.push(store.add_dict(inline_an));
+    let mut p3 = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut p3, "Type", store.add_name("Page"));
+    types.entries_set(&mut p3, "Parent", store.add_ref(pages_ref));
+    types.entries_set(&mut p3, "MediaBox", mbox_id);
+    types.entries_set(&mut p3, "Annots", store.add_array(p3_ann));
+
+    let mut ind_arr = vec.Vec::<idx.Id<types.ObjSlot>>.new();
+    ind_arr.push(store.add_ref(a2_ref));
+
+    let mut objs = vec.Vec::<writer.IndirectObj>.new();
+    objs.push(writer.IndirectObj.{ obj_ref: cat_ref, id: store.add_dict(cat) });
+    objs.push(writer.IndirectObj.{ obj_ref: pages_ref, id: store.add_dict(pages) });
+    objs.push(writer.IndirectObj.{ obj_ref: p0_ref, id: store.add_dict(p0) });
+    objs.push(writer.IndirectObj.{ obj_ref: p1_ref, id: store.add_dict(p1) });
+    objs.push(writer.IndirectObj.{ obj_ref: p2_ref, id: store.add_dict(p2) });
+    objs.push(writer.IndirectObj.{ obj_ref: a1_ref, id: store.add_null() });
+    objs.push(writer.IndirectObj.{ obj_ref: a2_ref, id: store.add_null() });
+    objs.push(writer.IndirectObj.{ obj_ref: ann_arr_ref, id: store.add_array(ind_arr) });
+    objs.push(writer.IndirectObj.{ obj_ref: p3_ref, id: store.add_dict(p3) });
+
+    let bytes = writer.write_pdf(&store, objs.as_slice(), cat_ref, Option.None);
+    let d = open(bytes).unwrap();
+    let mut refs = vec.Vec::<u32>.new();
+    debug.assert(d.try_scan_page_annots_refs_uncompressed(p0_ref.num, &mut refs) && refs.len() == 2 && refs[0] == 6 && refs[1] == 7, "inline Annots array scanned");
+    debug.assert(d.try_scan_page_annots_refs_uncompressed(p1_ref.num, &mut refs) && refs.len() == 1 && refs[0] == 7, "indirect Annots array scanned");
+    debug.assert(d.try_scan_page_annots_refs_uncompressed(p2_ref.num, &mut refs) && refs.is_empty(), "absent Annots scanned as empty");
+    debug.assert(!d.try_scan_page_annots_refs_uncompressed(p3_ref.num, &mut refs) && refs.is_empty(), "inline dict Annots triggers fallback false");
+}
+
+test fn non_sig_annot_bitset_cleared_by_incremental_and_rollback() {
+    let mut store = types.CosStore.new();
+    let cat_ref = types.ObjRef.{ num: 1, gen: 0 };
+    let pages_ref = types.ObjRef.{ num: 2, gen: 0 };
+    let p0_ref = types.ObjRef.{ num: 3, gen: 0 };
+    let a1_ref = types.ObjRef.{ num: 6, gen: 0 };
+    let a2_ref = types.ObjRef.{ num: 7, gen: 0 };
+
+    let mut cat = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut cat, "Type", store.add_name("Catalog"));
+    types.entries_set(&mut cat, "Pages", store.add_ref(pages_ref));
+
+    let mut kids = vec.Vec::<idx.Id<types.ObjSlot>>.new();
+    kids.push(store.add_ref(p0_ref));
+    let mut pages = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut pages, "Type", store.add_name("Pages"));
+    types.entries_set(&mut pages, "Kids", store.add_array(kids));
+    types.entries_set(&mut pages, "Count", store.add_int(1));
+
+    let mut p0 = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut p0, "Type", store.add_name("Page"));
+    types.entries_set(&mut p0, "Parent", store.add_ref(pages_ref));
+
+    let mut objs = vec.Vec::<writer.IndirectObj>.new();
+    objs.push(writer.IndirectObj.{ obj_ref: cat_ref, id: store.add_dict(cat) });
+    objs.push(writer.IndirectObj.{ obj_ref: pages_ref, id: store.add_dict(pages) });
+    objs.push(writer.IndirectObj.{ obj_ref: p0_ref, id: store.add_dict(p0) });
+    objs.push(writer.IndirectObj.{ obj_ref: a1_ref, id: store.add_null() });
+    objs.push(writer.IndirectObj.{ obj_ref: a2_ref, id: store.add_null() });
+
+    let bytes = writer.write_pdf(&store, objs.as_slice(), cat_ref, Option.None);
+    let mut d = open(bytes).unwrap();
+    let prev_len = d.src_bytes().len();
+
+    d.mark_known_non_sig_annot(a1_ref.num);
+    d.mark_known_non_sig_annot(a2_ref.num);
+    debug.assert(d.is_known_non_sig_annot(a1_ref.num), "a1 marked non-sig");
+    debug.assert(d.is_known_non_sig_annot(a2_ref.num), "a2 marked non-sig");
+
+    let written: [(u32, u16, usize); 1] = [(a1_ref.num, 0, 0)];
+    d.apply_incremental_suffix(mem.str_bytes("\n"), &written, 8);
+    debug.assert(!d.is_known_non_sig_annot(a1_ref.num), "apply_incremental_suffix clears updated a1");
+    debug.assert(d.is_known_non_sig_annot(a2_ref.num), "apply_incremental_suffix keeps unrelated a2");
+
+    d.mark_known_non_sig_annot(a2_ref.num);
+    let rb: [(u32, Option<xref.XrefEntry>); 1] = [(a2_ref.num, Option.None)];
+    d.rollback_incremental_suffix(prev_len, &rb, 8, Option.None);
+    debug.assert(!d.is_known_non_sig_annot(a2_ref.num), "rollback_incremental_suffix clears a2");
+}

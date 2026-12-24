@@ -1,0 +1,1302 @@
+// PDF 1.7 optimizer: reachability GC, dense object renumbering, and Flate stream compression.
+
+import chars;
+import content.stream;
+import cos.doc;
+import cos.encrypt;
+import cos.lexer;
+import cos.parser;
+import cos.types;
+import cos.writer;
+import cos.xref;
+import doc.ops;
+import error;
+import flate.deflate;
+import std.debug;
+import std.idx;
+import std.map;
+import std.mem;
+import std.string;
+import std.vec;
+import text.tounicode;
+
+pub struct OptimizeStats {
+    pub orig_bytes: usize,
+    pub opt_bytes: usize,
+    pub objects_before: usize,
+    pub objects_after: usize,
+    pub streams_compressed: usize,
+}
+
+impl Copy for OptimizeStats {}
+
+fn count_non_free_objects(src: &doc.PdfDocument) -> usize {
+    let limit = if src.xref_table.size <= 2_000_000 then src.xref_table.size else 2_000_000;
+    let mut count: usize = 0;
+    for num in 0..limit {
+        match src.xref_table.get(num) {
+            Option.Some(entry) => {
+                match entry {
+                    xref.XrefEntry.Free => {}
+                    _ => { count = count + 1; }
+                }
+            }
+            Option.None => {}
+        }
+    }
+    if count == 0 {
+        return src.xref_table.len();
+    }
+    return count;
+}
+
+fn stream_has_no_filter(src: &mut doc.PdfDocument, dict_entries: &[types.DictEntry]) -> Result<bool, error.PdfError> {
+    return filter_is_none(src, types.entries_get(dict_entries, "Filter"));
+}
+
+// Whether a stream whose /Filter value is `filter` (None: no /Filter key) has no filter.
+fn filter_is_none(src: &mut doc.PdfDocument, filter: Option<idx.Id<types.ObjSlot>>) -> Result<bool, error.PdfError> {
+    let Option.Some(filter_id) = filter else {
+        return Result.Ok(true);
+    };
+
+    let mut cur_id = filter_id;
+    let mut depth: u32 = 0;
+    loop {
+        if depth > 8 {
+            return Result.Ok(false);
+        }
+        let next_num: u32;
+        match src.store.get(cur_id) {
+            types.CosObj.Ref(r) => {
+                next_num = r.num;
+            }
+            types.CosObj.Null => { return Result.Ok(true); }
+            types.CosObj.Array(arr) => { return Result.Ok(arr.len() == 0); }
+            _ => { return Result.Ok(false); }
+        }
+        cur_id = src.get_object(next_num)?;
+        depth = depth + 1;
+    }
+}
+
+// Source object number -> destination object number. Numbers below `dense.len()` (sized from the
+// source xref) map through `dense` (0: not mapped yet; destination numbers start at 1), the rest
+// through `sparse`.
+struct ObjMap {
+    dense: vec.Vec<u32>,
+    sparse: map.HashMap<u32, u32>,
+}
+
+impl ObjMap {
+    fn new(dense_len: usize) -> ObjMap {
+        return ObjMap.{ dense: vec.Vec::<u32>.zeroed(dense_len), sparse: map.HashMap::<u32, u32>.new() };
+    }
+
+    fn get(&self, old_num: u32) -> Option<u32> {
+        let i = old_num as usize;
+        if i < self.dense.len() {
+            let n = self.dense[i];
+            if n == 0 {
+                return Option.None;
+            }
+            return Option.Some(n);
+        }
+        return match self.sparse.get(&old_num) {
+            Option.Some(n) => Option.Some(*n),
+            Option.None => Option.None,
+        };
+    }
+
+    fn insert(&mut self, old_num: u32, new_num: u32) {
+        let i = old_num as usize;
+        if i < self.dense.len() {
+            self.dense[i] = new_num;
+            return;
+        }
+        let _ = self.sparse.insert(old_num, new_num);
+    }
+
+    fn remove(&mut self, old_num: u32) {
+        let i = old_num as usize;
+        if i < self.dense.len() {
+            self.dense[i] = 0;
+            return;
+        }
+        let _ = self.sparse.remove(&old_num);
+    }
+}
+
+fn enqueue_ref(
+    old_num: u32,
+    obj_map: &mut ObjMap,
+    dst_store: &mut types.CosStore,
+    dst_objs: &mut vec.Vec<writer.IndirectObj>,
+    queue: &mut vec.Vec<(u32, usize)>,
+    next_obj_num: &mut u32,
+) -> types.ObjRef {
+    match obj_map.get(old_num) {
+        Option.Some(existing) => {
+            return types.ObjRef.{ num: existing, gen: 0 };
+        }
+        Option.None => {}
+    }
+    let new_num = *next_obj_num;
+    *next_obj_num = *next_obj_num + 1;
+    obj_map.insert(old_num, new_num);
+    let new_ref = types.ObjRef.{ num: new_num, gen: 0 };
+    let slot_idx = dst_objs.len();
+    dst_objs.push(writer.IndirectObj.{ obj_ref: new_ref, id: dst_store.add_null() });
+    queue.push((old_num, slot_idx));
+    return new_ref;
+}
+
+// The copy of `obj` when it holds no other object (a reference is enqueued, as the copy does), or
+// None for an array, dictionary, or stream.
+fn copy_leaf(
+    obj: &types.CosObj,
+    dst_store: &mut types.CosStore,
+    dst_objs: &mut vec.Vec<writer.IndirectObj>,
+    obj_map: &mut ObjMap,
+    queue: &mut vec.Vec<(u32, usize)>,
+    next_obj_num: &mut u32,
+) -> Option<idx.Id<types.ObjSlot>> {
+    match obj {
+        types.CosObj.Null => { return Option.Some(dst_store.add_null()); }
+        types.CosObj.Bool(b) => { return Option.Some(dst_store.add_bool(*b)); }
+        types.CosObj.Int(n) => { return Option.Some(dst_store.add_int(*n)); }
+        types.CosObj.Real(r) => { return Option.Some(dst_store.add_real(*r)); }
+        types.CosObj.Name(s) => { return Option.Some(dst_store.add_name(s.as_str())); }
+        types.CosObj.Str(bytes) => { return Option.Some(dst_store.add_str(bytes.as_slice())); }
+        types.CosObj.Ref(r) => {
+            let mapped_ref = enqueue_ref(r.num, obj_map, dst_store, dst_objs, queue, next_obj_num);
+            return Option.Some(dst_store.add_ref(mapped_ref));
+        }
+        _ => { return Option.None; }
+    }
+}
+
+rec fn copy_inline_and_enqueue(
+    src: &mut doc.PdfDocument,
+    src_id: idx.Id<types.ObjSlot>,
+    dst_store: &mut types.CosStore,
+    dst_objs: &mut vec.Vec<writer.IndirectObj>,
+    obj_map: &mut ObjMap,
+    queue: &mut vec.Vec<(u32, usize)>,
+    next_obj_num: &mut u32,
+    streams_compressed: &mut usize,
+    compress: bool,
+    depth: u32,
+) -> Result<idx.Id<types.ObjSlot>, error.PdfError> {
+    if depth > 64 {
+        return Result.Err(error.PdfError.RecursionLimit);
+    }
+    match copy_leaf(src.store.get(src_id), dst_store, dst_objs, obj_map, queue, next_obj_num) {
+        Option.Some(id) => { return Result.Ok(id); }
+        Option.None => {}
+    }
+
+    let mut kind: u8 = 0;
+    let mut bytes_v = vec.Vec::<u8>.new();
+    let mut arr_ids = vec.Vec::<idx.Id<types.ObjSlot>>.new();
+    let mut dict_entries = vec.Vec::<types.DictEntry>.new();
+
+    match src.store.get(src_id) {
+        types.CosObj.Array(items) => {
+            kind = 6;
+            arr_ids.extend_from_slice(items.as_slice());
+        }
+        types.CosObj.Dict(entries) => {
+            kind = 7;
+            dict_entries = types.clone_dict_entries(entries.as_slice());
+        }
+        types.CosObj.Stream(st) => {
+            kind = 8;
+            dict_entries = types.clone_dict_entries(st.dict.as_slice());
+        }
+        _ => {}
+    }
+    if kind == 8 {
+        bytes_v = src.clone_stream_data(src_id);
+    }
+
+    // A child that holds no other object is copied here, without the recursive call (which
+    // reports the depth limit when the children are past it).
+    let leaf_ok = depth < 64;
+    if kind == 6 {
+        let mut dst_items = vec.Vec::<idx.Id<types.ObjSlot>>.with_capacity(arr_ids.len());
+        for arr_id in &arr_ids {
+            let leaf = if leaf_ok
+                then copy_leaf(src.store.get(*arr_id), dst_store, dst_objs, obj_map, queue, next_obj_num)
+                else Option.None;
+            let copied = match leaf {
+                Option.Some(id) => id,
+                Option.None => copy_inline_and_enqueue(
+                    src,
+                    *arr_id,
+                    dst_store,
+                    dst_objs,
+                    obj_map,
+                    queue,
+                    next_obj_num,
+                    streams_compressed,
+                    compress,
+                    depth + 1,
+                )?,
+            };
+            dst_items.push(copied);
+        }
+        return Result.Ok(dst_store.add_array(dst_items));
+    }
+    if kind == 7 {
+        let mut dst_entries = vec.Vec::<types.DictEntry>.with_capacity(dict_entries.len());
+        for de in &mut dict_entries {
+            let leaf = if leaf_ok
+                then copy_leaf(src.store.get(de.val), dst_store, dst_objs, obj_map, queue, next_obj_num)
+                else Option.None;
+            let copied = match leaf {
+                Option.Some(id) => id,
+                Option.None => copy_inline_and_enqueue(
+                    src,
+                    de.val,
+                    dst_store,
+                    dst_objs,
+                    obj_map,
+                    queue,
+                    next_obj_num,
+                    streams_compressed,
+                    compress,
+                    depth + 1,
+                )?,
+            };
+            dst_entries.push(types.DictEntry.{
+                key: mem.replace(&mut de.key, string.String.new()),
+                val: copied,
+            });
+        }
+        return Result.Ok(dst_store.add_dict(dst_entries));
+    }
+    if kind == 8 {
+        let mut did_compress = false;
+        let mut out_data = bytes_v;
+        if compress && out_data.len() > 0 && stream_has_no_filter(src, dict_entries.as_slice())? {
+            let compressed = deflate.zlib_compress(out_data.as_slice());
+            if compressed.len() + 24 < out_data.len() {
+                out_data = compressed;
+                did_compress = true;
+                *streams_compressed = *streams_compressed + 1;
+            }
+        }
+
+        let len_key = mem.str_bytes("Length");
+        let filter_key = mem.str_bytes("Filter");
+        let dp_key = mem.str_bytes("DecodeParms");
+        let mut dst_dict = vec.Vec::<types.DictEntry>.with_capacity(dict_entries.len() + 2);
+        for de in &mut dict_entries {
+            let kb = mem.str_bytes(de.key.as_str());
+            if kb.eq(len_key) {
+                continue;
+            }
+            if did_compress && (kb.eq(filter_key) || kb.eq(dp_key)) {
+                continue;
+            }
+            let leaf = if leaf_ok
+                then copy_leaf(src.store.get(de.val), dst_store, dst_objs, obj_map, queue, next_obj_num)
+                else Option.None;
+            let copied = match leaf {
+                Option.Some(id) => id,
+                Option.None => copy_inline_and_enqueue(
+                    src,
+                    de.val,
+                    dst_store,
+                    dst_objs,
+                    obj_map,
+                    queue,
+                    next_obj_num,
+                    streams_compressed,
+                    compress,
+                    depth + 1,
+                )?,
+            };
+            dst_dict.push(types.DictEntry.{
+                key: mem.replace(&mut de.key, string.String.new()),
+                val: copied,
+            });
+        }
+        if did_compress {
+            dst_dict.push(types.DictEntry.{
+                key: string.String.from_str("Filter"),
+                val: dst_store.add_name("FlateDecode"),
+            });
+        }
+        dst_dict.push(types.DictEntry.{
+            key: string.String.from_str("Length"),
+            val: dst_store.add_int(out_data.len() as% i64),
+        });
+        return Result.Ok(dst_store.add_stream(dst_dict, out_data));
+    }
+    // Unreachable: every other kind is a leaf.
+    return Result.Ok(dst_store.add_null());
+}
+
+/// Reachability GC of `src`: the objects reachable from the trailer's /Root and /Info, renumbered densely
+/// and written as one revision with a single xref. Earlier revisions and unreferenced objects are never
+/// written. `compress` Flate-compresses unfiltered streams. A reference to an object the file does not
+/// define is written as null (ISO 32000-1 §7.3.10); with `tolerant`, so is an object that cannot be read,
+/// instead of failing the rewrite. Returns `(bytes, objects written, streams compressed)`.
+fn gc_rewrite_doc(
+    src: &mut doc.PdfDocument,
+    compress: bool,
+    tolerant: bool,
+) -> Result<(vec.Vec<u8>, usize, usize), error.PdfError> {
+    let src_root_ref = src.trailer_ref("Root").ok_or(error.PdfError.InvalidXref)?;
+    let src_info_opt = src.trailer_ref("Info");
+
+    let mut dst_store = types.CosStore.new();
+    let mut dst_objs = vec.Vec::<writer.IndirectObj>.new();
+    let mut obj_map = ObjMap.new(src.xref_table.len() *| 2 +| 64);
+    let mut queue = vec.Vec::<(u32, usize)>.new();
+    let mut next_obj_num: u32 = 1;
+    let mut streams_compressed: usize = 0;
+
+    let dst_root_ref = enqueue_ref(
+        src_root_ref.num,
+        &mut obj_map,
+        &mut dst_store,
+        &mut dst_objs,
+        &mut queue,
+        &mut next_obj_num,
+    );
+    let dst_info_opt: Option<types.ObjRef> = match src_info_opt {
+        Option.Some(ir) => Option.Some(
+            enqueue_ref(
+                ir.num,
+                &mut obj_map,
+                &mut dst_store,
+                &mut dst_objs,
+                &mut queue,
+                &mut next_obj_num,
+            ),
+        ),
+        Option.None => Option.None,
+    };
+
+    let mut qi: usize = 0;
+    while qi < queue.len() {
+        let (old_num, slot_idx) = queue[qi];
+        qi = qi + 1;
+        let src_obj_id: idx.Id<types.ObjSlot>;
+        match src.get_object(old_num) {
+            Result.Ok(id) => { src_obj_id = id; }
+            Result.Err(error.PdfError.ObjectNotFound) => {
+                dst_objs[slot_idx].id = dst_store.add_null();
+                continue;
+            }
+            Result.Err(e) => {
+                if !tolerant {
+                    return Result.Err(e);
+                }
+                dst_objs[slot_idx].id = dst_store.add_null();
+                continue;
+            }
+        }
+        let dst_obj_id = copy_inline_and_enqueue(
+            src,
+            src_obj_id,
+            &mut dst_store,
+            &mut dst_objs,
+            &mut obj_map,
+            &mut queue,
+            &mut next_obj_num,
+            &mut streams_compressed,
+            compress,
+            0,
+        )?;
+        dst_objs[slot_idx].id = dst_obj_id;
+    }
+
+    let objects_after = dst_objs.len();
+    let out_bytes = writer.write_pdf(&dst_store, dst_objs.as_slice(), dst_root_ref, dst_info_opt);
+    return Result.Ok((out_bytes, objects_after, streams_compressed));
+}
+
+// The destination number of source object `old_num`, numbering a newly reached object next and
+// queueing it (destination object k + 1 is source object queue[k]), as `enqueue_ref` does.
+fn clean_ref(old_num: u32, obj_map: &mut ObjMap, queue: &mut vec.Vec<u32>) -> types.ObjRef {
+    match obj_map.get(old_num) {
+        Option.Some(existing) => {
+            return types.ObjRef.{ num: existing, gen: 0 };
+        }
+        Option.None => {}
+    }
+    queue.push(old_num);
+    let new_num = queue.len() as% u32;
+    obj_map.insert(old_num, new_num);
+    return types.ObjRef.{ num: new_num, gen: 0 };
+}
+
+fn write_clean_real(r: f64, encrypting: bool, out: &mut vec.Vec<u8>) -> Result<(), error.PdfError> {
+    let start = out.len();
+    writer.write_pdf_real(r, out);
+    // Encrypting the plain rewrite parses it again: more than 15 digits can come back as another value.
+    if encrypting && out.len() - start > 16 {
+        match lexer.parse_pdf_number(&out.as_slice()[start..out.len()])? {
+            lexer.Token.Real(v) => {
+                out.truncate(start);
+                writer.write_pdf_real(v, out);
+            }
+            _ => {}
+        }
+    }
+    return Result.Ok(());
+}
+
+// Largest encrypted file whose decrypted streams a save leaves in the document's store.
+const KEEP_DECRYPTED_MAX: usize = 33_554_432;
+
+// Scratch of `write_clean_source` for one save.
+struct SourceStrings {
+    dec: encrypt.StrDecryptor,
+    buf: vec.Vec<u8>,
+}
+
+// Writes object `num` straight from its text in the source file, giving the bytes `write_clean_obj` gives
+// for the parsed object. False for anything but a plain, well-formed, uncached object that is not a stream
+// (a stream drops its /Length, known only at its end): then nothing is written or enqueued.
+fn write_clean_source(
+    src: &doc.PdfDocument,
+    num: u32,
+    strs: &mut SourceStrings,
+    enc: &mut encrypt.ObjEncryptor,
+    out: &mut vec.Vec<u8>,
+    obj_map: &mut ObjMap,
+    queue: &mut vec.Vec<u32>,
+) -> bool {
+    let Option.Some(offset) = src.uncompressed_offset_if_uncached(num) else {
+        return false;
+    };
+    let mut lex = lexer.at(src.src_bytes(), offset);
+    let Option.Some(n_val) = lex.scan_uint() else {
+        return false;
+    };
+    let Option.Some(g_val) = lex.scan_uint() else {
+        return false;
+    };
+    let Option.Some(gen) = g_val as? u16 else {
+        return false;
+    };
+    if n_val != (num as u64) || !lex.read_word_bytes().eq(mem.str_bytes("obj")) {
+        return false;
+    }
+    strs.dec.begin_object(num, gen);
+    let out_start = out.len();
+    let queue_start = queue.len();
+    if write_clean_token(src, &mut lex, strs, enc, out, obj_map, queue, 0)
+        && !lex.read_word_bytes().eq(mem.str_bytes("stream")) {
+        return true;
+    }
+    out.truncate(out_start);
+    for k in queue_start..queue.len() {
+        obj_map.remove(queue[k]);
+    }
+    queue.truncate(queue_start);
+    enc.restart_object();
+    return false;
+}
+
+// The next value of `lex`, for `write_clean_source`.
+rec fn write_clean_token(
+    src: &doc.PdfDocument,
+    lex: &mut lexer.Lexer,
+    strs: &mut SourceStrings,
+    enc: &mut encrypt.ObjEncryptor,
+    out: &mut vec.Vec<u8>,
+    obj_map: &mut ObjMap,
+    queue: &mut vec.Vec<u32>,
+    depth: u32,
+) -> bool {
+    if depth > 64 {
+        return false;
+    }
+    lex.skip_ws_and_comments();
+    let bytes = lex.src();
+    let n = bytes.len();
+    if lex.pos >= n {
+        return false;
+    }
+    let b = bytes[lex.pos];
+    if b == chars.SLASH {
+        return write_clean_name(lex, out);
+    }
+    if b == chars.LT && lex.pos + 1 < n && bytes[lex.pos + 1] == chars.LT {
+        lex.pos = lex.pos + 2;
+        writer.push_bytes(out, "<<");
+        loop {
+            lex.skip_ws_and_comments();
+            if lex.pos + 1 >= n {
+                return false;
+            }
+            if bytes[lex.pos] == chars.GT {
+                if bytes[lex.pos + 1] != chars.GT {
+                    return false;
+                }
+                lex.pos = lex.pos + 2;
+                writer.push_bytes(out, " >>");
+                return true;
+            }
+            out.push(0x20);
+            if !write_clean_name(lex, out) {
+                return false;
+            }
+            out.push(0x20);
+            if !write_clean_token(src, lex, strs, enc, out, obj_map, queue, depth + 1) {
+                return false;
+            }
+        }
+    }
+    if b == chars.LBRACKET {
+        lex.pos = lex.pos + 1;
+        out.push(0x5B);
+        let mut first = true;
+        loop {
+            lex.skip_ws_and_comments();
+            if lex.pos >= n {
+                return false;
+            }
+            if bytes[lex.pos] == chars.RBRACKET {
+                lex.pos = lex.pos + 1;
+                out.push(0x5D);
+                return true;
+            }
+            if !first {
+                out.push(0x20);
+            }
+            first = false;
+            if !write_clean_token(src, lex, strs, enc, out, obj_map, queue, depth + 1) {
+                return false;
+            }
+        }
+    }
+    if b == chars.LPAREN || b == chars.LT {
+        if !lex.read_str_into(&mut strs.buf).unwrap_or(false) {
+            return false;
+        }
+        match &src.encrypt_ctx {
+            Option.Some(ctx) => {
+                if strs.dec.decrypt(ctx, &mut strs.buf).is_err() {
+                    return false;
+                }
+            }
+            Option.None => {}
+        }
+        return enc.write_str(strs.buf.as_slice(), out).is_ok();
+    }
+    if chars.is_delimiter(b) {
+        return false;
+    }
+
+    let start = lex.pos;
+    let end = lexer.token_end_at(bytes, start);
+    lex.pos = end;
+    let word = &bytes[start..end];
+    if chars.is_digit(b) || b == chars.MINUS || b == chars.DOT || b == chars.PLUS {
+        match lexer.parse_pdf_number(word) {
+            Result.Ok(lexer.Token.Int(v)) => {
+                match v as? u32 {
+                    Option.Some(ref_num) => {
+                        if parser.try_read_indirect_ref_tail(lex).is_some() {
+                            writer.push_ref(out, clean_ref(ref_num, obj_map, queue));
+                            return true;
+                        }
+                    }
+                    Option.None => {}
+                }
+                writer.push_i64(out, v);
+                return true;
+            }
+            Result.Ok(lexer.Token.Real(r)) => {
+                return write_clean_real(r, enc.active, out).is_ok();
+            }
+            _ => { return false; }
+        }
+    }
+    if word.eq(mem.str_bytes("null")) || word.eq(mem.str_bytes("true")) || word.eq(mem.str_bytes("false")) {
+        out.extend_from_slice(word);
+        return true;
+    }
+    return false;
+}
+
+// Copies a name that is written as it stands: printable ASCII without `#`.
+fn write_clean_name(lex: &mut lexer.Lexer, out: &mut vec.Vec<u8>) -> bool {
+    let Option.Some(name) = lex.read_name_raw() else {
+        return false;
+    };
+    for b in name {
+        if *b < chars.BANG || *b > chars.TILDE {
+            return false;
+        }
+    }
+    out.push(chars.SLASH);
+    out.extend_from_slice(name);
+    return true;
+}
+
+// Writes source object `id` as `writer.write_obj` writes the copy `copy_inline_and_enqueue` makes
+// of it: references renumbered, a stream's /Length set to its data, and the same depth limit. With
+// `compress`, a stream here (below the top level, where `write_clean_stream` does not reach) sets
+// `nested_stream` and is not written: the caller then takes the copy path. The object is in `store`, with
+// its stream data in `src_bytes` when it was not copied (`sealed`: see `ObjEncryptor.write_stream_tail`).
+// An active `enc` encrypts strings and stream data and gives what encrypting the plain rewrite gives; it
+// takes streams at the top level only.
+rec fn write_clean_obj(
+    store: &types.CosStore,
+    src_bytes: &[u8],
+    sealed: Option<&[u8; 256]>,
+    enc: &mut encrypt.ObjEncryptor,
+    id: idx.Id<types.ObjSlot>,
+    out: &mut vec.Vec<u8>,
+    obj_map: &mut ObjMap,
+    queue: &mut vec.Vec<u32>,
+    depth: u32,
+    compress: bool,
+    nested_stream: &mut bool,
+) -> Result<(), error.PdfError> {
+    if depth > 64 {
+        return Result.Err(error.PdfError.RecursionLimit);
+    }
+    match store.get(id) {
+        types.CosObj.Null => {
+            writer.push_bytes(out, "null");
+        }
+        types.CosObj.Bool(b) => {
+            if *b {
+                writer.push_bytes(out, "true");
+            } else {
+                writer.push_bytes(out, "false");
+            }
+        }
+        types.CosObj.Int(n) => {
+            writer.push_i64(out, *n);
+        }
+        types.CosObj.Real(r) => {
+            write_clean_real(*r, enc.active, out)?;
+        }
+        types.CosObj.Name(name) => {
+            writer.write_pdf_name(name.as_str(), out);
+        }
+        types.CosObj.Str(bytes) => {
+            enc.write_str(bytes.as_slice(), out)?;
+        }
+        types.CosObj.Array(items) => {
+            out.push(0x5B);
+            for i in 0..items.len() {
+                if i > 0 {
+                    out.push(0x20);
+                }
+                write_clean_obj(store, src_bytes, Option.None, enc, items[i], out, obj_map, queue, depth + 1, compress, nested_stream)?;
+            }
+            out.push(0x5D);
+        }
+        types.CosObj.Dict(entries) => {
+            writer.push_bytes(out, "<<");
+            for entry in entries {
+                out.push(0x20);
+                writer.write_pdf_name(entry.key.as_str(), out);
+                out.push(0x20);
+                write_clean_obj(store, src_bytes, Option.None, enc, entry.val, out, obj_map, queue, depth + 1, compress, nested_stream)?;
+            }
+            writer.push_bytes(out, " >>");
+        }
+        types.CosObj.Stream(st) => {
+            if compress || (enc.active && depth > 0) {
+                *nested_stream = true;
+                return Result.Ok(());
+            }
+            writer.push_bytes(out, "<<");
+            let len_key = mem.str_bytes("Length");
+            for entry in &st.dict {
+                if !mem.str_bytes(entry.key.as_str()).eq(len_key) {
+                    out.push(0x20);
+                    writer.write_pdf_name(entry.key.as_str(), out);
+                    out.push(0x20);
+                    write_clean_obj(store, src_bytes, Option.None, enc, entry.val, out, obj_map, queue, depth + 1, compress, nested_stream)?;
+                }
+            }
+            let data = if st.src_len > 0
+                then &src_bytes[st.src_off..(st.src_off + st.src_len)]
+                else st.data.as_slice();
+            enc.write_stream_tail(data, sealed, out)?;
+        }
+        types.CosObj.Ref(r) => {
+            writer.push_ref(out, clean_ref(r.num, obj_map, queue));
+        }
+    }
+    return Result.Ok(());
+}
+
+// ` /Length n >>`, then the stream data, as `writer.write_obj` ends a stream.
+fn write_stream_tail(data: &[u8], out: &mut vec.Vec<u8>) {
+    writer.push_bytes(out, " /Length ");
+    writer.push_u64(out, data.len() as u64);
+    writer.push_bytes(out, " >>\nstream\n");
+    out.extend_from_slice(data);
+    writer.push_bytes(out, "\nendstream");
+}
+
+// The top-level stream `id` with compression on, written as `writer.write_obj` writes the copy
+// `copy_inline_and_enqueue` makes with `compress`: unfiltered data Flate-compressed when that saves
+// more than 24 bytes (dropping /Filter and /DecodeParms, then adding /Filter /FlateDecode), and the
+// same filter lookups before any entry is written.
+fn write_clean_stream(
+    src: &mut doc.PdfDocument,
+    id: idx.Id<types.ObjSlot>,
+    out: &mut vec.Vec<u8>,
+    obj_map: &mut ObjMap,
+    queue: &mut vec.Vec<u32>,
+    streams_compressed: &mut usize,
+    nested_stream: &mut bool,
+) -> Result<(), error.PdfError> {
+    let mut filter: Option<idx.Id<types.ObjSlot>> = Option.None;
+    match src.store.get(id) {
+        types.CosObj.Stream(st) => {
+            filter = types.entries_get(st.dict.as_slice(), "Filter");
+        }
+        _ => {}
+    }
+    let data_len = src.stream_data_slice(id).len();
+    let mut compressed = vec.Vec::<u8>.new();
+    let mut did_compress = false;
+    if data_len > 0 && filter_is_none(src, filter)? {
+        compressed = deflate.zlib_compress(src.stream_data_slice(id));
+        if compressed.len() + 24 < data_len {
+            did_compress = true;
+            *streams_compressed = *streams_compressed + 1;
+        }
+    }
+
+    let mut plain = encrypt.ObjEncryptor.inactive();
+    let len_key = mem.str_bytes("Length");
+    let filter_key = mem.str_bytes("Filter");
+    let dp_key = mem.str_bytes("DecodeParms");
+    writer.push_bytes(out, "<<");
+    match src.store.get(id) {
+        types.CosObj.Stream(st) => {
+            for entry in &st.dict {
+                let kb = mem.str_bytes(entry.key.as_str());
+                if kb.eq(len_key) {
+                    continue;
+                }
+                if did_compress && (kb.eq(filter_key) || kb.eq(dp_key)) {
+                    continue;
+                }
+                out.push(0x20);
+                writer.write_pdf_name(entry.key.as_str(), out);
+                out.push(0x20);
+                write_clean_obj(&src.store, src.src_bytes(), Option.None, &mut plain, entry.val, out, obj_map, queue, 1, true, nested_stream)?;
+            }
+        }
+        _ => {}
+    }
+    if did_compress {
+        writer.push_bytes(out, " /Filter /FlateDecode");
+        write_stream_tail(compressed.as_slice(), out);
+    } else {
+        write_stream_tail(src.stream_data_slice(id), out);
+    }
+    return Result.Ok(());
+}
+
+// The objects of a clean rewrite, header included; object k + 1 starts at `offsets[k]`.
+struct CleanBody {
+    out: vec.Vec<u8>,
+    offsets: vec.Vec<usize>,
+    root: types.ObjRef,
+    info: Option<types.ObjRef>,
+    streams_compressed: usize,
+}
+
+// Writes the objects of `gc_rewrite_doc(src, compress, tolerant)` without the intermediate copy: each
+// reachable object is written straight from the source, in the same order and with the same bytes, and one
+// that is not cached is written from its text or parsed into a scratch store, so the pass does not load
+// the file into memory. None
+// for a stream below the top level when compressing or encrypting (never one parsed from a file).
+fn write_clean_body(
+    src: &mut doc.PdfDocument,
+    compress: bool,
+    tolerant: bool,
+    enc: &mut encrypt.ObjEncryptor,
+    adbe_ext8: bool,
+    keep_decrypted_max: usize,
+) -> Result<Option<CleanBody>, error.PdfError> {
+    let src_root_ref = src.trailer_ref("Root").ok_or(error.PdfError.InvalidXref)?;
+    let src_info_opt = src.trailer_ref("Info");
+
+    let mut obj_map = ObjMap.new(src.xref_table.len() *| 2 +| 64);
+    let mut queue = vec.Vec::<u32>.new();
+    let root = clean_ref(src_root_ref.num, &mut obj_map, &mut queue);
+    let info: Option<types.ObjRef> = match src_info_opt {
+        Option.Some(ir) => Option.Some(clean_ref(ir.num, &mut obj_map, &mut queue)),
+        Option.None => Option.None,
+    };
+
+    // Capacity hint: the source size (the rewrite is about that big or smaller).
+    let mut out = vec.Vec::<u8>.with_capacity(encrypt.encrypted_size_hint(enc, src.src_bytes().len(), src.xref_table.len()));
+    writer.write_header(&mut out);
+    let mut offsets = vec.Vec::<usize>.new();
+    let mut streams_compressed: usize = 0;
+    let mut nested_stream = false;
+    let mut tmp = types.CosStore.new();
+    let mut strs = SourceStrings.{ dec: encrypt.StrDecryptor.new(), buf: vec.Vec::<u8>.new() };
+    let mut sbox: [u8; 256] = [0; 256];
+    let mut qi: usize = 0;
+    while qi < queue.len() {
+        let old_num = queue[qi];
+        qi = qi + 1;
+        offsets.push(out.len());
+        let new_ref = types.ObjRef.{ num: qi as% u32, gen: 0 };
+        writer.begin_indirect(&mut out, new_ref);
+        enc.begin_object(new_ref);
+        if !compress && !(adbe_ext8 && qi == 1) {
+            if write_clean_source(&*src, old_num, &mut strs, enc, &mut out, &mut obj_map, &mut queue) {
+                writer.end_indirect(&mut out);
+                continue;
+            }
+            // What is left is mostly streams. Unencrypted, those are small in the store (their data stays in the
+            // file), and cached they need no second search for `endstream`. Decrypted ones are copies: kept up to
+            // a limit, so that saving again does not decrypt the file again.
+            let parsed: Option<(idx.Id<types.ObjSlot>, bool)> = if src.encrypt_ctx.is_some() && src.src_bytes().len() > keep_decrypted_max
+                then src.parse_ephemeral(old_num, &mut tmp, &mut sbox)
+                else Option.None;
+            match parsed {
+                Option.Some((id, is_sealed)) => {
+                    let sealed: Option<&[u8; 256]> = if is_sealed then Option.Some(&sbox) else Option.None;
+                    write_clean_obj(&tmp, src.src_bytes(), sealed, enc, id, &mut out, &mut obj_map, &mut queue, 0, false, &mut nested_stream)?;
+                    if nested_stream {
+                        return Result.Ok(Option.None);
+                    }
+                    writer.end_indirect(&mut out);
+                    continue;
+                }
+                Option.None => {}
+            }
+        }
+        match src.get_object(old_num) {
+            Result.Ok(id) => {
+                if compress && src.store.is_stream(id) {
+                    write_clean_stream(src, id, &mut out, &mut obj_map, &mut queue, &mut streams_compressed, &mut nested_stream)?;
+                } else if adbe_ext8 && qi == 1 {
+                    let mut plain = encrypt.ObjEncryptor.inactive();
+                    let mut body = vec.Vec::<u8>.new();
+                    writer.begin_indirect(&mut body, new_ref);
+                    write_clean_obj(&src.store, src.src_bytes(), Option.None, &mut plain, id, &mut body, &mut obj_map, &mut queue, 0, false, &mut nested_stream)?;
+                    writer.end_indirect(&mut body);
+                    out.truncate(offsets[0]);
+                    encrypt.write_encrypted_catalog(enc, body.as_slice(), new_ref, &mut out)?;
+                    continue;
+                } else {
+                    write_clean_obj(&src.store, src.src_bytes(), Option.None, enc, id, &mut out, &mut obj_map, &mut queue, 0, compress, &mut nested_stream)?;
+                }
+                if nested_stream {
+                    return Result.Ok(Option.None);
+                }
+            }
+            Result.Err(error.PdfError.ObjectNotFound) => {
+                writer.push_bytes(&mut out, "null");
+            }
+            Result.Err(e) => {
+                if !tolerant {
+                    return Result.Err(e);
+                }
+                // Unreadable: written as null.
+                writer.push_bytes(&mut out, "null");
+            }
+        }
+        writer.end_indirect(&mut out);
+    }
+    return Result.Ok(Option.Some(CleanBody.{
+        out: out,
+        offsets: offsets,
+        root: root,
+        info: info,
+        streams_compressed: streams_compressed,
+    }));
+}
+
+// `gc_rewrite_doc` without the intermediate copy, or None (see `write_clean_body`).
+fn gc_write_clean(
+    src: &mut doc.PdfDocument,
+    compress: bool,
+    tolerant: bool,
+) -> Result<Option<(vec.Vec<u8>, usize, usize)>, error.PdfError> {
+    let mut plain = encrypt.ObjEncryptor.inactive();
+    let Option.Some(body) = write_clean_body(src, compress, tolerant, &mut plain, false, KEEP_DECRYPTED_MAX)? else {
+        return Result.Ok(Option.None);
+    };
+    let CleanBody.{ out, offsets, root, info, streams_compressed } = body;
+    let mut out = out;
+    writer.write_dense_xref_trailer(&mut out, offsets.as_slice(), root, info, Option.None, Option.None);
+    return Result.Ok(Option.Some((out, offsets.len(), streams_compressed)));
+}
+
+/// `rewrite_clean_doc` encrypted with `fe`, in one pass: the bytes of encrypting its result with the same
+/// `fe`. None: use those two steps.
+pub fn rewrite_clean_doc_encrypted(
+    src: &mut doc.PdfDocument,
+    fe: &mut encrypt.FileEncryptor,
+) -> Result<Option<vec.Vec<u8>>, error.PdfError> {
+    let ext8 = fe.adbe_ext8;
+    let Option.Some(body) = write_clean_body(src, false, true, &mut fe.enc, ext8, KEEP_DECRYPTED_MAX)? else {
+        return Result.Ok(Option.None);
+    };
+    let CleanBody.{ out, offsets, root, info, streams_compressed: _ } = body;
+    let mut out = out;
+    let mut offsets = offsets;
+    let enc_ref = types.ObjRef.{ num: offsets.len() as% u32 + 1, gen: 0 };
+    offsets.push(out.len());
+    fe.write_encrypt_dict(enc_ref, &mut out);
+    writer.write_dense_xref_trailer(
+        &mut out,
+        offsets.as_slice(),
+        root,
+        info,
+        Option.Some(enc_ref),
+        Option.Some((fe.file_id, fe.file_id)),
+    );
+    return Result.Ok(Option.Some(out));
+}
+
+// `gc_rewrite_doc` through `gc_write_clean` when it can.
+fn gc_rewrite(
+    src: &mut doc.PdfDocument,
+    compress: bool,
+    tolerant: bool,
+) -> Result<(vec.Vec<u8>, usize, usize), error.PdfError> {
+    match gc_write_clean(src, compress, tolerant)? {
+        Option.Some(res) => { return Result.Ok(res); }
+        Option.None => {}
+    }
+    return gc_rewrite_doc(src, compress, tolerant);
+}
+
+pub fn optimize_pdf_maybe_pw(
+    pdf_bytes: &[u8],
+    pw: Option<&[u8]>,
+) -> Result<(vec.Vec<u8>, OptimizeStats), error.PdfError> {
+    let mut src = doc.open_maybe_with_password(vec.Vec.from_slice(pdf_bytes), pw)?;
+    let objects_before = count_non_free_objects(&src);
+    let (out_bytes, objects_after, streams_compressed) = gc_rewrite(&mut src, true, false)?;
+    let stats = OptimizeStats.{
+        orig_bytes: pdf_bytes.len(),
+        opt_bytes: out_bytes.len(),
+        objects_before: objects_before,
+        objects_after: objects_after,
+        streams_compressed: streams_compressed,
+    };
+    return Result.Ok((out_bytes, stats));
+}
+
+/// The document as one clean revision for a plain full save: only what the current catalog and document
+/// info reach, so neither earlier revisions (the source file's own incremental updates or the ones single-op
+/// edits append) nor orphaned objects carry replaced or removed content into the file. Streams keep their
+/// encoding (compressing them is Optimize's job), and an object that cannot be read is written as null, so
+/// the save does not fail where the document opened. Encrypted documents come out decrypted.
+pub fn rewrite_clean_doc(src: &mut doc.PdfDocument) -> Result<vec.Vec<u8>, error.PdfError> {
+    let (out_bytes, _, _) = gc_rewrite(src, false, true)?;
+    return Result.Ok(out_bytes);
+}
+
+pub fn optimize_pdf(pdf_bytes: &[u8]) -> Result<(vec.Vec<u8>, OptimizeStats), error.PdfError> {
+    return optimize_pdf_maybe_pw(pdf_bytes, Option.None);
+}
+
+test fn optimize_strips_orphans_dead_updates_and_compresses_streams() {
+    let mut s = types.CosStore.new();
+    let mut objs = vec.Vec::<writer.IndirectObj>.new();
+
+    let r_cat = types.ObjRef.{ num: 1, gen: 0 };
+    let r_pages = types.ObjRef.{ num: 2, gen: 0 };
+    let r_page = types.ObjRef.{ num: 3, gen: 0 };
+    let r_cont = types.ObjRef.{ num: 4, gen: 0 };
+    let r_orphan = types.ObjRef.{ num: 5, gen: 0 };
+    let r_info = types.ObjRef.{ num: 6, gen: 0 };
+
+    let mut cat = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut cat, "Type", s.add_name("Catalog"));
+    types.entries_set(&mut cat, "Pages", s.add_ref(r_pages));
+    objs.push(writer.IndirectObj.{ obj_ref: r_cat, id: s.add_dict(cat) });
+
+    let mut kids = vec.Vec::<idx.Id<types.ObjSlot>>.new();
+    kids.push(s.add_ref(r_page));
+    let mut pages = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut pages, "Type", s.add_name("Pages"));
+    types.entries_set(&mut pages, "Kids", s.add_array(kids));
+    types.entries_set(&mut pages, "Count", s.add_int(1));
+    objs.push(writer.IndirectObj.{ obj_ref: r_pages, id: s.add_dict(pages) });
+
+    let mbox = vec.Vec.from_slice(&[s.add_real(0.0), s.add_real(0.0), s.add_real(612.0), s.add_real(792.0)]);
+    let mut f1 = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut f1, "Type", s.add_name("Font"));
+    types.entries_set(&mut f1, "Subtype", s.add_name("Type1"));
+    types.entries_set(&mut f1, "BaseFont", s.add_name("Helvetica"));
+    let mut fmap = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut fmap, "F1", s.add_dict(f1));
+    let mut res = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut res, "Font", s.add_dict(fmap));
+
+    let mut page = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut page, "Type", s.add_name("Page"));
+    types.entries_set(&mut page, "Parent", s.add_ref(r_pages));
+    types.entries_set(&mut page, "MediaBox", s.add_array(mbox));
+    types.entries_set(&mut page, "Resources", s.add_dict(res));
+    types.entries_set(&mut page, "Contents", s.add_ref(r_cont));
+    objs.push(writer.IndirectObj.{ obj_ref: r_page, id: s.add_dict(page) });
+
+    // Large uncompressed content stream (~1.5 KiB)
+    let mut raw_stream = vec.Vec::<u8>.new();
+    raw_stream.extend_from_slice(mem.str_bytes("BT /F1 12 Tf 72 720 Td (Optimized Hello) Tj ET\n"));
+    for _ in 0..30usize {
+        raw_stream.extend_from_slice(mem.str_bytes("q 0.1 0.2 0.3 rg 10 10 100 100 re f Q\n"));
+    }
+    let raw_copy = vec.Vec.from_slice(raw_stream.as_slice());
+    let st_dict = vec.Vec::<types.DictEntry>.new();
+    objs.push(writer.IndirectObj.{ obj_ref: r_cont, id: s.add_stream(st_dict, raw_stream) });
+
+    // Orphan unreachable stream (5 0 obj)
+    let orph_data = vec.Vec.filled(200, 0x41u8);
+    objs.push(writer.IndirectObj.{ obj_ref: r_orphan, id: s.add_stream(vec.Vec::<types.DictEntry>.new(), orph_data) });
+
+    let mut info_d = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut info_d, "Title", s.add_str(mem.str_bytes("OptTitle")));
+    objs.push(writer.IndirectObj.{ obj_ref: r_info, id: s.add_dict(info_d) });
+
+    let base_pdf = writer.write_pdf(&s, objs.as_slice(), r_cat, Option.Some(r_info));
+
+    // Append an incremental update with a new dead object and updated Info to simulate dead incremental history
+    let orig_xref_off = xref.find_last_startxref(base_pdf.as_slice()).unwrap();
+    let mut upd_store = types.CosStore.new();
+    let mut new_info = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut new_info, "Title", upd_store.add_str(mem.str_bytes("OptTitle2")));
+    let r_dead_upd = types.ObjRef.{ num: 7, gen: 0 };
+    let upd_objs: [writer.IndirectObj; 2] = [
+        writer.IndirectObj.{ obj_ref: r_info, id: upd_store.add_dict(new_info) },
+        writer.IndirectObj.{ obj_ref: r_dead_upd, id: upd_store.add_str(mem.str_bytes("dead-update-payload")) },
+    ];
+    let bloated_pdf = writer.write_incremental_update(
+        base_pdf.as_slice(),
+        orig_xref_off,
+        7,
+        &upd_store,
+        &upd_objs,
+        r_cat,
+        Option.Some(r_info),
+    );
+
+    let (opt_bytes, stats) = optimize_pdf(bloated_pdf.as_slice()).unwrap();
+    debug.assert(stats.orig_bytes == bloated_pdf.len(), "stats orig_bytes matches input");
+    debug.assert(stats.opt_bytes == opt_bytes.len(), "stats opt_bytes matches output");
+    debug.assert(stats.objects_before == 7, "7 non-free objects before (1..7)");
+    debug.assert(stats.objects_after == 5, "5 reachable objects after (1,2,3,4,6)");
+    debug.assert(stats.objects_after < stats.objects_before, "objects_after < objects_before");
+    debug.assert(stats.streams_compressed >= 1, "content stream compressed");
+    debug.assert(stats.opt_bytes < stats.orig_bytes, "opt_bytes < orig_bytes");
+
+    let mut d = doc.open(vec.Vec.from_slice(opt_bytes.as_slice())).unwrap();
+    debug.assert(d.page_count().unwrap() == 1, "optimized PDF page_count == 1");
+    // Verify compressed content stream decodes to exact original bytes and extracts identical text
+    let mut found_cont = false;
+    for num in 1u32..=5 {
+        let oid = d.get_object(num).unwrap();
+        match d.store.get(oid) {
+            types.CosObj.Stream(_) => {
+                let dec = d.decode_stream(oid).unwrap();
+                debug.assert(dec.as_slice().eq(raw_copy.as_slice()), "compressed stream decodes identically");
+                let ops_list = stream.parse_content_stream(dec.as_slice(), &mut d.store).unwrap();
+                let empty_cmaps = map.HashMap::<string.String, tounicode.ToUnicodeMap>.new();
+                let txt = stream.extract_text_with_cmaps(ops_list.as_slice(), &d.store, &empty_cmaps);
+                debug.assert(mem.str_bytes(txt.as_str()).eq(mem.str_bytes("Optimized Hello")), "extracted text matches");
+                found_cont = true;
+            }
+            _ => {}
+        }
+    }
+    debug.assert(found_cont, "found compressed content stream");
+    let meta = ops.read_metadata(opt_bytes.as_slice()).unwrap();
+    debug.assert(mem.str_bytes(meta.title.as_str()).eq(mem.str_bytes("OptTitle2")), "updated Info preserved");
+
+    // Verify encrypted PDF optimization works with password
+    let pw = mem.str_bytes("opt-pw");
+    let enc_pdf = encrypt.encrypt_pdf(bloated_pdf.as_slice(), pw, pw, -4, true).unwrap();
+    let (enc_opt, enc_stats) = optimize_pdf_maybe_pw(enc_pdf.as_slice(), Option.Some(pw)).unwrap();
+    debug.assert(enc_stats.objects_after == 5 && enc_stats.streams_compressed >= 1, "encrypted optimize stats");
+    let mut d_enc_opt = doc.open(enc_opt).unwrap();
+    debug.assert(d_enc_opt.page_count().unwrap() == 1, "optimized decrypted PDF opens cleanly");
+}
+
+test fn clean_rewrite_writes_the_bytes_of_copy_then_write() {
+    let mut s = types.CosStore.new();
+    let mut objs = vec.Vec::<writer.IndirectObj>.new();
+    let r_cat = types.ObjRef.{ num: 1, gen: 0 };
+    let r_pages = types.ObjRef.{ num: 2, gen: 0 };
+    let r_page = types.ObjRef.{ num: 3, gen: 0 };
+    let r_cont = types.ObjRef.{ num: 4, gen: 0 };
+    let r_len = types.ObjRef.{ num: 5, gen: 0 };
+    let r_orphan = types.ObjRef.{ num: 6, gen: 0 };
+    let r_info = types.ObjRef.{ num: 9, gen: 0 };
+
+    let mut cat = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut cat, "Type", s.add_name("Catalog"));
+    types.entries_set(&mut cat, "Pages", s.add_ref(r_pages));
+    // A reference to an object the file does not define, and one back to the catalog.
+    types.entries_set(&mut cat, "Missing", s.add_ref(types.ObjRef.{ num: 77, gen: 0 }));
+    types.entries_set(&mut cat, "Self", s.add_ref(r_cat));
+    objs.push(writer.IndirectObj.{ obj_ref: r_cat, id: s.add_dict(cat) });
+
+    let mut kids = vec.Vec::<idx.Id<types.ObjSlot>>.new();
+    kids.push(s.add_ref(r_page));
+    let mut pages = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut pages, "Type", s.add_name("Pages"));
+    types.entries_set(&mut pages, "Kids", s.add_array(kids));
+    types.entries_set(&mut pages, "Count", s.add_int(1));
+    objs.push(writer.IndirectObj.{ obj_ref: r_pages, id: s.add_dict(pages) });
+
+    let inner = vec.Vec.from_slice(&[s.add_real(-0.5), s.add_bool(true), s.add_null(), s.add_str(mem.str_bytes("a(b)\\c"))]);
+    let mbox = vec.Vec.from_slice(&[s.add_int(0), s.add_int(0), s.add_real(612.25), s.add_int(792), s.add_array(inner)]);
+    let mut page = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut page, "Type", s.add_name("Page"));
+    types.entries_set(&mut page, "Parent", s.add_ref(r_pages));
+    types.entries_set(&mut page, "MediaBox", s.add_array(mbox));
+    types.entries_set(&mut page, "Contents", s.add_ref(r_cont));
+    types.entries_set(&mut page, "Odd Name#", s.add_name("A B/C"));
+    // Unfiltered compressible streams: one with /DecodeParms and an indirect null /Filter, one
+    // with a /Filter array that is empty.
+    let r_big = types.ObjRef.{ num: 7, gen: 0 };
+    let r_null = types.ObjRef.{ num: 8, gen: 0 };
+    let r_big2 = types.ObjRef.{ num: 10, gen: 0 };
+    let r_small = types.ObjRef.{ num: 11, gen: 0 };
+    let extra = vec.Vec.from_slice(&[s.add_ref(r_big), s.add_ref(r_big2), s.add_ref(r_small)]);
+    types.entries_set(&mut page, "Extra", s.add_array(extra));
+    objs.push(writer.IndirectObj.{ obj_ref: r_page, id: s.add_dict(page) });
+    let mut big = vec.Vec::<u8>.new();
+    for _ in 0..40usize {
+        big.extend_from_slice(mem.str_bytes("0 0 m 100 100 l S\n"));
+    }
+    let mut big_dict = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut big_dict, "Filter", s.add_ref(r_null));
+    types.entries_set(&mut big_dict, "DecodeParms", s.add_null());
+    types.entries_set(&mut big_dict, "Res", s.add_ref(r_pages));
+    objs.push(writer.IndirectObj.{ obj_ref: r_big, id: s.add_stream(big_dict, vec.Vec.from_slice(big.as_slice())) });
+    objs.push(writer.IndirectObj.{ obj_ref: r_null, id: s.add_null() });
+    let mut big2_dict = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut big2_dict, "Filter", s.add_array(vec.Vec::<idx.Id<types.ObjSlot>>.new()));
+    objs.push(writer.IndirectObj.{ obj_ref: r_big2, id: s.add_stream(big2_dict, big) });
+    objs.push(writer.IndirectObj.{ obj_ref: r_small, id: s.add_stream(vec.Vec::<types.DictEntry>.new(), vec.Vec.from_slice(mem.str_bytes("q Q"))) });
+
+    // A stream whose /Length is an indirect object (not carried over) and a dictionary that has a
+    // /Length key of its own (kept).
+    let mut st_dict = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut st_dict, "Length", s.add_ref(r_len));
+    let mut dp = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut dp, "Length", s.add_int(3));
+    types.entries_set(&mut st_dict, "X", s.add_dict(dp));
+    objs.push(writer.IndirectObj.{ obj_ref: r_cont, id: s.add_stream(st_dict, vec.Vec.from_slice(mem.str_bytes("BT ET"))) });
+    objs.push(writer.IndirectObj.{ obj_ref: r_len, id: s.add_int(5) });
+    objs.push(writer.IndirectObj.{ obj_ref: r_orphan, id: s.add_str(mem.str_bytes("orphan")) });
+
+    let mut info_d = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut info_d, "Title", s.add_str(mem.str_bytes("T")));
+    types.entries_set(&mut info_d, "Root", s.add_ref(r_cat));
+    objs.push(writer.IndirectObj.{ obj_ref: r_info, id: s.add_dict(info_d) });
+
+    let pdf = writer.write_pdf(&s, objs.as_slice(), r_cat, Option.Some(r_info));
+    let mut d1 = doc.open(vec.Vec.from_slice(pdf.as_slice())).unwrap();
+    let mut d2 = doc.open(vec.Vec.from_slice(pdf.as_slice())).unwrap();
+    let direct = rewrite_clean_doc(&mut d1).unwrap();
+    let (copied, n, _) = gc_rewrite_doc(&mut d2, false, true).unwrap();
+    debug.assert(n == 10, "the reachable objects, a missing one as null; no orphan or length object");
+    debug.assert(direct.as_slice().eq(copied.as_slice()), "direct clean rewrite matches copy then write");
+    let mut d3 = doc.open(direct).unwrap();
+    debug.assert(d3.page_count().unwrap() == 1, "clean rewrite opens");
+
+    let mut d4 = doc.open(vec.Vec.from_slice(pdf.as_slice())).unwrap();
+    let mut d5 = doc.open(vec.Vec.from_slice(pdf.as_slice())).unwrap();
+    let (direct_c, n_c, sc) = gc_write_clean(&mut d4, true, false).unwrap().unwrap();
+    let (copied_c, n_cc, scc) = gc_rewrite_doc(&mut d5, true, false).unwrap();
+    debug.assert(n_c == n_cc && sc == scc && sc == 2, "both compress the two unfiltered big streams");
+    debug.assert(direct_c.as_slice().eq(copied_c.as_slice()), "direct compressing rewrite matches copy then write");
+    let (opt, stats) = optimize_pdf(pdf.as_slice()).unwrap();
+    debug.assert(opt.as_slice().eq(copied_c.as_slice()) && stats.streams_compressed == 2, "optimize output matches the copy path");
+}
+
+// A PDF of `bodies` (object k + 1 is bodies[k], as text), /Root 1 0 R and /Info 2 0 R.
+fn pdf_of_texts(bodies: &[&str]) -> vec.Vec<u8> {
+    let mut out = vec.Vec::<u8>.new();
+    writer.write_header(&mut out);
+    let mut offsets = vec.Vec::<usize>.new();
+    for k in 0..bodies.len() {
+        offsets.push(out.len());
+        writer.begin_indirect(&mut out, types.ObjRef.{ num: k as% u32 + 1, gen: 0 });
+        writer.push_bytes(&mut out, bodies[k]);
+        writer.end_indirect(&mut out);
+    }
+    let root = types.ObjRef.{ num: 1, gen: 0 };
+    let info = types.ObjRef.{ num: 2, gen: 0 };
+    writer.write_dense_xref_trailer(&mut out, offsets.as_slice(), root, Option.Some(info), Option.None, Option.None);
+    return out;
+}
+
+test fn clean_rewrite_from_source_text_matches_the_copy_path_plain_and_encrypted() {
+    let bodies: [&str; 12] = [
+        "<< /Type /Catalog /Pages 3 0 R /Extensions 9 0 R /X 5 0 R /Y [6 0 R 7 0 R 8 0 R 10 0 R 11 0 R 12 0 R] /Gone 40 0 R >>",
+        "<</Title(a\\(b\\)\\101\\\n\r\nc)/Author<48656C6C6F2>/E()>>",
+        "<< /Type /Pages /Kids [4 0 R] /Count 1 >>",
+        "<< /Type /Page /Parent 3 0 R /MediaBox [0 0 +612. 792] /Contents 5 0 R >>",
+        "<< /Length 11 0 R /S (str) /M 2 0 R >>\nstream\nBT (x) Tj ET 0123456789\nendstream",
+        "[ 007 -0 +5 -.5 4. 0.1234567890123456789 123456789012345678.25 0.000000012345678901234567 % note 1 0 R\n true false null 9223372036854775807 [ ] << >> 1 2 1 0 R]",
+        // Not read from the text: an escaped name, a bad reference, and an unparsable object.
+        "<< /A#42 /B#20C /K 1 0 R /Z 8 0 R >>",
+        "<< /K 1 0 R /Bad 12 0 R /Q } >>",
+        "<< /ADBE << /BaseVersion /1.6 >> >>",
+        "(top level string)",
+        "24",
+        "7 0 R",
+    ];
+    let pdf = pdf_of_texts(&bodies);
+    let pw = mem.str_bytes("pw");
+    let entropy: [u8; 32] = [0x21; 32];
+    // The source as it is, then encrypted with each cipher.
+    for src_kind in 0u32..4 {
+        let mut src_pdf = vec.Vec.from_slice(pdf.as_slice());
+        let mut pw_opt: Option<&[u8]> = Option.None;
+        if src_kind > 0 {
+            let mut d0 = doc.open(vec.Vec.from_slice(pdf.as_slice())).unwrap();
+            let mut fe = encrypt.new_file_encryptor(pw, pw, -4, src_kind - 1, &entropy).unwrap();
+            src_pdf = rewrite_clean_doc_encrypted(&mut d0, &mut fe).unwrap().unwrap();
+            pw_opt = Option.Some(pw);
+        }
+        let mut d1 = doc.open_maybe_with_password(vec.Vec.from_slice(src_pdf.as_slice()), pw_opt).unwrap();
+        let mut d2 = doc.open_maybe_with_password(vec.Vec.from_slice(src_pdf.as_slice()), pw_opt).unwrap();
+        let stored = d1.store.objs.len();
+        let direct = rewrite_clean_doc(&mut d1).unwrap();
+        if src_kind == 1 {
+            debug.assert(d1.store.objs.len() < stored + 40, "the save does not load the document");
+        }
+        let (copied, _, _) = gc_rewrite_doc(&mut d2, false, true).unwrap();
+        debug.assert(direct.as_slice().eq(copied.as_slice()), "plain rewrite matches copy then write");
+        // The path of a large encrypted file, which leaves no decrypted stream behind.
+        let mut d4 = doc.open_maybe_with_password(vec.Vec.from_slice(src_pdf.as_slice()), pw_opt).unwrap();
+        let mut plain = encrypt.ObjEncryptor.inactive();
+        let large = write_clean_body(&mut d4, false, true, &mut plain, false, 0).unwrap().unwrap();
+        debug.assert(direct.as_slice()[0..large.out.len()].eq(large.out.as_slice()), "large file path writes the same objects");
+
+        for mode in 0u32..3 {
+            let mut d3 = doc.open_maybe_with_password(vec.Vec.from_slice(src_pdf.as_slice()), pw_opt).unwrap();
+            let mut fe = encrypt.new_file_encryptor(pw, pw, -4, mode, &entropy).unwrap();
+            let one = rewrite_clean_doc_encrypted(&mut d3, &mut fe).unwrap().unwrap();
+            let two = if mode == 2
+                then encrypt.encrypt_pdf_aes256_with_entropy(copied.as_slice(), pw, pw, -4, &entropy).unwrap()
+                else encrypt.encrypt_pdf_with_entropy(copied.as_slice(), pw, pw, -4, mode == 1, &entropy).unwrap();
+            debug.assert(one.as_slice().eq(two.as_slice()), "one pass matches rewrite then encrypt");
+        }
+    }
+}

@@ -1,0 +1,52 @@
+// WBMP type 0: one bit per pixel, 1 is white.
+
+import image;
+
+const MAX_SIDE: usize = 65535;
+
+pub struct Head {
+    pub width: usize,
+    pub height: usize,
+    data: usize,
+}
+
+// A number in groups of 7 bits, and the position behind it.
+fn read_number(file: &[u8], start: usize) -> Option<(usize, usize)> {
+    let mut n: usize = 0;
+    let mut at = start;
+    while at < file.len() && n <= MAX_SIDE {
+        n = (n << 7) | ((file[at] & 127) as usize);
+        at += 1;
+        if file[at - 1] < 128 {
+            return if n == 0 || n > MAX_SIDE then Option.None else Option.Some((n, at));
+        }
+    }
+    return Option.None;
+}
+
+pub fn read_head(file: &[u8]) -> Option<Head> {
+    if file.len() < 4 || file[0] != 0 || (file[1] & 0x9F) != 0 {
+        return Option.None;
+    }
+    let (width, next) = read_number(file, 2)?;
+    let (height, data) = read_number(file, next)?;
+    return Option.Some(Head.{ width: width, height: height, data: data });
+}
+
+pub fn decode(h: &Head, file: &[u8]) -> Result<image.Pixels, image.Fail> {
+    let mut img = image.blank(h.width, h.height)?;
+    let row = (h.width + 7) / 8;
+    let out = img.bytes();
+    for y in 0..h.height {
+        let at = h.data + y * row;
+        if at + row > file.len() {
+            break;
+        }
+        for x in 0..h.width {
+            let v = if ((file[at + x / 8] >> ((7 - x % 8) as% u8)) & 1) == 1 then 255u8 else 0;
+            let p = (y * h.width + x) * 4;
+            out[p..p + 4].copy_from(&[v, v, v, 255]);
+        }
+    }
+    return Result.Ok(img);
+}

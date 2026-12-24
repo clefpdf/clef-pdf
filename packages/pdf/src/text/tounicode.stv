@@ -1,0 +1,850 @@
+// PDF 1.7 (§9.10.3) ToUnicode CMap parser, decoder, and generator.
+
+import chars;
+import error;
+import font.sfnt;
+import std.debug;
+import std.map;
+import std.mem;
+import std.string;
+import std.vec;
+
+pub struct CodeSpaceRange {
+    pub start: u32,
+    pub end: u32,
+    pub byte_len: u8,
+    pub lo_bytes: [u8; 4],
+    pub hi_bytes: [u8; 4],
+}
+
+impl Copy for CodeSpaceRange {}
+
+pub struct BfRange {
+    pub byte_len: u8,
+    pub lo: u32,
+    pub hi: u32,
+    pub dst_bytes: vec.Vec<u8>,
+}
+
+pub struct ToUnicodeMap {
+    pub ranges: vec.Vec<CodeSpaceRange>,
+    pub entries: map.HashMap<u64, string.String>,
+    pub entry_keys: vec.Vec<u64>,
+    pub bfranges: vec.Vec<BfRange>,
+}
+
+fn record_tounicode_entry(
+    entries: &mut map.HashMap<u64, string.String>,
+    entry_keys: &mut vec.Vec<u64>,
+    key: u64,
+    mapped: string.String,
+) {
+    if !entries.contains_key(&key) {
+        entry_keys.push(key);
+    }
+    let _ = entries.insert(key, mapped);
+}
+
+fn make_key(byte_len: u8, code: u32) -> u64 {
+    return ((byte_len as u64) << 32) | (code as u64);
+}
+
+pub fn bytes_to_u32(bytes: &[u8]) -> u32 {
+    let mut acc: u32 = 0;
+    for b in bytes {
+        acc = (acc << 8) | (*b as u32);
+    }
+    return acc;
+}
+
+fn decode_utf16be_to_string(raw: &[u8]) -> string.String {
+    let mut out = vec.Vec::<u8>.with_capacity(raw.len());
+    if raw.len() == 1 {
+        sfnt.push_utf8_cp(&mut out, raw[0] as u32);
+        return match string.String.from_utf8(out) {
+            Result.Ok(s) => s,
+            Result.Err(_) => string.String.new(),
+        };
+    }
+
+    let mut i: usize = 0;
+    while i + 1 < raw.len() {
+        let w = ((raw[i] as u32) << 8) | (raw[i + 1] as u32);
+        if w >= 0xD800 && w <= 0xDBFF {
+            if i + 3 < raw.len() {
+                let w2 = ((raw[i + 2] as u32) << 8) | (raw[i + 3] as u32);
+                if w2 >= 0xDC00 && w2 <= 0xDFFF {
+                    let cp = 0x10000 + ((w - 0xD800) << 10) + (w2 - 0xDC00);
+                    sfnt.push_utf8_cp(&mut out, cp);
+                    i = i + 4;
+                    continue;
+                }
+            }
+            sfnt.push_utf8_cp(&mut out, 0xFFFD);
+            i = i + 2;
+        } else if w >= 0xDC00 && w <= 0xDFFF {
+            sfnt.push_utf8_cp(&mut out, 0xFFFD);
+            i = i + 2;
+        } else {
+            sfnt.push_utf8_cp(&mut out, w);
+            i = i + 2;
+        }
+    }
+    if i < raw.len() {
+        sfnt.push_utf8_cp(&mut out, 0xFFFD);
+    }
+
+    return match string.String.from_utf8(out) {
+        Result.Ok(s) => s,
+        Result.Err(_) => string.String.new(),
+    };
+}
+
+pub enum CMapToken {
+    Hex(vec.Vec<u8>),
+    ArrayStart,
+    ArrayEnd,
+    Int(i64),
+    Keyword(string.String),
+    Other,
+    Eof,
+}
+
+pub view struct CMapScanner {
+    src: &[u8],
+    pos: usize,
+}
+
+impl CMapScanner {
+    pub fn new(src: &[u8]) -> CMapScanner from src {
+        return CMapScanner.{ src: src, pos: 0 };
+    }
+
+    fn skip_ws_and_comments(&mut self) {
+        let n = self.src.len();
+        while self.pos < n {
+            let b = self.src[self.pos];
+            if chars.is_whitespace(b) {
+                self.pos = self.pos + 1;
+            } else if b == chars.PERCENT {
+                self.pos = self.pos + 1;
+                while self.pos < n {
+                    let c = self.src[self.pos];
+                    if c == chars.LF || c == chars.CR {
+                        break;
+                    }
+                    self.pos = self.pos + 1;
+                }
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn read_hex(&mut self) -> Result<CMapToken, error.PdfError> {
+        let n = self.src.len();
+        self.pos = self.pos + 1;
+        let mut out = vec.Vec::<u8>.new();
+        let mut have_hi = false;
+        let mut hi: u8 = 0;
+
+        while self.pos < n {
+            let c = self.src[self.pos];
+            self.pos = self.pos + 1;
+            if c == chars.GT {
+                if have_hi {
+                    out.push(hi << 4);
+                }
+                return Result.Ok(CMapToken.Hex(out));
+            }
+            if chars.is_whitespace(c) {
+                continue;
+            }
+            let d = chars.hex_val(c).ok_or(error.PdfError.InvalidSyntax)?;
+            if !have_hi {
+                hi = d;
+                have_hi = true;
+            } else {
+                out.push((hi << 4) | d);
+                have_hi = false;
+            }
+        }
+        return Result.Err(error.PdfError.UnexpectedEof);
+    }
+
+    fn skip_literal_str(&mut self) -> Result<(), error.PdfError> {
+        let n = self.src.len();
+        self.pos = self.pos + 1;
+        let mut depth: u32 = 1;
+        while self.pos < n {
+            let c = self.src[self.pos];
+            self.pos = self.pos + 1;
+            if c == chars.BACKSLASH {
+                if self.pos < n {
+                    self.pos = self.pos + 1;
+                }
+            } else if c == chars.LPAREN {
+                depth = depth + 1;
+            } else if c == chars.RPAREN {
+                depth = depth - 1;
+                if depth == 0 {
+                    return Result.Ok(());
+                }
+            }
+        }
+        return Result.Err(error.PdfError.UnexpectedEof);
+    }
+
+    fn skip_name(&mut self) {
+        let n = self.src.len();
+        self.pos = self.pos + 1;
+        while self.pos < n {
+            let c = self.src[self.pos];
+            if chars.is_whitespace(c) || chars.is_delimiter(c) {
+                break;
+            }
+            self.pos = self.pos + 1;
+        }
+    }
+
+    pub fn next_token(&mut self) -> Result<CMapToken, error.PdfError> {
+        self.skip_ws_and_comments();
+        let n = self.src.len();
+        if self.pos >= n {
+            return Result.Ok(CMapToken.Eof);
+        }
+
+        let b = self.src[self.pos];
+        if b == chars.LT {
+            if self.pos + 1 < n && self.src[self.pos + 1] == chars.LT {
+                self.pos = self.pos + 2;
+                return Result.Ok(CMapToken.Other);
+            }
+            return self.read_hex();
+        }
+        if b == chars.GT {
+            if self.pos + 1 < n && self.src[self.pos + 1] == chars.GT {
+                self.pos = self.pos + 2;
+            } else {
+                self.pos = self.pos + 1;
+            }
+            return Result.Ok(CMapToken.Other);
+        }
+        if b == chars.LBRACKET {
+            self.pos = self.pos + 1;
+            return Result.Ok(CMapToken.ArrayStart);
+        }
+        if b == chars.RBRACKET {
+            self.pos = self.pos + 1;
+            return Result.Ok(CMapToken.ArrayEnd);
+        }
+        if b == chars.LPAREN {
+            self.skip_literal_str()?;
+            return Result.Ok(CMapToken.Other);
+        }
+        if b == chars.RPAREN || b == chars.LBRACE || b == chars.RBRACE {
+            self.pos = self.pos + 1;
+            return Result.Ok(CMapToken.Other);
+        }
+        if b == chars.SLASH {
+            self.skip_name();
+            return Result.Ok(CMapToken.Other);
+        }
+
+        let start = self.pos;
+        while self.pos < n {
+            let c = self.src[self.pos];
+            if chars.is_whitespace(c) || chars.is_delimiter(c) {
+                break;
+            }
+            self.pos = self.pos + 1;
+        }
+        let word = &self.src[start..self.pos];
+        if word.len() > 0 && (chars.is_digit(word[0]) || (word[0] == chars.MINUS && word.len() > 1 && chars.is_digit(word[1]))) {
+            let neg = word[0] == chars.MINUS;
+            let start_idx: usize = if neg then 1 else 0;
+            let max_abs: u64 = if neg then 0x8000_0000_0000_0000 else 0x7FFF_FFFF_FFFF_FFFF;
+            let mut all_digits = true;
+            let mut val: u64 = 0;
+            for idx in start_idx..word.len() {
+                if !chars.is_digit(word[idx]) {
+                    all_digits = false;
+                    break;
+                }
+                let d = (word[idx] - chars.ZERO) as u64;
+                if val > (max_abs - d) / 10 {
+                    all_digits = false;
+                    break;
+                }
+                val = val * 10 + d;
+            }
+            if all_digits {
+                let signed = if neg
+                    then (if val == 0x8000_0000_0000_0000 then (-9223372036854775807 - 1) else -(val as% i64))
+                    else (val as% i64);
+                return Result.Ok(CMapToken.Int(signed));
+            }
+        }
+
+        let kw_bytes = vec.Vec::<u8>.from_slice(word);
+        return match string.String.from_utf8(kw_bytes) {
+            Result.Ok(s) => Result.Ok(CMapToken.Keyword(s)),
+            Result.Err(_) => Result.Ok(CMapToken.Other),
+        };
+    }
+}
+
+fn parse_codespacerange(
+    sc: &mut CMapScanner,
+    ranges: &mut vec.Vec<CodeSpaceRange>,
+) -> Result<(), error.PdfError> {
+    loop {
+        let tok1 = sc.next_token()?;
+        let lo_bytes: vec.Vec<u8>;
+        match tok1 {
+            CMapToken.Keyword(kw) => {
+                if kw.as_str().eq("endcodespacerange") {
+                    return Result.Ok(());
+                }
+                return Result.Err(error.PdfError.InvalidSyntax);
+            }
+            CMapToken.Hex(b) => { lo_bytes = b; }
+            CMapToken.Eof => { return Result.Err(error.PdfError.UnexpectedEof); }
+            _ => { return Result.Err(error.PdfError.InvalidSyntax); }
+        }
+
+        let tok2 = sc.next_token()?;
+        let hi_bytes: vec.Vec<u8>;
+        match tok2 {
+            CMapToken.Hex(b) => { hi_bytes = b; }
+            CMapToken.Eof => { return Result.Err(error.PdfError.UnexpectedEof); }
+            _ => { return Result.Err(error.PdfError.InvalidSyntax); }
+        }
+
+        if lo_bytes.len() > 0 && lo_bytes.len() <= 4 && lo_bytes.len() == hi_bytes.len() {
+            let bl = lo_bytes.len() as% u8;
+            let mut lo_arr: [u8; 4] = [0; 4];
+            let mut hi_arr: [u8; 4] = [0; 4];
+            let mut rect_ok = true;
+            for k in 0..lo_bytes.len() {
+                lo_arr[k] = lo_bytes[k];
+                hi_arr[k] = hi_bytes[k];
+                if lo_arr[k] > hi_arr[k] {
+                    rect_ok = false;
+                }
+            }
+            let start = bytes_to_u32(lo_bytes.as_slice());
+            let end = bytes_to_u32(hi_bytes.as_slice());
+            if rect_ok && start <= end {
+                ranges.push(CodeSpaceRange.{
+                    start: start,
+                    end: end,
+                    byte_len: bl,
+                    lo_bytes: lo_arr,
+                    hi_bytes: hi_arr,
+                });
+            }
+        }
+    }
+}
+
+fn parse_bfchar(
+    sc: &mut CMapScanner,
+    entries: &mut map.HashMap<u64, string.String>,
+    entry_keys: &mut vec.Vec<u64>,
+) -> Result<(), error.PdfError> {
+    loop {
+        let tok1 = sc.next_token()?;
+        let src_bytes: vec.Vec<u8>;
+        match tok1 {
+            CMapToken.Keyword(kw) => {
+                if kw.as_str().eq("endbfchar") {
+                    return Result.Ok(());
+                }
+                return Result.Err(error.PdfError.InvalidSyntax);
+            }
+            CMapToken.Hex(b) => { src_bytes = b; }
+            CMapToken.Eof => { return Result.Err(error.PdfError.UnexpectedEof); }
+            _ => { return Result.Err(error.PdfError.InvalidSyntax); }
+        }
+
+        let tok2 = sc.next_token()?;
+        let dst_bytes: vec.Vec<u8>;
+        match tok2 {
+            CMapToken.Hex(b) => { dst_bytes = b; }
+            CMapToken.Eof => { return Result.Err(error.PdfError.UnexpectedEof); }
+            _ => { return Result.Err(error.PdfError.InvalidSyntax); }
+        }
+
+        if src_bytes.len() > 0 && src_bytes.len() <= 4 {
+            let bl = src_bytes.len() as% u8;
+            let code = bytes_to_u32(src_bytes.as_slice());
+            let key = make_key(bl, code);
+            let mapped = decode_utf16be_to_string(dst_bytes.as_slice());
+            record_tounicode_entry(entries, entry_keys, key, mapped);
+        }
+    }
+}
+
+fn decode_utf16be_into(raw: &[u8], out: &mut vec.Vec<u8>) {
+    let mut i: usize = 0;
+    while i + 1 < raw.len() {
+        let u1 = ((raw[i] as u32) << 8) | (raw[i + 1] as u32);
+        if u1 >= 0xD800 && u1 <= 0xDBFF && i + 3 < raw.len() {
+            let u2 = ((raw[i + 2] as u32) << 8) | (raw[i + 3] as u32);
+            if u2 >= 0xDC00 && u2 <= 0xDFFF {
+                let cp = 0x10000 + (((u1 - 0xD800) << 10) | (u2 - 0xDC00));
+                sfnt.push_utf8_cp(out, cp);
+                i = i + 4;
+                continue;
+            }
+        }
+        if u1 >= 0xD800 && u1 <= 0xDFFF {
+            sfnt.push_utf8_cp(out, 0xFFFD);
+        } else if u1 != 0 {
+            sfnt.push_utf8_cp(out, u1);
+        } else {
+            out.push(0);
+        }
+        i = i + 2;
+    }
+    if i < raw.len() {
+        sfnt.push_utf8_cp(out, 0xFFFD);
+    }
+}
+
+fn push_bfrange_offset_utf8(dst: &[u8], off: u32, out: &mut vec.Vec<u8>) -> bool {
+    if dst.len() == 0 {
+        return false;
+    }
+    if dst.len() == 1 {
+        let base = dst[0] as u32;
+        if off > 0x10_FFFF - base {
+            return false;
+        }
+        let cp = base + off;
+        if cp >= 0xD800 && cp <= 0xDFFF {
+            return false;
+        }
+        sfnt.push_utf8_cp(out, cp);
+        return true;
+    }
+    let last_idx = dst.len() - 2;
+    let base_last = ((dst[last_idx] as u32) << 8) | (dst[last_idx + 1] as u32);
+    if off > 0xFFFF - base_last {
+        return false;
+    }
+    let unit = base_last + off;
+    if dst.len() == 2 {
+        if unit >= 0xD800 && unit <= 0xDFFF {
+            return false;
+        }
+        if unit != 0 {
+            sfnt.push_utf8_cp(out, unit);
+        } else {
+            out.push(0);
+        }
+        return true;
+    }
+    let mut buf = vec.Vec::<u8>.from_slice(dst);
+    buf[last_idx] = (unit >> 8) as% u8;
+    buf[last_idx + 1] = (unit & 0xFF) as% u8;
+    decode_utf16be_into(buf.as_slice(), out);
+    return true;
+}
+
+fn insert_bfrange_scalar(
+    bfranges: &mut vec.Vec<BfRange>,
+    bl: u8,
+    lo: u32,
+    hi: u32,
+    dst: &[u8],
+) {
+    if lo > hi || dst.len() == 0 {
+        return;
+    }
+    bfranges.push(BfRange.{
+        byte_len: bl,
+        lo: lo,
+        hi: hi,
+        dst_bytes: vec.Vec::<u8>.from_slice(dst),
+    });
+}
+
+fn parse_bfrange(
+    sc: &mut CMapScanner,
+    entries: &mut map.HashMap<u64, string.String>,
+    entry_keys: &mut vec.Vec<u64>,
+    bfranges: &mut vec.Vec<BfRange>,
+) -> Result<(), error.PdfError> {
+    loop {
+        let tok1 = sc.next_token()?;
+        let lo_bytes: vec.Vec<u8>;
+        match tok1 {
+            CMapToken.Keyword(kw) => {
+                if kw.as_str().eq("endbfrange") {
+                    return Result.Ok(());
+                }
+                return Result.Err(error.PdfError.InvalidSyntax);
+            }
+            CMapToken.Hex(b) => { lo_bytes = b; }
+            CMapToken.Eof => { return Result.Err(error.PdfError.UnexpectedEof); }
+            _ => { return Result.Err(error.PdfError.InvalidSyntax); }
+        }
+
+        let tok2 = sc.next_token()?;
+        let hi_bytes: vec.Vec<u8>;
+        match tok2 {
+            CMapToken.Hex(b) => { hi_bytes = b; }
+            CMapToken.Eof => { return Result.Err(error.PdfError.UnexpectedEof); }
+            _ => { return Result.Err(error.PdfError.InvalidSyntax); }
+        }
+
+        let valid_bounds = lo_bytes.len() > 0 && lo_bytes.len() <= 4 && lo_bytes.len() == hi_bytes.len();
+        let bl = if valid_bounds then (lo_bytes.len() as% u8) else 0;
+        let lo = bytes_to_u32(lo_bytes.as_slice());
+        let hi = bytes_to_u32(hi_bytes.as_slice());
+
+        let tok3 = sc.next_token()?;
+        match tok3 {
+            CMapToken.Hex(dst_bytes) => {
+                if valid_bounds {
+                    insert_bfrange_scalar(bfranges, bl, lo, hi, dst_bytes.as_slice());
+                }
+            }
+            CMapToken.ArrayStart => {
+                let mut offset: u32 = 0;
+                loop {
+                    let elem = sc.next_token()?;
+                    match elem {
+                        CMapToken.ArrayEnd => { break; }
+                        CMapToken.Hex(dst_bytes) => {
+                            if valid_bounds && lo <= hi && offset <= (hi - lo) {
+                                let mapped = decode_utf16be_to_string(dst_bytes.as_slice());
+                                record_tounicode_entry(entries, entry_keys, make_key(bl, lo + offset), mapped);
+                            }
+                            offset = offset + 1;
+                        }
+                        CMapToken.Eof => { return Result.Err(error.PdfError.UnexpectedEof); }
+                        _ => { return Result.Err(error.PdfError.InvalidSyntax); }
+                    }
+                }
+            }
+            CMapToken.Eof => { return Result.Err(error.PdfError.UnexpectedEof); }
+            _ => { return Result.Err(error.PdfError.InvalidSyntax); }
+        }
+    }
+}
+
+pub fn parse_tounicode(data: &[u8]) -> Result<ToUnicodeMap, error.PdfError> {
+    let mut sc = CMapScanner.{ src: data, pos: 0 };
+    let mut ranges = vec.Vec::<CodeSpaceRange>.new();
+    let mut entries = map.HashMap::<u64, string.String>.new();
+    let mut entry_keys = vec.Vec::<u64>.new();
+    let mut bfranges = vec.Vec::<BfRange>.new();
+
+    loop {
+        let tok = sc.next_token()?;
+        match tok {
+            CMapToken.Eof => { break; }
+            CMapToken.Keyword(kw) => {
+                match kw.as_str() {
+                    "begincodespacerange" => { parse_codespacerange(&mut sc, &mut ranges)?; }
+                    "beginbfchar" => { parse_bfchar(&mut sc, &mut entries, &mut entry_keys)?; }
+                    "beginbfrange" => { parse_bfrange(&mut sc, &mut entries, &mut entry_keys, &mut bfranges)?; }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+
+    return Result.Ok(ToUnicodeMap.{
+        ranges: ranges,
+        entries: entries,
+        entry_keys: entry_keys,
+        bfranges: bfranges,
+    });
+}
+
+impl ToUnicodeMap {
+    pub fn new() -> ToUnicodeMap {
+        return ToUnicodeMap.{
+            ranges: vec.Vec::<CodeSpaceRange>.new(),
+            entries: map.HashMap::<u64, string.String>.new(),
+            entry_keys: vec.Vec::<u64>.new(),
+            bfranges: vec.Vec::<BfRange>.new(),
+        };
+    }
+
+    pub fn lookup_into(&self, byte_len: u8, code: u32, out: &mut vec.Vec<u8>) -> bool {
+        let key = make_key(byte_len, code);
+        match self.entries.get(&key) {
+            Option.Some(s) => {
+                out.extend_from_slice(s.as_bytes());
+                return true;
+            }
+            Option.None => {}
+        }
+        let mut idx = self.bfranges.len();
+        while idx > 0 {
+            idx = idx - 1;
+            let r = &self.bfranges[idx];
+            if r.byte_len == byte_len && code >= r.lo && code <= r.hi {
+                return push_bfrange_offset_utf8(r.dst_bytes.as_slice(), code - r.lo, out);
+            }
+        }
+        return false;
+    }
+
+    pub fn lookup(&self, byte_len: u8, code: u32) -> Option<string.String> {
+        let key = make_key(byte_len, code);
+        match self.entries.get(&key) {
+            Option.Some(s) => {
+                return Option.Some(string.String.from_str(s.as_str()));
+            }
+            Option.None => {}
+        }
+        let mut out = vec.Vec::<u8>.new();
+        let mut idx = self.bfranges.len();
+        while idx > 0 {
+            idx = idx - 1;
+            let r = &self.bfranges[idx];
+            if r.byte_len == byte_len && code >= r.lo && code <= r.hi {
+                if push_bfrange_offset_utf8(r.dst_bytes.as_slice(), code - r.lo, &mut out) {
+                    return match string.String.from_utf8(out) {
+                        Result.Ok(s) => Option.Some(s),
+                        Result.Err(_) => Option.None,
+                    };
+                }
+                return Option.None;
+            }
+        }
+        return Option.None;
+    }
+
+    fn match_range_len(&self, raw: &[u8], pos: usize) -> Option<u8> {
+        let rem = raw.len() - pos;
+        let mut bl_i: u8 = 4;
+        while bl_i >= 1 {
+            let need = bl_i as usize;
+            if rem >= need {
+                for r in &self.ranges {
+                    if r.byte_len == bl_i {
+                        let mut rect_match = true;
+                        for k in 0..need {
+                            let b = raw[pos + k];
+                            if b < r.lo_bytes[k] || b > r.hi_bytes[k] {
+                                rect_match = false;
+                                break;
+                            }
+                        }
+                        if rect_match {
+                            return Option.Some(bl_i);
+                        }
+                    }
+                }
+            }
+            bl_i = bl_i - 1;
+        }
+        return Option.None;
+    }
+
+    pub fn decode_bytes(&self, raw: &[u8]) -> string.String {
+        let mut out = vec.Vec::<u8>.with_capacity(raw.len());
+        let mut pos: usize = 0;
+
+        while pos < raw.len() {
+            if !self.ranges.is_empty() {
+                match self.match_range_len(raw, pos) {
+                    Option.Some(bl) => {
+                        let step = bl as usize;
+                        let code = bytes_to_u32(&raw[pos..(pos + step)]);
+                        if !self.lookup_into(bl, code, &mut out) {
+                            for k in 0..step {
+                                sfnt.push_utf8_cp(&mut out, raw[pos + k] as u32);
+                            }
+                        }
+                        pos = pos + step;
+                    }
+                    Option.None => {
+                        sfnt.push_utf8_cp(&mut out, raw[pos] as u32);
+                        pos = pos + 1;
+                    }
+                }
+            } else {
+                let mut matched = false;
+                if pos + 2 <= raw.len() {
+                    let code2 = ((raw[pos] as u32) << 8) | (raw[pos + 1] as u32);
+                    if self.lookup_into(2, code2, &mut out) {
+                        pos = pos + 2;
+                        matched = true;
+                    }
+                }
+                if !matched {
+                    if !self.lookup_into(1, raw[pos] as u32, &mut out) {
+                        sfnt.push_utf8_cp(&mut out, raw[pos] as u32);
+                    }
+                    pos = pos + 1;
+                }
+            }
+        }
+
+        return match string.String.from_utf8(out) {
+            Result.Ok(s) => s,
+            Result.Err(_) => string.String.new(),
+        };
+    }
+}
+
+fn push_hex_u16(out: &mut vec.Vec<u8>, v: u16) {
+    out.extend_from_slice(&[
+        chars.hex_upper(((v >> 12) & 0x0F) as% u8),
+        chars.hex_upper(((v >> 8) & 0x0F) as% u8),
+        chars.hex_upper(((v >> 4) & 0x0F) as% u8),
+        chars.hex_upper((v & 0x0F) as% u8),
+    ]);
+}
+
+fn push_usize_dec(out: &mut vec.Vec<u8>, v: usize) {
+    let mut buf: [u8; 20] = [0; 20];
+    let mut i: usize = 20;
+    let mut x = v;
+    loop {
+        i = i - 1;
+        buf[i] = chars.ZERO + ((x % 10) as% u8);
+        x = x / 10;
+        if x == 0 {
+            break;
+        }
+    }
+    out.extend_from_slice(&buf[i..20]);
+}
+
+pub fn build_tounicode_cmap(mappings: &[(u16, u32)]) -> vec.Vec<u8> {
+    let mut out = vec.Vec::<u8>.new();
+    out.extend_from_slice(mem.str_bytes(
+        "/CIDInit /ProcSet findresource begin\n12 dict begin\nbegincmap\n/CIDSystemInfo\n<< /Registry (Adobe)\n   /Ordering (UCS)\n   /Supplement 0\n>> def\n/CMapName /Adobe-Identity-UCS def\n/CMapType 2 def\n1 begincodespacerange\n<0000> <FFFF>\nendcodespacerange\n",
+    ));
+
+    let mut idx: usize = 0;
+    while idx < mappings.len() {
+        let rem = mappings.len() - idx;
+        let chunk = if rem > 100 then 100 else rem;
+        push_usize_dec(&mut out, chunk);
+        out.extend_from_slice(mem.str_bytes(" beginbfchar\n"));
+
+        for j in 0..chunk {
+            let (gid, raw_cp) = mappings[idx + j];
+            let cp = if (raw_cp >= 0xD800 && raw_cp <= 0xDFFF) || raw_cp > 0x10FFFF then 0xFFFD else raw_cp;
+            out.push(chars.LT);
+            push_hex_u16(&mut out, gid);
+            out.extend_from_slice(&[chars.GT, chars.SPACE, chars.LT]);
+            if cp <= 0xFFFF {
+                push_hex_u16(&mut out, cp as% u16);
+            } else {
+                let adj = cp - 0x10000;
+                let hi = (0xD800 + (adj >> 10)) as% u16;
+                let lo = (0xDC00 + (adj & 0x3FF)) as% u16;
+                push_hex_u16(&mut out, hi);
+                push_hex_u16(&mut out, lo);
+            }
+            out.push(chars.GT);
+            out.push(chars.LF);
+        }
+
+        out.extend_from_slice(mem.str_bytes("endbfchar\n"));
+        idx = idx + chunk;
+    }
+
+    out.extend_from_slice(mem.str_bytes(
+        "endcmap\nCMapName currentdict /CMap defineresource pop\nend\nend\n",
+    ));
+    return out;
+}
+
+test fn bfchar_bmp_ligature_and_surrogate_pair() {
+    let cmap = mem.str_bytes(
+        "% CMap comment\n/CIDInit /ProcSet findresource begin\n12 dict begin\nbegincmap\n1 begincodespacerange\n<0000> <FFFF>\nendcodespacerange\n3 beginbfchar\n<0001> <0041> % BMP A\n<0002> <00660069> % ligature fi\n<0003> <D83DDE00> % U+1F600 grinning face\nendbfchar\nendcmap\n",
+    );
+    let m = parse_tounicode(cmap).unwrap();
+    debug.assert(m.ranges.len() == 1, "one codespace range");
+    let raw: [u8; 6] = [0x00, 0x01, 0x00, 0x02, 0x00, 0x03];
+    let decoded = m.decode_bytes(&raw);
+    debug.assert(decoded.as_bytes().eq(mem.str_bytes("Afi😀")), "bfchar decoded BMP + fi + U+1F600");
+}
+
+test fn bfrange_sequential_and_array_form() {
+    let cmap = mem.str_bytes(
+        "1 begincodespacerange\n<0000> <FFFF>\nendcodespacerange\n2 beginbfrange\n<0010> <0012> <0041>\n<0020> <0022> [<0078> <0066006C> <D83DDE00>]\nendbfrange\n",
+    );
+    let m = parse_tounicode(cmap).unwrap();
+    let raw: [u8; 12] = [
+        0x00, 0x10, 0x00, 0x11, 0x00, 0x12,
+        0x00, 0x20, 0x00, 0x21, 0x00, 0x22,
+    ];
+    let decoded = m.decode_bytes(&raw);
+    debug.assert(decoded.as_bytes().eq(mem.str_bytes("ABCxfl😀")), "bfrange scalar + array decoded");
+}
+
+test fn one_byte_vs_two_byte_codespace_and_fallback() {
+    let cmap = mem.str_bytes(
+        "2 begincodespacerange\n<00> <7F>\n<8000> <FFFF>\nendcodespacerange\n2 beginbfchar\n<01> <0058>\n<8001> <0059>\nendbfchar\n",
+    );
+    let m = parse_tounicode(cmap).unwrap();
+    // 0x01 -> X (1-byte), 0x41 -> 'A' (unmapped 1-byte Latin-1 fallback), 0x8001 -> Y (2-byte), 0xE9 -> U+00E9 ('é' Latin-1 fallback)
+    let raw: [u8; 5] = [0x01, 0x41, 0x80, 0x01, 0xE9];
+    let decoded = m.decode_bytes(&raw);
+    debug.assert(decoded.as_bytes().eq(mem.str_bytes("XAYé")), "mixed 1-byte/2-byte codespace + Latin-1 fallback");
+
+    // Verify 1-byte code 0x01 and 2-byte code 0x0001 do not collide when stored in the same map.
+    let cmap2 = mem.str_bytes(
+        "2 begincodespacerange\n<01> <01>\n<0201> <0201>\nendcodespacerange\n2 beginbfchar\n<01> <0041>\n<0001> <0042>\nendbfchar\n",
+    );
+    let m2 = parse_tounicode(cmap2).unwrap();
+    debug.assert(m2.entries.get(&make_key(1, 1)).unwrap().as_bytes().eq(mem.str_bytes("A")), "1-byte key 1");
+    debug.assert(m2.entries.get(&make_key(2, 1)).unwrap().as_bytes().eq(mem.str_bytes("B")), "2-byte key 1");
+
+    // Empty codespace fallback: tries 2-byte then 1-byte.
+    let mut empty_cs = ToUnicodeMap.new();
+    let _ = empty_cs.entries.insert(make_key(1, 0x41), string.String.from_str("Z"));
+    let _ = empty_cs.entries.insert(make_key(2, 0x1020), string.String.from_str("Q"));
+    let raw3: [u8; 4] = [0x10, 0x20, 0x41, 0x42];
+    debug.assert(empty_cs.decode_bytes(&raw3).as_bytes().eq(mem.str_bytes("QZB")), "empty codespace 2-byte then 1-byte");
+}
+
+test fn build_tounicode_cmap_roundtrip() {
+    let mut pairs = vec.Vec::<(u16, u32)>.new();
+    for i in 0..105u16 {
+        pairs.push((i + 1, 0x0041 + ((i as u32) % 26)));
+    }
+    pairs.push((200, 0x1F600));
+
+    let cmap_bytes = build_tounicode_cmap(pairs.as_slice());
+    let parsed = parse_tounicode(cmap_bytes.as_slice()).unwrap();
+
+    // Verify chunking of 100 entries worked and both first/second chunks + surrogate pair roundtrip.
+    let raw: [u8; 8] = [0x00, 0x01, 0x00, 0x65, 0x00, 0x69, 0x00, 0xC8];
+    let decoded = parsed.decode_bytes(&raw);
+    debug.assert(decoded.as_bytes().eq(mem.str_bytes("AWA😀")), "roundtrip >100 bfchar entries + U+1F600");
+}
+
+test fn compact_bfrange_and_rectangular_codespace() {
+    let huge = mem.str_bytes(
+        "1 begincodespacerange\n<0000> <FFFF>\nendcodespacerange\n1 beginbfrange\n<0000> <FFFF> <0000>\nendbfrange\n",
+    );
+    let mh = parse_tounicode(huge).unwrap();
+    debug.assert(mh.bfranges.len() == 1 && mh.entries.len() == 0, "scalar bfrange stored compactly without 65k expansion");
+    let raw_h: [u8; 4] = [0x00, 0x41, 0x4E, 0x2D];
+    debug.assert(mh.decode_bytes(&raw_h).as_bytes().eq(mem.str_bytes("A中")), "compact bfrange decodes ASCII and CJK");
+
+    // Rectangular codespace <8140> <9FFC> must reject 0x8200 (second byte 0x00 < 0x40) and match 0x8240.
+    let rect = mem.str_bytes(
+        "1 begincodespacerange\n<8140> <9FFC>\nendcodespacerange\n1 beginbfchar\n<8240> <005A>\nendbfchar\n",
+    );
+    let mr = parse_tounicode(rect).unwrap();
+    let bad: [u8; 2] = [0x82, 0x00];
+    let good: [u8; 2] = [0x82, 0x40];
+    debug.assert(mr.match_range_len(&bad, 0).is_none(), "rectangular codespace rejects 0x8200");
+    debug.assert(mr.decode_bytes(&good).as_bytes().eq(mem.str_bytes("Z")), "rectangular codespace accepts 0x8240");
+}
