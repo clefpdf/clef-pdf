@@ -2,7 +2,7 @@
 # Builds the PDF writer as a native Stave object (`kind = "lib"`, `host = "hooks"`).
 # Usage: engine/build.sh [stave-target] [out.o]
 # Sources are staged under a neutral path (/tmp/clef-pdf-src) so no host paths or usernames leak
-# into the object's panic location strings. On Linux-x86_64 it runs directly; on other hosts (e.g. macOS)
+# into the object's panic location strings. On Linux (x86_64 or aarch64) it runs directly; on other hosts (e.g. macOS)
 # it runs inside the Lima VM.
 set -euo pipefail
 
@@ -22,7 +22,7 @@ sha256() {
 }
 
 mkdir -p "$(dirname "$OUT")"
-if [[ "$STAVE_HOST" == "Linux-x86_64" ]]; then
+if [[ "$STAVE_DIRECT" == 1 ]]; then
   trap 'rm -f "$OUT.raw"' EXIT
 else
   command -v limactl >/dev/null || { echo "error: the engine must be compiled, which needs the Stave compiler in a Lima VM (limactl)" >&2; exit 1; }
@@ -68,7 +68,7 @@ PY
 }
 
 SOURCES="$(sources_digest)"
-if [[ "$STAVE_HOST" == "Linux-x86_64" ]]; then
+if [[ "$STAVE_DIRECT" == 1 ]]; then
   stream_sources | flock /tmp/clef-pdf-src.lock bash -c '
     set -euo pipefail
     stave="$1"; std="$2"; target="$3"; stage="$4"; out="$5"

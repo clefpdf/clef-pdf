@@ -4,13 +4,13 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 . "$ROOT/scripts/engine/stave.sh"
 
-if [[ "$STAVE_HOST" != "Linux-x86_64" ]] && ! command -v limactl >/dev/null 2>&1; then
+if [[ "$STAVE_DIRECT" != 1 ]] && ! command -v limactl >/dev/null 2>&1; then
     echo "error: limactl is required to run Linux stave compiler binary" >&2
     exit 1
 fi
 
 run_stave() {
-    if [[ "$STAVE_HOST" == "Linux-x86_64" ]]; then
+    if [[ "$STAVE_DIRECT" == 1 ]]; then
         (cd /tmp && STAVE_STD_DIR="$STAVE_STD_DIR" "$STAVE" "$@")
     else
         local args=""
@@ -53,7 +53,7 @@ done
 
 echo "==> stave dup (baseline check)"
 if [[ "${STAVE_BLESS:-0}" == "1" ]]; then
-    if [[ "$STAVE_HOST" == "Linux-x86_64" ]]; then
+    if [[ "$STAVE_DIRECT" == 1 ]]; then
         DUP_TMP="$(mktemp "$ROOT/.tmp/clef_dup.XXXXXX")"
         trap 'rm -f "$DUP_TMP"' EXIT
         run_stave dup "$ROOT/cli" --target x86_64-linux --write-baseline "$DUP_TMP"
@@ -74,7 +74,7 @@ fi
 echo "==> stave run (cli)"
 run_stave run "$ROOT/cli"
 
-echo "==> stave test (x86_64-linux)"
+echo "==> stave test ($STAVE_ARCH)"
 for pkg in "${PKGS[@]}"; do
     echo "--- testing $pkg ---"
     run_stave test "$pkg"
