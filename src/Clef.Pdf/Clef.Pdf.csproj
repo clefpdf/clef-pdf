@@ -16,7 +16,7 @@
 
     <PropertyGroup>
         <PackageId>Clef.Pdf</PackageId>
-        <Version>0.1.55</Version>
+        <Version>0.1.56</Version>
         <Authors>Clef PDF contributors</Authors>
         <PackageLicenseExpression>MIT</PackageLicenseExpression>
         <Description>Writes PDF files: pages, text, shapes, pictures and fonts, fast and almost without managed memory. The writer is native code; there is no layout engine.</Description>
