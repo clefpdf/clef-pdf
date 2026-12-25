@@ -25,6 +25,7 @@ import doc.redact;
 import doc.sanitize;
 import doc.security_info;
 import doc.sig;
+import doc.table_edit;
 import doc.tagged;
 import doc.transform;
 import error;
@@ -97,6 +98,18 @@ pub const OP_CONVERT_GRAYSCALE: u32 = 40;
 pub const OP_REPLACE_TEXT_REGION: u32 = 41;
 pub const OP_DELETE_ELEMENT: u32 = 42;
 pub const OP_TRANSFORM_ELEMENT: u32 = 43;
+/// Resize a tagged PDF table's column dividers `col_x[0..=C]` and row dividers `row_y[0..=R]`.
+/// Payload (`CLOP` v2):
+/// - `0..4`: `page_idx: u32`
+/// - `4..8`: `struct_elem_idx: u32` (`0xFFFF_FFFF` to match by `src_rect`)
+/// - `8..12`: `flags: u32` (`bit 0 = TABLE_RESIZE_FLAG_AUTO_GROW_ROWS`)
+/// - `12..28`: `src_rect: [f32; 4]` (`llx, lly, urx, ury`)
+/// - `28..32`: `num_cols_plus_1: u32` (`C + 1`, `2..=513`)
+/// - `32..36`: `num_rows_plus_1: u32` (`R + 1`, `2..=4097`)
+/// - followed by `(C + 1) * 4` bytes `new_col_x: [f32]` (ascending) and `(R + 1) * 4` bytes `new_row_y: [f32]` (descending).
+pub const OP_RESIZE_TABLE: u32 = 44;
+/// Element kind for `OP_TRANSFORM_ELEMENT` targeting a tagged PDF `/Table`.
+pub const ELEMENT_KIND_TABLE: u32 = 5;
 
 pub const DL_FLAG_NO_CACHE: u32 = 1;
 /// `clef_page_build_dl` flag: emit eligible JPEG 2000 images as pending level-of-detail placeholders that
@@ -2387,7 +2400,7 @@ impl Session {
             }
             let page_idx = dl.read_u32_le(ops_bytes, p);
             let kind = dl.read_u32_le(ops_bytes, p + 4);
-            if kind != redact.DELETE_ELEMENT_KIND_IMAGE {
+            if kind != redact.DELETE_ELEMENT_KIND_IMAGE && kind != ELEMENT_KIND_TABLE {
                 self.set_error(ERR_INVALID_ARG, "invalid OP_TRANSFORM_ELEMENT kind");
                 return false;
             }
@@ -2404,12 +2417,104 @@ impl Session {
                 ury: read_f32_le(ops_bytes, p + 36) as f64,
             };
             let flags = dl.read_u32_le(ops_bytes, p + 40);
+            if kind == ELEMENT_KIND_TABLE {
+                let eff_flags = if (flags & table_edit.TABLE_RESIZE_FLAG_EXPLICIT_FLAGS) != 0
+                    then flags
+                    else (flags | table_edit.TABLE_RESIZE_FLAG_AUTO_GROW_ROWS);
+                match table_edit.resize_tagged_table_box_maybe_pw(
+                    cur.as_slice(),
+                    pw_opt,
+                    page_idx as usize,
+                    src_rect,
+                    dst_rect,
+                    eff_flags,
+                ) {
+                    Result.Ok(updated) => {
+                        *cur = updated;
+                        dirty.push(page_idx);
+                        return true;
+                    }
+                    Result.Err(e) => {
+                        self.set_pdf_error(e);
+                        return false;
+                    }
+                }
+            }
             match redact.transform_image_element_maybe_pw(
                 cur.as_slice(),
                 pw_opt,
                 page_idx as usize,
                 src_rect,
                 dst_rect,
+                flags,
+            ) {
+                Result.Ok(updated) => {
+                    *cur = updated;
+                    dirty.push(page_idx);
+                    return true;
+                }
+                Result.Err(e) => {
+                    self.set_pdf_error(e);
+                    return false;
+                }
+            }
+        } else if allow_v2 && op_code == OP_RESIZE_TABLE {
+            if payload_len < 36 {
+                self.set_error(ERR_INVALID_ARG, "truncated OP_RESIZE_TABLE payload");
+                return false;
+            }
+            let page_idx = dl.read_u32_le(ops_bytes, p);
+            let raw_elem_idx = dl.read_u32_le(ops_bytes, p + 4);
+            let flags = dl.read_u32_le(ops_bytes, p + 8);
+            let src_rect = ops.Rect.{
+                llx: read_f32_le(ops_bytes, p + 12) as f64,
+                lly: read_f32_le(ops_bytes, p + 16) as f64,
+                urx: read_f32_le(ops_bytes, p + 20) as f64,
+                ury: read_f32_le(ops_bytes, p + 24) as f64,
+            };
+            let nc1 = dl.read_u32_le(ops_bytes, p + 28);
+            let nr1 = dl.read_u32_le(ops_bytes, p + 32);
+            if nc1 < 2 || nr1 < 2 || nc1 > 513 || nr1 > 4097 {
+                self.set_error(ERR_INVALID_ARG, "invalid OP_RESIZE_TABLE grid dims");
+                return false;
+            }
+            let need_len = 36 + (nc1 as usize) * 4 + (nr1 as usize) * 4;
+            if payload_len < need_len {
+                self.set_error(ERR_INVALID_ARG, "truncated OP_RESIZE_TABLE grid coordinates");
+                return false;
+            }
+            let mut new_col_x = vec.Vec::<f64>.with_capacity(nc1 as usize);
+            let mut off = p + 36;
+            for i in 0..(nc1 as usize) {
+                let x = read_f32_le(ops_bytes, off) as f64;
+                off = off + 4;
+                if !x.is_finite() || (i > 0 && x <= new_col_x[i - 1]) {
+                    self.set_error(ERR_INVALID_ARG, "invalid OP_RESIZE_TABLE col_x");
+                    return false;
+                }
+                new_col_x.push(x);
+            }
+            let mut new_row_y = vec.Vec::<f64>.with_capacity(nr1 as usize);
+            for i in 0..(nr1 as usize) {
+                let y = read_f32_le(ops_bytes, off) as f64;
+                off = off + 4;
+                if !y.is_finite() || (i > 0 && y >= new_row_y[i - 1]) {
+                    self.set_error(ERR_INVALID_ARG, "invalid OP_RESIZE_TABLE row_y");
+                    return false;
+                }
+                new_row_y.push(y);
+            }
+            let elem_opt: Option<u32> = if raw_elem_idx == 0xFFFF_FFFF
+                then Option.None
+                else Option.Some(raw_elem_idx);
+            match table_edit.resize_tagged_table_grid_maybe_pw(
+                cur.as_slice(),
+                pw_opt,
+                page_idx as usize,
+                elem_opt,
+                src_rect,
+                new_col_x.as_slice(),
+                new_row_y.as_slice(),
                 flags,
             ) {
                 Result.Ok(updated) => {
@@ -3067,6 +3172,31 @@ impl Session {
         }
         match tagged.write_struct_tree_clst_from_doc(&mut slot.cached_docs[0]) {
             Result.Ok(bytes) => { return Option.Some(bytes); }
+            Result.Err(e) => {
+                self.set_pdf_error(e);
+                return Option.None;
+            }
+        }
+    }
+
+    /// Inspect tagged PDF tables on `page_idx`, returning `CLTB` v1 binary bytes.
+    pub fn page_tables_bin(&mut self, doc_id: u32, page_idx: u32) -> Option<vec.Vec<u8>> {
+        self.clear_error();
+        let Option.Some(slot) = self.docs.get_mut(&doc_id) else {
+            self.set_error(ERR_INVALID_HANDLE, "invalid doc_id");
+            return Option.None;
+        };
+        match ensure_slot_doc(slot) {
+            Result.Ok(()) => {}
+            Result.Err(e) => {
+                self.set_pdf_error(e);
+                return Option.None;
+            }
+        }
+        match table_edit.inspect_page_tables_from_doc(&mut slot.cached_docs[0], page_idx as usize) {
+            Result.Ok(tables) => {
+                return Option.Some(table_edit.encode_page_tables_cltb(tables.as_slice()));
+            }
             Result.Err(e) => {
                 self.set_pdf_error(e);
                 return Option.None;
@@ -9918,4 +10048,212 @@ test fn session_abi_chunked_grayscale() {
     debug.assert(sess.doc_grayscale_begin(doc_id, -1, 0) == 3, "begin before close");
     sess.doc_close(doc_id);
     debug.assert(sess.gray_jobs.is_empty(), "close aborted job");
+}
+
+fn test_build_abi_tagged_table_pdf() -> vec.Vec<u8> {
+    let mut store = types.CosStore.new();
+    let mut objs = vec.Vec::<writer.IndirectObj>.new();
+    let cat_ref = types.ObjRef.{ num: 1, gen: 0 };
+    let pages_ref = types.ObjRef.{ num: 2, gen: 0 };
+    let page0_ref = types.ObjRef.{ num: 3, gen: 0 };
+    let cs_ref = types.ObjRef.{ num: 4, gen: 0 };
+    let f1_ref = types.ObjRef.{ num: 5, gen: 0 };
+    let sr_ref = types.ObjRef.{ num: 6, gen: 0 };
+    let tbl_ref = types.ObjRef.{ num: 7, gen: 0 };
+    let mut next_num: u32 = 8;
+
+    let mut f1 = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut f1, "Type", store.add_name("Font"));
+    types.entries_set(&mut f1, "Subtype", store.add_name("Type1"));
+    types.entries_set(&mut f1, "BaseFont", store.add_name("Helvetica"));
+    types.entries_set(&mut f1, "Encoding", store.add_name("WinAnsiEncoding"));
+    objs.push(writer.IndirectObj.{ obj_ref: f1_ref, id: store.add_dict(f1) });
+
+    let mut fonts = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut fonts, "F1", store.add_ref(f1_ref));
+    let mut res = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut res, "Font", store.add_dict(fonts));
+
+    let cs_bytes = mem.str_bytes(
+        "0.5 w 0 0 0 RG 50 700 m 350 700 l S 50 676 m 350 676 l S 50 652 m 350 652 l S 50 700 m 50 652 l S 200 700 m 200 652 l S 350 700 m 350 652 l S /TH <</MCID 0>> BDC BT /F1 10 Tf 1 0 0 1 56 684 Tm (Quarterly Revenue Report) Tj ET EMC /TH <</MCID 1>> BDC BT /F1 10 Tf 1 0 0 1 206 684 Tm (Total) Tj ET EMC /TD <</MCID 2>> BDC BT /F1 10 Tf 1 0 0 1 56 660 Tm (West) Tj ET EMC /TD <</MCID 3>> BDC BT /F1 10 Tf 1 0 0 1 206 660 Tm ($500) Tj ET EMC",
+    );
+    objs.push(writer.IndirectObj.{ obj_ref: cs_ref, id: store.add_stream(vec.Vec::<types.DictEntry>.new(), vec.Vec.from_slice(cs_bytes)) });
+
+    let mb = vec.Vec.from_slice(&[store.add_int(0), store.add_int(0), store.add_int(612), store.add_int(792)]);
+    let mut page0 = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut page0, "Type", store.add_name("Page"));
+    types.entries_set(&mut page0, "Parent", store.add_ref(pages_ref));
+    types.entries_set(&mut page0, "MediaBox", store.add_array(mb));
+    types.entries_set(&mut page0, "Resources", store.add_dict(res));
+    types.entries_set(&mut page0, "Contents", store.add_ref(cs_ref));
+    objs.push(writer.IndirectObj.{ obj_ref: page0_ref, id: store.add_dict(page0) });
+
+    let mut pages = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut pages, "Type", store.add_name("Pages"));
+    let p0_ref_id = store.add_ref(page0_ref);
+    types.entries_set(&mut pages, "Kids", store.add_array(vec.Vec.from_slice(&[p0_ref_id])));
+    types.entries_set(&mut pages, "Count", store.add_int(1));
+    objs.push(writer.IndirectObj.{ obj_ref: pages_ref, id: store.add_dict(pages) });
+
+    let mut tr_refs = vec.Vec::<idx.Id<types.ObjSlot>>.new();
+    let mut mcid: i64 = 0;
+    for r in 0..2usize {
+        let mut c_refs = vec.Vec::<idx.Id<types.ObjSlot>>.new();
+        for _ in 0..2usize {
+            let cr = types.ObjRef.{ num: next_num, gen: 0 };
+            next_num = next_num + 1;
+            let mut cd = vec.Vec::<types.DictEntry>.new();
+            types.entries_set(&mut cd, "S", store.add_name(if r == 0 then "TH" else "TD"));
+            types.entries_set(&mut cd, "K", store.add_int(mcid));
+            mcid = mcid + 1;
+            objs.push(writer.IndirectObj.{ obj_ref: cr, id: store.add_dict(cd) });
+            c_refs.push(store.add_ref(cr));
+        }
+        let trr = types.ObjRef.{ num: next_num, gen: 0 };
+        next_num = next_num + 1;
+        let mut trd = vec.Vec::<types.DictEntry>.new();
+        types.entries_set(&mut trd, "S", store.add_name("TR"));
+        types.entries_set(&mut trd, "K", store.add_array(c_refs));
+        objs.push(writer.IndirectObj.{ obj_ref: trr, id: store.add_dict(trd) });
+        tr_refs.push(store.add_ref(trr));
+    }
+
+    let mut tbl = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut tbl, "S", store.add_name("Table"));
+    types.entries_set(&mut tbl, "Pg", store.add_ref(page0_ref));
+    types.entries_set(&mut tbl, "K", store.add_array(tr_refs));
+    objs.push(writer.IndirectObj.{ obj_ref: tbl_ref, id: store.add_dict(tbl) });
+
+    let mut sr = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut sr, "Type", store.add_name("StructTreeRoot"));
+    types.entries_set(&mut sr, "K", store.add_ref(tbl_ref));
+    objs.push(writer.IndirectObj.{ obj_ref: sr_ref, id: store.add_dict(sr) });
+
+    let mut mi = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut mi, "Marked", store.add_bool(true));
+    let mut cat = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut cat, "Type", store.add_name("Catalog"));
+    types.entries_set(&mut cat, "Pages", store.add_ref(pages_ref));
+    types.entries_set(&mut cat, "MarkInfo", store.add_dict(mi));
+    types.entries_set(&mut cat, "StructTreeRoot", store.add_ref(sr_ref));
+    objs.push(writer.IndirectObj.{ obj_ref: cat_ref, id: store.add_dict(cat) });
+
+    return writer.write_pdf(&store, objs.as_slice(), cat_ref, Option.None);
+}
+
+fn test_resize_table_payload(
+    page_idx: u32,
+    elem_idx: u32,
+    flags: u32,
+    src: [f32; 4],
+    cols: &[f32],
+    rows: &[f32],
+) -> vec.Vec<u8> {
+    let mut p = vec.Vec::<u8>.new();
+    dl.push_u32_le(&mut p, page_idx);
+    dl.push_u32_le(&mut p, elem_idx);
+    dl.push_u32_le(&mut p, flags);
+    for k in 0..4usize {
+        dl.push_f32_le(&mut p, src[k]);
+    }
+    dl.push_u32_le(&mut p, cols.len() as% u32);
+    dl.push_u32_le(&mut p, rows.len() as% u32);
+    for x in cols {
+        dl.push_f32_le(&mut p, *x);
+    }
+    for y in rows {
+        dl.push_f32_le(&mut p, *y);
+    }
+    return p;
+}
+
+test fn session_abi_page_tables_and_consecutive_resizes_with_undo_redo() {
+    let pdf = test_build_abi_tagged_table_pdf();
+    let mut sess = Session.new();
+    let doc_id = sess.doc_open(pdf.as_slice());
+    debug.assert(doc_id > 0, "open tagged table pdf");
+
+    // Reject truncated / malformed OP_RESIZE_TABLE payloads
+    let trunc = test_single_op_clop(OP_RESIZE_TABLE, &[0u8; 20]);
+    debug.assert(
+        sess.doc_apply_ops_bin(doc_id, trunc.as_slice()).is_none() && sess.last_error_code() == ERR_INVALID_ARG,
+        "truncated OP_RESIZE_TABLE rejected",
+    );
+    let bad_order_cols: [f32; 3] = [200.0, 100.0, 300.0];
+    let bad_order_rows: [f32; 3] = [700.0, 676.0, 652.0];
+    let bad_order_p = test_resize_table_payload(0, 0, 1, [50.0, 652.0, 350.0, 700.0], &bad_order_cols, &bad_order_rows);
+    let bad_order = test_single_op_clop(OP_RESIZE_TABLE, bad_order_p.as_slice());
+    debug.assert(
+        sess.doc_apply_ops_bin(doc_id, bad_order.as_slice()).is_none() && sess.last_error_code() == ERR_INVALID_ARG,
+        "non-ascending col_x rejected",
+    );
+
+    // 1. Inspect CLTB v1
+    let cltb0 = sess.page_tables_bin(doc_id, 0).unwrap();
+    debug.assert(dl.read_u32_le(cltb0.as_slice(), 0) == table_edit.CLTB_MAGIC, "CLTB magic");
+    debug.assert(dl.read_u32_le(cltb0.as_slice(), 4) == 1, "CLTB version 1");
+    debug.assert(dl.read_u32_le(cltb0.as_slice(), 8) == 1, "1 table detected");
+    let elem_idx = dl.read_u32_le(cltb0.as_slice(), 12);
+    let nr = dl.read_u32_le(cltb0.as_slice(), 16);
+    let nc = dl.read_u32_le(cltb0.as_slice(), 20);
+    debug.assert(nr == 2 && nc == 2 && dl.read_u32_le(cltb0.as_slice(), 24) == 4, "2x2 with 4 cells");
+
+    // 2. First resize via OP_RESIZE_TABLE (44) narrowing col 0
+    let p1_cols: [f32; 3] = [50.0, 125.0, 275.0];
+    let p1_rows: [f32; 3] = [700.0, 676.0, 652.0];
+    let p1 = test_resize_table_payload(
+        0,
+        elem_idx,
+        table_edit.TABLE_RESIZE_FLAG_AUTO_GROW_ROWS,
+        [50.0, 652.0, 350.0, 700.0],
+        &p1_cols,
+        &p1_rows,
+    );
+    let rep1 = sess.doc_apply_ops_bin(doc_id, test_single_op_clop(OP_RESIZE_TABLE, p1.as_slice()).as_slice()).unwrap();
+    debug.assert(dl.read_u32_le(rep1.as_slice(), 12) == 1 && dl.read_u32_le(rep1.as_slice(), 16) == 0, "OP_RESIZE_TABLE marks page 0 dirty");
+
+    let clst1 = sess.doc_struct_tree_bin(doc_id).unwrap();
+    debug.assert(dl.read_u32_le(clst1.as_slice(), 12) >= 7, "struct tree survived OP_RESIZE_TABLE");
+    let cltb1 = sess.page_tables_bin(doc_id, 0).unwrap();
+    debug.assert(dl.read_u32_le(cltb1.as_slice(), 8) == 1, "table still discoverable after edit 1");
+    let orig_urx1 = read_f32_le(cltb1.as_slice(), 36);
+    debug.assert((orig_urx1 - 275.0).abs() < 2.0, "col_x[2] updated to 275");
+
+    // 3. Second consecutive resize via OP_TRANSFORM_ELEMENT (43, kind = ELEMENT_KIND_TABLE = 5)
+    let box_p = test_transform_element_payload(0, ELEMENT_KIND_TABLE, [50.0, 600.0, 275.0, 700.0], [60.0, 560.0, 420.0, 700.0]);
+    let rep2 = sess.doc_apply_ops_bin(doc_id, test_single_op_clop(OP_TRANSFORM_ELEMENT, box_p.as_slice()).as_slice()).unwrap();
+    debug.assert(dl.read_u32_le(rep2.as_slice(), 12) == 1, "OP_TRANSFORM_ELEMENT table marks page 0 dirty");
+
+    let cltb2 = sess.page_tables_bin(doc_id, 0).unwrap();
+    debug.assert(dl.read_u32_le(cltb2.as_slice(), 8) == 1, "table still discoverable after edit 2");
+    debug.assert((read_f32_le(cltb2.as_slice(), 28) - 60.0).abs() < 2.0, "box resize moved llx to 60");
+    debug.assert((read_f32_le(cltb2.as_slice(), 36) - 420.0).abs() < 2.0, "box resize stretched urx to 420");
+
+    // 4. Undo & Redo
+    let _ = sess.doc_undo(doc_id).unwrap();
+    let cltb_u = sess.page_tables_bin(doc_id, 0).unwrap();
+    debug.assert((read_f32_le(cltb_u.as_slice(), 36) - 275.0).abs() < 2.0, "undo restores edit 1");
+    let _ = sess.doc_redo(doc_id).unwrap();
+    let cltb_r = sess.page_tables_bin(doc_id, 0).unwrap();
+    debug.assert((read_f32_le(cltb_r.as_slice(), 36) - 420.0).abs() < 2.0, "redo restores edit 2");
+
+    sess.doc_close(doc_id);
+
+    // 5. Encrypted tagged PDF via Session
+    debug.assert(sess.seed_entropy(&[0x5Au8; 32]), "seed_entropy for reencrypting saved PDF");
+    let pw = mem.str_bytes("sess-tbl-pw");
+    let enc = encrypt.encrypt_pdf(pdf.as_slice(), pw, mem.str_bytes("owner"), -4, true).unwrap();
+    let eid = sess.doc_open_with_password(enc.as_slice(), pw);
+    debug.assert(eid > 0, "open encrypted tagged table");
+    let ecltb = sess.page_tables_bin(eid, 0).unwrap();
+    debug.assert(dl.read_u32_le(ecltb.as_slice(), 8) == 1, "encrypted page_tables_bin finds table");
+    let ep = test_transform_element_payload(0, ELEMENT_KIND_TABLE, [50.0, 652.0, 350.0, 700.0], [50.0, 620.0, 400.0, 700.0]);
+    let _ = sess.doc_apply_ops_bin(eid, test_single_op_clop(OP_TRANSFORM_ELEMENT, ep.as_slice()).as_slice()).unwrap();
+    let saved = sess.doc_save(eid).unwrap();
+    sess.doc_close(eid);
+    let eid2 = sess.doc_open_with_password(saved.as_slice(), pw);
+    debug.assert(eid2 > 0, "reopen encrypted saved table PDF");
+    let ecltb2 = sess.page_tables_bin(eid2, 0).unwrap();
+    debug.assert(dl.read_u32_le(ecltb2.as_slice(), 8) == 1, "reopened encrypted PDF keeps table");
+    sess.doc_close(eid2);
 }
