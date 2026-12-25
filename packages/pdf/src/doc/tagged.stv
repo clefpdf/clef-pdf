@@ -18,6 +18,14 @@ import std.mem;
 import std.string;
 import std.vec;
 
+pub struct TableElemAttr {
+    pub col_span: u32,
+    pub row_span: u32,
+    pub bbox: Option<ops.Rect>,
+    pub eff_page_index: Option<usize>,
+    pub mcid_pages: vec.Vec<(Option<usize>, u32)>,
+}
+
 pub struct StructElem {
     pub role: string.String,
     pub raw_role: string.String,
@@ -223,28 +231,267 @@ fn read_role_map(
     return Result.Ok(role_map);
 }
 
+fn read_class_map(
+    d: &mut doc.PdfDocument,
+    str_root_id: idx.Id<types.ObjSlot>,
+) -> Result<map.HashMap<string.String, idx.Id<types.ObjSlot>>, error.PdfError> {
+    let mut cmap = map.HashMap::<string.String, idx.Id<types.ObjSlot>>.new();
+    let Option.Some(cm_raw) = d.store.dict_get(str_root_id, "ClassMap") else {
+        return Result.Ok(cmap);
+    };
+    let cm_id = d.resolve_obj_id(cm_raw)?;
+    match d.store.get(cm_id) {
+        types.CosObj.Dict(entries) => {
+            for e in entries {
+                let _ = cmap.insert(string.String.from_str(e.key.as_str()), e.val);
+            }
+        }
+        _ => {}
+    }
+    return Result.Ok(cmap);
+}
+
+fn parse_attr_bbox_array(
+    d: &mut doc.PdfDocument,
+    raw_id: idx.Id<types.ObjSlot>,
+) -> Result<Option<ops.Rect>, error.PdfError> {
+    let resolved = d.resolve_obj_id(raw_id)?;
+    let mut item_ids = vec.Vec::<idx.Id<types.ObjSlot>>.new();
+    match d.store.get(resolved) {
+        types.CosObj.Array(arr) => {
+            if arr.len() < 4 {
+                return Result.Ok(Option.None);
+            }
+            for i in 0..4usize {
+                item_ids.push(arr[i]);
+            }
+        }
+        _ => {
+            return Result.Ok(Option.None);
+        }
+    }
+    let mut vals: [f64; 4] = [0.0; 4];
+    for i in 0..4usize {
+        let vid = d.resolve_obj_id(item_ids[i])?;
+        let Option.Some(v) = d.store.obj_as_f64(vid) else {
+            return Result.Ok(Option.None);
+        };
+        if !v.is_finite() {
+            return Result.Ok(Option.None);
+        }
+        vals[i] = v;
+    }
+    return Result.Ok(Option.Some(ops.Rect.{
+        llx: vals[0].min(vals[2]),
+        lly: vals[1].min(vals[3]),
+        urx: vals[0].max(vals[2]),
+        ury: vals[1].max(vals[3]),
+    }));
+}
+
+rec fn apply_table_attr_obj(
+    d: &mut doc.PdfDocument,
+    raw_id: idx.Id<types.ObjSlot>,
+    col_span: &mut u32,
+    row_span: &mut u32,
+    bbox: &mut Option<ops.Rect>,
+    depth: u32,
+) -> Result<(), error.PdfError> {
+    if depth > 16 {
+        return Result.Ok(());
+    }
+    let resolved = d.resolve_obj_id(raw_id)?;
+    let mut is_arr = false;
+    let mut arr_items = vec.Vec::<idx.Id<types.ObjSlot>>.new();
+    let mut owner_raw: Option<idx.Id<types.ObjSlot>> = Option.None;
+    let mut cs_raw: Option<idx.Id<types.ObjSlot>> = Option.None;
+    let mut rs_raw: Option<idx.Id<types.ObjSlot>> = Option.None;
+    let mut bb_raw: Option<idx.Id<types.ObjSlot>> = Option.None;
+    let mut is_dict = false;
+
+    match d.store.get(resolved) {
+        types.CosObj.Array(arr) => {
+            is_arr = true;
+            arr_items.extend_from_slice(arr.as_slice());
+        }
+        types.CosObj.Dict(es) => {
+            is_dict = true;
+            for e in es {
+                let k = e.key.as_str();
+                if k.eq("O") {
+                    owner_raw = Option.Some(e.val);
+                } else if k.eq("ColSpan") {
+                    cs_raw = Option.Some(e.val);
+                } else if k.eq("RowSpan") {
+                    rs_raw = Option.Some(e.val);
+                } else if k.eq("BBox") {
+                    bb_raw = Option.Some(e.val);
+                }
+            }
+        }
+        _ => {}
+    }
+
+    if is_arr {
+        for item in &arr_items {
+            apply_table_attr_obj(d, *item, col_span, row_span, bbox, depth + 1)?;
+        }
+        return Result.Ok(());
+    }
+    if !is_dict {
+        return Result.Ok(());
+    }
+
+    match owner_raw {
+        Option.Some(o_raw) => {
+            let o_id = d.resolve_obj_id(o_raw)?;
+            match d.store.get(o_id) {
+                types.CosObj.Name(onm) => {
+                    if onm.as_str().eq("UserProperties") {
+                        return Result.Ok(());
+                    }
+                }
+                _ => {}
+            }
+        }
+        Option.None => {}
+    }
+
+    match cs_raw {
+        Option.Some(v_raw) => {
+            let v_id = d.resolve_obj_id(v_raw)?;
+            match d.store.get(v_id) {
+                types.CosObj.Int(n) => {
+                    if *n >= 1 {
+                        *col_span = ((*n).min(64)) as% u32;
+                    }
+                }
+                _ => {}
+            }
+        }
+        Option.None => {}
+    }
+    match rs_raw {
+        Option.Some(v_raw) => {
+            let v_id = d.resolve_obj_id(v_raw)?;
+            match d.store.get(v_id) {
+                types.CosObj.Int(n) => {
+                    if *n >= 1 {
+                        *row_span = ((*n).min(256)) as% u32;
+                    }
+                }
+                _ => {}
+            }
+        }
+        Option.None => {}
+    }
+    match bb_raw {
+        Option.Some(b_raw) => {
+            match parse_attr_bbox_array(d, b_raw)? {
+                Option.Some(r) => { *bbox = Option.Some(r); }
+                Option.None => {}
+            }
+        }
+        Option.None => {}
+    }
+    return Result.Ok(());
+}
+
+fn read_elem_table_attrs(
+    d: &mut doc.PdfDocument,
+    class_map: &map.HashMap<string.String, idx.Id<types.ObjSlot>>,
+    c_raw_opt: Option<idx.Id<types.ObjSlot>>,
+    a_raw_opt: Option<idx.Id<types.ObjSlot>>,
+) -> Result<(u32, u32, Option<ops.Rect>), error.PdfError> {
+    let mut col_span: u32 = 1;
+    let mut row_span: u32 = 1;
+    let mut bbox: Option<ops.Rect> = Option.None;
+
+    match c_raw_opt {
+        Option.Some(c_raw) => {
+            let c_id = d.resolve_obj_id(c_raw)?;
+            let mut class_names = vec.Vec::<string.String>.new();
+            let mut arr_ids = vec.Vec::<idx.Id<types.ObjSlot>>.new();
+            match d.store.get(c_id) {
+                types.CosObj.Name(nm) => {
+                    class_names.push(string.String.from_str(nm.as_str()));
+                }
+                types.CosObj.Array(arr) => {
+                    arr_ids.extend_from_slice(arr.as_slice());
+                }
+                _ => {}
+            }
+            for item_id in &arr_ids {
+                let resolved_item = d.resolve_obj_id(*item_id)?;
+                match d.store.get(resolved_item) {
+                    types.CosObj.Name(nm) => {
+                        class_names.push(string.String.from_str(nm.as_str()));
+                    }
+                    _ => {}
+                }
+            }
+            for cn in &class_names {
+                match class_map.get(cn) {
+                    Option.Some(attr_id) => {
+                        apply_table_attr_obj(d, *attr_id, &mut col_span, &mut row_span, &mut bbox, 0)?;
+                    }
+                    Option.None => {}
+                }
+            }
+        }
+        Option.None => {}
+    }
+
+    match a_raw_opt {
+        Option.Some(a_raw) => {
+            apply_table_attr_obj(d, a_raw, &mut col_span, &mut row_span, &mut bbox, 0)?;
+        }
+        Option.None => {}
+    }
+
+    return Result.Ok((col_span, row_span, bbox));
+}
+
 fn parse_k_entry(
     d: &mut doc.PdfDocument,
     item_id: idx.Id<types.ObjSlot>,
     parent_idx: Option<usize>,
     page_map: &map.HashMap<u32, usize>,
     role_map: &map.HashMap<string.String, string.String>,
+    class_map: &map.HashMap<string.String, idx.Id<types.ObjSlot>>,
     visited: &mut vec.Vec<u32>,
     tree: &mut StructTree,
+    attrs: &mut vec.Vec<TableElemAttr>,
     depth: u32,
 ) -> Result<(), error.PdfError> {
     let mut budget: u32 = 200_000;
-    return parse_k_entry_inner(d, item_id, parent_idx, page_map, role_map, visited, tree, &mut budget, depth);
+    return parse_k_entry_inner(
+        d,
+        item_id,
+        parent_idx,
+        Option.None,
+        page_map,
+        role_map,
+        class_map,
+        visited,
+        tree,
+        attrs,
+        &mut budget,
+        depth,
+    );
 }
 
 rec fn parse_k_entry_inner(
     d: &mut doc.PdfDocument,
     item_id: idx.Id<types.ObjSlot>,
     parent_idx: Option<usize>,
+    parent_eff_page: Option<usize>,
     page_map: &map.HashMap<u32, usize>,
     role_map: &map.HashMap<string.String, string.String>,
+    class_map: &map.HashMap<string.String, idx.Id<types.ObjSlot>>,
     visited: &mut vec.Vec<u32>,
     tree: &mut StructTree,
+    attrs: &mut vec.Vec<TableElemAttr>,
     budget: &mut u32,
     depth: u32,
 ) -> Result<(), error.PdfError> {
@@ -282,6 +529,8 @@ rec fn parse_k_entry_inner(
     let mut actual_raw_opt: Option<idx.Id<types.ObjSlot>> = Option.None;
     let mut lang_raw_opt: Option<idx.Id<types.ObjSlot>> = Option.None;
     let mut k_raw_opt: Option<idx.Id<types.ObjSlot>> = Option.None;
+    let mut a_raw_opt: Option<idx.Id<types.ObjSlot>> = Option.None;
+    let mut c_raw_opt: Option<idx.Id<types.ObjSlot>> = Option.None;
 
     match d.store.get(resolved_id) {
         types.CosObj.Int(n) => {
@@ -307,6 +556,10 @@ rec fn parse_k_entry_inner(
                         k_raw_opt = Option.Some(e.val);
                     } else if b0 == 0x54 {
                         t_raw_opt = Option.Some(e.val);
+                    } else if b0 == 0x41 {
+                        a_raw_opt = Option.Some(e.val);
+                    } else if b0 == 0x43 {
+                        c_raw_opt = Option.Some(e.val);
                     }
                 } else if kl == 2 && kb[0] == 0x50 && kb[1] == 0x67 {
                     pg_raw = Option.Some(e.val);
@@ -332,7 +585,9 @@ rec fn parse_k_entry_inner(
         match parent_idx {
             Option.Some(pidx) => {
                 if int_val >= 0 && int_val <= 0xFFFF_FFFF {
-                    tree.elems[pidx].mcids.push(int_val as% u32);
+                    let m = int_val as% u32;
+                    tree.elems[pidx].mcids.push(m);
+                    attrs[pidx].mcid_pages.push((parent_eff_page, m));
                 }
             }
             Option.None => {}
@@ -346,7 +601,20 @@ rec fn parse_k_entry_inner(
 
     if is_arr {
         for item in &arr_items {
-            parse_k_entry_inner(d, *item, parent_idx, page_map, role_map, visited, tree, budget, depth + 1)?;
+            parse_k_entry_inner(
+                d,
+                *item,
+                parent_idx,
+                parent_eff_page,
+                page_map,
+                role_map,
+                class_map,
+                visited,
+                tree,
+                attrs,
+                budget,
+                depth + 1,
+            )?;
         }
         match obj_num {
             Option.Some(_) => { let _ = visited.pop(); }
@@ -375,13 +643,23 @@ rec fn parse_k_entry_inner(
         if is_mcr {
             match parent_idx {
                 Option.Some(pidx) => {
+                    let mcr_pg: Option<usize> = match pg_raw {
+                        Option.Some(pr_id) => match d.store.get(pr_id) {
+                            types.CosObj.Ref(pg_ref) => lookup_page_index(page_map, pg_ref.num),
+                            _ => Option.None,
+                        },
+                        Option.None => Option.None,
+                    };
+                    let eff_mcr_pg = if mcr_pg.is_some() then mcr_pg else parent_eff_page;
                     match mcid_raw {
                         Option.Some(m_id) => {
                             let mv_id = d.resolve_obj_id(m_id)?;
                             match d.store.get(mv_id) {
                                 types.CosObj.Int(m) => {
                                     if *m >= 0 && *m <= 0xFFFF_FFFF {
-                                        tree.elems[pidx].mcids.push((*m) as% u32);
+                                        let mu = (*m) as% u32;
+                                        tree.elems[pidx].mcids.push(mu);
+                                        attrs[pidx].mcid_pages.push((eff_mcr_pg, mu));
                                     }
                                 }
                                 _ => {}
@@ -389,18 +667,8 @@ rec fn parse_k_entry_inner(
                         }
                         Option.None => {}
                     }
-                    if tree.elems[pidx].page_index.is_none() {
-                        match pg_raw {
-                            Option.Some(pr_id) => {
-                                match d.store.get(pr_id) {
-                                    types.CosObj.Ref(pg_ref) => {
-                                        tree.elems[pidx].page_index = lookup_page_index(page_map, pg_ref.num);
-                                    }
-                                    _ => {}
-                                }
-                            }
-                            Option.None => {}
-                        }
+                    if tree.elems[pidx].page_index.is_none() && mcr_pg.is_some() {
+                        tree.elems[pidx].page_index = mcr_pg;
                     }
                 }
                 Option.None => {}
@@ -457,6 +725,8 @@ rec fn parse_k_entry_inner(
                 },
                 Option.None => Option.None,
             };
+            let eff_pg = if page_index.is_some() then page_index else parent_eff_page;
+            let (col_span, row_span, bbox) = read_elem_table_attrs(d, class_map, c_raw_opt, a_raw_opt)?;
 
             let elem_idx = tree.elems.len();
             tree.elems.push(StructElem.{
@@ -471,6 +741,13 @@ rec fn parse_k_entry_inner(
                 parent: parent_idx,
                 children: vec.Vec::<usize>.new(),
             });
+            attrs.push(TableElemAttr.{
+                col_span: col_span,
+                row_span: row_span,
+                bbox: bbox,
+                eff_page_index: eff_pg,
+                mcid_pages: vec.Vec::<(Option<usize>, u32)>.new(),
+            });
             match parent_idx {
                 Option.Some(pidx) => { tree.elems[pidx].children.push(elem_idx); }
                 Option.None => { tree.roots.push(elem_idx); }
@@ -478,7 +755,20 @@ rec fn parse_k_entry_inner(
 
             match k_raw_opt {
                 Option.Some(k_id) => {
-                    parse_k_entry_inner(d, k_id, Option.Some(elem_idx), page_map, role_map, visited, tree, budget, depth + 1)?;
+                    parse_k_entry_inner(
+                        d,
+                        k_id,
+                        Option.Some(elem_idx),
+                        eff_pg,
+                        page_map,
+                        role_map,
+                        class_map,
+                        visited,
+                        tree,
+                        attrs,
+                        budget,
+                        depth + 1,
+                    )?;
                 }
                 Option.None => {}
             }
@@ -492,9 +782,9 @@ rec fn parse_k_entry_inner(
     return Result.Ok(());
 }
 
-pub fn read_struct_tree_from_doc(
+pub fn read_struct_tree_with_table_attrs_from_doc(
     d: &mut doc.PdfDocument,
-) -> Result<StructTree, error.PdfError> {
+) -> Result<(StructTree, vec.Vec<TableElemAttr>), error.PdfError> {
     let mut tree = StructTree.{
         is_marked: false,
         has_struct_tree: false,
@@ -502,9 +792,10 @@ pub fn read_struct_tree_from_doc(
         elems: vec.Vec::<StructElem>.new(),
         roots: vec.Vec::<usize>.new(),
     };
+    let mut attrs = vec.Vec::<TableElemAttr>.new();
 
     let Option.Some(root_ref) = d.trailer_ref("Root") else {
-        return Result.Ok(tree);
+        return Result.Ok((tree, attrs));
     };
     let cat_id = d.get_object(root_ref.num)?;
 
@@ -522,7 +813,7 @@ pub fn read_struct_tree_from_doc(
     tree.lang = read_text_entry(d, cat_id, "Lang")?;
 
     let Option.Some(str_root_raw) = d.store.dict_get(cat_id, "StructTreeRoot") else {
-        return Result.Ok(tree);
+        return Result.Ok((tree, attrs));
     };
     tree.has_struct_tree = true;
     let str_root_id = d.resolve_obj_id(str_root_raw)?;
@@ -534,6 +825,7 @@ pub fn read_struct_tree_from_doc(
     }
 
     let role_map = read_role_map(d, str_root_id)?;
+    let class_map = read_class_map(d, str_root_id)?;
 
     match d.store.dict_get(str_root_id, "K") {
         Option.Some(k_id) => {
@@ -544,15 +836,273 @@ pub fn read_struct_tree_from_doc(
                 Option.None,
                 &page_map,
                 &role_map,
+                &class_map,
                 &mut visited,
                 &mut tree,
+                &mut attrs,
                 0,
             )?;
         }
         Option.None => {}
     }
 
+    return Result.Ok((tree, attrs));
+}
+
+pub fn read_struct_tree_from_doc(
+    d: &mut doc.PdfDocument,
+) -> Result<StructTree, error.PdfError> {
+    let (tree, _) = read_struct_tree_with_table_attrs_from_doc(d)?;
     return Result.Ok(tree);
+}
+
+fn find_bbox_update(updates: &[(usize, ops.Rect)], target_idx: usize) -> Option<ops.Rect> {
+    for u in updates {
+        if u.0 == target_idx {
+            return Option.Some(u.1);
+        }
+    }
+    return Option.None;
+}
+
+rec fn clone_updated_attr_obj_in_copied(
+    copied: &mut ops.CopiedPdf,
+    raw_id: idx.Id<types.ObjSlot>,
+    new_rect: ops.Rect,
+    depth: u32,
+) -> Option<idx.Id<types.ObjSlot>> {
+    if depth > 16 {
+        return Option.None;
+    }
+    let Option.Some(resolved) = ops.resolve_dst_obj_id(&copied.store, copied.objs.as_slice(), raw_id) else {
+        return Option.None;
+    };
+    let mut is_arr = false;
+    let mut arr_items = vec.Vec::<idx.Id<types.ObjSlot>>.new();
+    let mut is_dict = false;
+    let mut entries = vec.Vec::<types.DictEntry>.new();
+    match copied.store.get(resolved) {
+        types.CosObj.Array(arr) => {
+            is_arr = true;
+            arr_items.extend_from_slice(arr.as_slice());
+        }
+        types.CosObj.Dict(es) => {
+            is_dict = true;
+            entries = types.clone_dict_entries(es.as_slice());
+        }
+        _ => {}
+    }
+    if is_arr {
+        let mut changed = false;
+        let mut new_items = vec.Vec::<idx.Id<types.ObjSlot>>.with_capacity(arr_items.len());
+        for item in &arr_items {
+            match clone_updated_attr_obj_in_copied(copied, *item, new_rect, depth + 1) {
+                Option.Some(rep) => {
+                    new_items.push(rep);
+                    changed = true;
+                }
+                Option.None => {
+                    new_items.push(*item);
+                }
+            }
+        }
+        if changed {
+            return Option.Some(copied.store.add_array(new_items));
+        }
+        return Option.None;
+    }
+    if !is_dict {
+        return Option.None;
+    }
+    let has_bbox = types.entries_get(entries.as_slice(), "BBox").is_some();
+    let has_w = types.entries_get(entries.as_slice(), "Width").is_some();
+    let has_h = types.entries_get(entries.as_slice(), "Height").is_some();
+    if !has_bbox && !has_w && !has_h {
+        return Option.None;
+    }
+    if has_bbox {
+        let bb_arr = vec.Vec.from_slice(&[
+            copied.store.add_real(new_rect.llx),
+            copied.store.add_real(new_rect.lly),
+            copied.store.add_real(new_rect.urx),
+            copied.store.add_real(new_rect.ury),
+        ]);
+        types.entries_set(&mut entries, "BBox", copied.store.add_array(bb_arr));
+    }
+    if has_w {
+        types.entries_remove(&mut entries, "Width");
+    }
+    if has_h {
+        types.entries_remove(&mut entries, "Height");
+    }
+    return Option.Some(copied.store.add_dict(entries));
+}
+
+rec fn update_struct_bboxes_walk(
+    copied: &mut ops.CopiedPdf,
+    item_id: idx.Id<types.ObjSlot>,
+    updates: &[(usize, ops.Rect)],
+    visited: &mut vec.Vec<u32>,
+    elem_idx: &mut usize,
+    budget: &mut u32,
+    depth: u32,
+) {
+    if depth > 64 || *budget == 0 {
+        return;
+    }
+    *budget = *budget - 1;
+
+    let mut obj_num: Option<u32> = Option.None;
+    let mut resolved_id = item_id;
+    match copied.store.get(item_id) {
+        types.CosObj.Ref(r) => {
+            let rnum = r.num;
+            if visited.as_slice().find(rnum).is_some() {
+                return;
+            }
+            let Option.Some(next_id) = ops.find_dst_obj_id(copied.objs.as_slice(), rnum) else {
+                return;
+            };
+            visited.push(rnum);
+            obj_num = Option.Some(rnum);
+            resolved_id = next_id;
+        }
+        _ => {}
+    }
+
+    let mut is_arr = false;
+    let mut arr_items = vec.Vec::<idx.Id<types.ObjSlot>>.new();
+    let mut is_dict = false;
+    let mut is_mcr = false;
+    let mut has_s = false;
+    let mut a_raw_opt: Option<idx.Id<types.ObjSlot>> = Option.None;
+    let mut k_raw_opt: Option<idx.Id<types.ObjSlot>> = Option.None;
+    let mut type_raw: Option<idx.Id<types.ObjSlot>> = Option.None;
+    let mut s_raw: Option<idx.Id<types.ObjSlot>> = Option.None;
+
+    match copied.store.get(resolved_id) {
+        types.CosObj.Array(arr) => {
+            is_arr = true;
+            arr_items.extend_from_slice(arr.as_slice());
+        }
+        types.CosObj.Dict(es) => {
+            is_dict = true;
+            for e in es {
+                let k = e.key.as_str();
+                if k.eq("Type") {
+                    type_raw = Option.Some(e.val);
+                } else if k.eq("S") {
+                    s_raw = Option.Some(e.val);
+                } else if k.eq("A") {
+                    a_raw_opt = Option.Some(e.val);
+                } else if k.eq("K") {
+                    k_raw_opt = Option.Some(e.val);
+                }
+            }
+        }
+        _ => {}
+    }
+
+    if is_arr {
+        for item in &arr_items {
+            update_struct_bboxes_walk(copied, *item, updates, visited, elem_idx, budget, depth + 1);
+        }
+    } else if is_dict {
+        match type_raw {
+            Option.Some(tr_id) => {
+                match ops.resolve_dst_obj_id(&copied.store, copied.objs.as_slice(), tr_id) {
+                    Option.Some(tv_id) => {
+                        match copied.store.get(tv_id) {
+                            types.CosObj.Name(tn) => {
+                                if tn.as_str().eq("MCR") {
+                                    is_mcr = true;
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    Option.None => {}
+                }
+            }
+            Option.None => {}
+        }
+        if !is_mcr {
+            match s_raw {
+                Option.Some(sr_id) => {
+                    match ops.resolve_dst_obj_id(&copied.store, copied.objs.as_slice(), sr_id) {
+                        Option.Some(sv_id) => {
+                            match copied.store.get(sv_id) {
+                                types.CosObj.Name(sn) => {
+                                    if sn.as_str().len() > 0 {
+                                        has_s = true;
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                        Option.None => {}
+                    }
+                }
+                Option.None => {}
+            }
+            if has_s {
+                let cur_idx = *elem_idx;
+                *elem_idx = cur_idx + 1;
+                match (find_bbox_update(updates, cur_idx), a_raw_opt) {
+                    (Option.Some(new_rect), Option.Some(a_raw)) => {
+                        match clone_updated_attr_obj_in_copied(copied, a_raw, new_rect, 0) {
+                            Option.Some(new_a_id) => {
+                                match copied.store.get_mut(resolved_id) {
+                                    types.CosObj.Dict(es) => {
+                                        types.entries_set(es, "A", new_a_id);
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            Option.None => {}
+                        }
+                    }
+                    _ => {}
+                }
+                match k_raw_opt {
+                    Option.Some(k_id) => {
+                        update_struct_bboxes_walk(copied, k_id, updates, visited, elem_idx, budget, depth + 1);
+                    }
+                    Option.None => {}
+                }
+            }
+        }
+    }
+
+    match obj_num {
+        Option.Some(_) => { let _ = visited.pop(); }
+        Option.None => {}
+    }
+}
+
+pub fn update_table_struct_bboxes_in_copied(
+    copied: &mut ops.CopiedPdf,
+    updates: &[(usize, ops.Rect)],
+) {
+    if updates.len() == 0 {
+        return;
+    }
+    let Option.Some(cat_id) = ops.find_dst_obj_id(copied.objs.as_slice(), copied.cat_ref.num) else {
+        return;
+    };
+    let Option.Some(sr_raw) = copied.store.dict_get(cat_id, "StructTreeRoot") else {
+        return;
+    };
+    let Option.Some(sr_id) = ops.resolve_dst_obj_id(&copied.store, copied.objs.as_slice(), sr_raw) else {
+        return;
+    };
+    let Option.Some(k_id) = copied.store.dict_get(sr_id, "K") else {
+        return;
+    };
+    let mut visited = vec.Vec::<u32>.new();
+    let mut elem_idx: usize = 0;
+    let mut budget: u32 = 200_000;
+    update_struct_bboxes_walk(copied, k_id, updates, &mut visited, &mut elem_idx, &mut budget, 0);
 }
 
 fn clst_push_u32_le(out: &mut vec.Vec<u8>, v: u32) {
@@ -2802,4 +3352,150 @@ test fn tagged_streaming_clst_hex_escape_and_rc4_parity() {
     let got = write_struct_tree_clst_from_doc(&mut d1).unwrap();
     let expected = encode_legacy_clst(&read_struct_tree_from_doc(&mut d2).unwrap());
     debug.assert(got.as_slice().eq(expected.as_slice()), "streaming CLST parity with hex-escaped RoleMap and RC4");
+}
+
+test fn tagged_table_attrs_classmap_and_bbox_update() {
+    let mut store = types.CosStore.new();
+    let mut objs = vec.Vec::<writer.IndirectObj>.new();
+    let cat_ref = types.ObjRef.{ num: 1, gen: 0 };
+    let pages_ref = types.ObjRef.{ num: 2, gen: 0 };
+    let page0_ref = types.ObjRef.{ num: 3, gen: 0 };
+    let st_root_ref = types.ObjRef.{ num: 4, gen: 0 };
+    let tbl_ref = types.ObjRef.{ num: 5, gen: 0 };
+    let tr_ref = types.ObjRef.{ num: 6, gen: 0 };
+    let td1_ref = types.ObjRef.{ num: 7, gen: 0 };
+    let td2_ref = types.ObjRef.{ num: 8, gen: 0 };
+    let td3_ref = types.ObjRef.{ num: 9, gen: 0 };
+    let ind_attr_ref = types.ObjRef.{ num: 10, gen: 0 };
+
+    let mut page0 = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut page0, "Type", store.add_name("Page"));
+    types.entries_set(&mut page0, "Parent", store.add_ref(pages_ref));
+    objs.push(writer.IndirectObj.{ obj_ref: page0_ref, id: store.add_dict(page0) });
+
+    let mut kids = vec.Vec::<idx.Id<types.ObjSlot>>.new();
+    kids.push(store.add_ref(page0_ref));
+    let mut pages = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut pages, "Type", store.add_name("Pages"));
+    types.entries_set(&mut pages, "Kids", store.add_array(kids));
+    types.entries_set(&mut pages, "Count", store.add_int(1));
+    objs.push(writer.IndirectObj.{ obj_ref: pages_ref, id: store.add_dict(pages) });
+
+    // Indirect attribute object shared/used by td3
+    let mut ind_a = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut ind_a, "O", store.add_name("Table"));
+    types.entries_set(&mut ind_a, "RowSpan", store.add_int(3));
+    objs.push(writer.IndirectObj.{ obj_ref: ind_attr_ref, id: store.add_dict(ind_a) });
+
+    // Direct /A with /O /Table, /ColSpan 2, /BBox, /Width, /Height
+    let mut td1_a = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut td1_a, "O", store.add_name("Table"));
+    types.entries_set(&mut td1_a, "ColSpan", store.add_int(2));
+    let bb1 = vec.Vec.from_slice(&[store.add_int(10), store.add_int(20), store.add_int(110), store.add_int(80)]);
+    types.entries_set(&mut td1_a, "BBox", store.add_array(bb1));
+    types.entries_set(&mut td1_a, "Width", store.add_int(100));
+    types.entries_set(&mut td1_a, "Height", store.add_int(60));
+    let mut td1 = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut td1, "S", store.add_name("TH"));
+    types.entries_set(&mut td1, "A", store.add_dict(td1_a));
+    types.entries_set(&mut td1, "K", store.add_int(0));
+    objs.push(writer.IndirectObj.{ obj_ref: td1_ref, id: store.add_dict(td1) });
+
+    // Array /A with revision integer and ClassMap /C /HeaderSpan
+    let mut td2_a_dict = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut td2_a_dict, "ColSpan", store.add_int(3));
+    let td2_a_arr = vec.Vec.from_slice(&[store.add_dict(td2_a_dict), store.add_int(0)]);
+    let mut td2 = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut td2, "S", store.add_name("TD"));
+    types.entries_set(&mut td2, "C", store.add_name("HeaderSpan"));
+    types.entries_set(&mut td2, "A", store.add_array(td2_a_arr));
+    types.entries_set(&mut td2, "K", store.add_int(1));
+    objs.push(writer.IndirectObj.{ obj_ref: td2_ref, id: store.add_dict(td2) });
+
+    // Indirect /A ref + ClassMap fallback
+    let mut td3 = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut td3, "S", store.add_name("TD"));
+    types.entries_set(&mut td3, "C", store.add_name("HeaderSpan"));
+    types.entries_set(&mut td3, "A", store.add_ref(ind_attr_ref));
+    types.entries_set(&mut td3, "K", store.add_int(2));
+    objs.push(writer.IndirectObj.{ obj_ref: td3_ref, id: store.add_dict(td3) });
+
+    let tr_kids = vec.Vec.from_slice(&[store.add_ref(td1_ref), store.add_ref(td2_ref), store.add_ref(td3_ref)]);
+    let mut tr = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut tr, "S", store.add_name("TR"));
+    types.entries_set(&mut tr, "K", store.add_array(tr_kids));
+    objs.push(writer.IndirectObj.{ obj_ref: tr_ref, id: store.add_dict(tr) });
+
+    let mut tbl_a = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut tbl_a, "O", store.add_name("Layout"));
+    let tbb = vec.Vec.from_slice(&[store.add_int(10), store.add_int(20), store.add_int(210), store.add_int(80)]);
+    types.entries_set(&mut tbl_a, "BBox", store.add_array(tbb));
+    types.entries_set(&mut tbl_a, "Width", store.add_int(200));
+    let mut tbl = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut tbl, "S", store.add_name("Table"));
+    types.entries_set(&mut tbl, "Pg", store.add_ref(page0_ref));
+    types.entries_set(&mut tbl, "A", store.add_dict(tbl_a));
+    types.entries_set(&mut tbl, "K", store.add_ref(tr_ref));
+    objs.push(writer.IndirectObj.{ obj_ref: tbl_ref, id: store.add_dict(tbl) });
+
+    let mut cls_dict = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut cls_dict, "O", store.add_name("Table"));
+    types.entries_set(&mut cls_dict, "ColSpan", store.add_int(4));
+    types.entries_set(&mut cls_dict, "RowSpan", store.add_int(2));
+    let mut cmap = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut cmap, "HeaderSpan", store.add_dict(cls_dict));
+
+    let mut st_root = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut st_root, "Type", store.add_name("StructTreeRoot"));
+    types.entries_set(&mut st_root, "ClassMap", store.add_dict(cmap));
+    types.entries_set(&mut st_root, "K", store.add_ref(tbl_ref));
+    objs.push(writer.IndirectObj.{ obj_ref: st_root_ref, id: store.add_dict(st_root) });
+
+    let mut mi = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut mi, "Marked", store.add_bool(true));
+    let mut cat = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut cat, "Type", store.add_name("Catalog"));
+    types.entries_set(&mut cat, "Pages", store.add_ref(pages_ref));
+    types.entries_set(&mut cat, "MarkInfo", store.add_dict(mi));
+    types.entries_set(&mut cat, "StructTreeRoot", store.add_ref(st_root_ref));
+    objs.push(writer.IndirectObj.{ obj_ref: cat_ref, id: store.add_dict(cat) });
+
+    let pdf = writer.write_pdf(&store, objs.as_slice(), cat_ref, Option.None);
+    let mut d = doc.open(vec.Vec.from_slice(pdf.as_slice())).unwrap();
+    let (tree, attrs) = read_struct_tree_with_table_attrs_from_doc(&mut d).unwrap();
+    debug.assert(tree.elems.len() == 5 && attrs.len() == 5, "5 elements and attrs");
+    // 0: Table, 1: TR, 2: td1, 3: td2, 4: td3
+    debug.assert(attrs[2].col_span == 2 && attrs[2].row_span == 1, "direct /A ColSpan 2");
+    debug.assert(match attrs[2].bbox {
+        Option.Some(r) => (r.llx - 10.0).abs() < 0.01 && (r.urx - 110.0).abs() < 0.01,
+        Option.None => false,
+    }, "direct /A BBox parsed");
+    debug.assert(attrs[3].col_span == 3 && attrs[3].row_span == 2, "array /A overrides /C ColSpan while keeping /C RowSpan");
+    debug.assert(attrs[4].col_span == 4 && attrs[4].row_span == 3, "indirect /A overrides /C RowSpan while keeping /C ColSpan");
+    debug.assert(match attrs[2].eff_page_index { Option.Some(0) => true, _ => false }, "inherited /Pg on td1");
+    let td1_mcid_ok = match attrs[2].mcid_pages[0].0 { Option.Some(0) => true, _ => false };
+    debug.assert(attrs[2].mcid_pages.len() == 1 && attrs[2].mcid_pages[0].1 == 0 && td1_mcid_ok, "td1 mcid_pages inherited pg");
+
+    // Verify update_table_struct_bboxes_in_copied updates /BBox and strips stale /Width /Height.
+    let mut copied = ops.copy_all_pages_full_maybe_pw(pdf.as_slice(), Option.None).unwrap();
+    let new_tbl = ops.Rect.{ llx: 15.0, lly: 25.0, urx: 315.0, ury: 125.0 };
+    let new_td1 = ops.Rect.{ llx: 15.0, lly: 25.0, urx: 165.0, ury: 125.0 };
+    let bbox_updates: [(usize, ops.Rect); 2] = [(0, new_tbl), (2, new_td1)];
+    update_table_struct_bboxes_in_copied(&mut copied, &bbox_updates);
+    let updated_pdf = writer.write_pdf(&copied.store, copied.objs.as_slice(), copied.cat_ref, copied.info_ref);
+    let mut ud = doc.open(updated_pdf).unwrap();
+    let (_, uattrs) = read_struct_tree_with_table_attrs_from_doc(&mut ud).unwrap();
+    debug.assert(match uattrs[0].bbox {
+        Option.Some(r) => (r.llx - 15.0).abs() < 0.01 && (r.urx - 315.0).abs() < 0.01 && (r.ury - 125.0).abs() < 0.01,
+        Option.None => false,
+    }, "Table /BBox updated");
+    debug.assert(match uattrs[2].bbox {
+        Option.Some(r) => (r.urx - 165.0).abs() < 0.01 && (r.ury - 125.0).abs() < 0.01,
+        Option.None => false,
+    }, "td1 /BBox updated");
+    let u_cat_id = ud.get_object(ud.trailer_ref("Root").unwrap().num).unwrap();
+    let u_sr_id = ud.resolve_obj_id(ud.store.dict_get(u_cat_id, "StructTreeRoot").unwrap()).unwrap();
+    let u_tbl_id = ud.resolve_obj_id(ud.store.dict_get(u_sr_id, "K").unwrap()).unwrap();
+    let u_tbl_a_id = ud.resolve_obj_id(ud.store.dict_get(u_tbl_id, "A").unwrap()).unwrap();
+    debug.assert(ud.store.dict_get(u_tbl_a_id, "Width").is_none(), "stale /Width stripped from Table /A");
 }

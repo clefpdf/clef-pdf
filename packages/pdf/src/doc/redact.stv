@@ -48,10 +48,11 @@ pub const REPLACE_TEXT_ALIGN_RIGHT: u32 = 2;
 pub const DELETE_ELEMENT_KIND_FILL_PATH: u32 = 0;
 pub const DELETE_ELEMENT_KIND_STROKE_PATH: u32 = 1;
 pub const DELETE_ELEMENT_KIND_IMAGE: u32 = 4;
+pub const ELEMENT_KIND_TABLE: u32 = 5;
 
-static MAT_IDENTITY: [f64; 6] = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
+pub static MAT_IDENTITY: [f64; 6] = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
 
-fn mat_mul(lhs: [f64; 6], rhs: [f64; 6]) -> [f64; 6] {
+pub fn mat_mul(lhs: [f64; 6], rhs: [f64; 6]) -> [f64; 6] {
     return [
         lhs[0] * rhs[0] + lhs[2] * rhs[1],
         lhs[1] * rhs[0] + lhs[3] * rhs[1],
@@ -62,11 +63,11 @@ fn mat_mul(lhs: [f64; 6], rhs: [f64; 6]) -> [f64; 6] {
     ];
 }
 
-fn mat_apply(m: [f64; 6], x: f64, y: f64) -> (f64, f64) {
+pub fn mat_apply(m: [f64; 6], x: f64, y: f64) -> (f64, f64) {
     return (m[0] * x + m[2] * y + m[4], m[1] * x + m[3] * y + m[5]);
 }
 
-fn mat_invert(m: [f64; 6]) -> Option<[f64; 6]> {
+pub fn mat_invert(m: [f64; 6]) -> Option<[f64; 6]> {
     let det = m[0] * m[3] - m[1] * m[2];
     if !det.is_finite() || det.abs() < 1.0e-12 {
         return Option.None;
@@ -81,7 +82,7 @@ fn mat_invert(m: [f64; 6]) -> Option<[f64; 6]> {
     ]);
 }
 
-fn transform_aabb(m: [f64; 6], x0: f64, y0: f64, x1: f64, y1: f64) -> (f64, f64, f64, f64) {
+pub fn transform_aabb(m: [f64; 6], x0: f64, y0: f64, x1: f64, y1: f64) -> (f64, f64, f64, f64) {
     let (ax0, ay0) = mat_apply(m, x0, y0);
     let (ax1, ay1) = mat_apply(m, x1, y0);
     let (ax2, ay2) = mat_apply(m, x1, y1);
@@ -93,14 +94,14 @@ fn transform_aabb(m: [f64; 6], x0: f64, y0: f64, x1: f64, y1: f64) -> (f64, f64,
     return (min_x, min_y, max_x, max_y);
 }
 
-fn op_f64(store: &types.CosStore, op: &stream.ContentOp, idx: usize, def: f64) -> f64 {
+pub fn op_f64(store: &types.CosStore, op: &stream.ContentOp, idx: usize, def: f64) -> f64 {
     if idx >= op.operands.len() {
         return def;
     }
     return store.obj_as_f64(op.operands[idx]).unwrap_or(def);
 }
 
-fn op_name(store: &types.CosStore, op: &stream.ContentOp, idx: usize) -> Option<string.String> {
+pub fn op_name(store: &types.CosStore, op: &stream.ContentOp, idx: usize) -> Option<string.String> {
     if idx >= op.operands.len() {
         return Option.None;
     }
@@ -110,7 +111,7 @@ fn op_name(store: &types.CosStore, op: &stream.ContentOp, idx: usize) -> Option<
     };
 }
 
-fn default_helvetica_width(cp: u32) -> f64 {
+pub fn default_helvetica_width(cp: u32) -> f64 {
     if cp == 0x20 {
         return 278.0;
     }
@@ -149,10 +150,10 @@ fn default_helvetica_width(cp: u32) -> f64 {
     return 520.0;
 }
 
-struct TextStyleSpec {
-    family: u32,
-    bold: bool,
-    italic: bool,
+pub struct TextStyleSpec {
+    pub family: u32,
+    pub bold: bool,
+    pub italic: bool,
 }
 
 impl Copy for TextStyleSpec {}
@@ -184,7 +185,7 @@ fn normalize_font_name_lower(base_font: &str) -> vec.Vec<u8> {
     return out;
 }
 
-fn classify_font_style(base_font: &str, fd_flags: u32, font_weight: i32) -> TextStyleSpec {
+pub fn classify_font_style(base_font: &str, fd_flags: u32, font_weight: i32) -> TextStyleSpec {
     let norm = normalize_font_name_lower(base_font);
     let s = norm.as_slice();
     let is_mono = (fd_flags & 1) != 0
@@ -235,7 +236,7 @@ fn decode_explicit_style(flags: u32) -> TextStyleSpec {
     };
 }
 
-fn standard_font_for_style(style: TextStyleSpec) -> (&str, &str) {
+pub fn standard_font_for_style(style: TextStyleSpec) -> (&str, &str) {
     if style.family == REPLACE_TEXT_FAMILY_MONO {
         if style.bold && style.italic {
             return ("ClefF3BI", "Courier-BoldOblique");
@@ -272,32 +273,32 @@ fn standard_font_for_style(style: TextStyleSpec) -> (&str, &str) {
     return ("ClefF1", "Helvetica");
 }
 
-struct FontMetric {
-    base_font: string.String,
-    fd_flags: u32,
-    font_weight: i32,
-    is_type0: bool,
-    is_type3: bool,
-    has_embedded_font: bool,
-    is_identity_h: bool,
-    is_monospace: bool,
-    first_char: u32,
-    widths: vec.Vec<f64>,
-    cid_widths: map.HashMap<u16, f64>,
-    default_width: f64,
+pub struct FontMetric {
+    pub base_font: string.String,
+    pub fd_flags: u32,
+    pub font_weight: i32,
+    pub is_type0: bool,
+    pub is_type3: bool,
+    pub has_embedded_font: bool,
+    pub is_identity_h: bool,
+    pub is_monospace: bool,
+    pub first_char: u32,
+    pub widths: vec.Vec<f64>,
+    pub cid_widths: map.HashMap<u16, f64>,
+    pub default_width: f64,
     /// Glyph extent below and above the baseline, in units of the font size: `-0.2`..`0.85` unless
     /// a Type3 font's `/FontBBox` (through its `/FontMatrix`) says otherwise.
-    glyph_y0: f64,
-    glyph_y1: f64,
-    to_unicode: Option<tounicode.ToUnicodeMap>,
-    unicode_to_code: map.HashMap<u32, u16>,
+    pub glyph_y0: f64,
+    pub glyph_y1: f64,
+    pub to_unicode: Option<tounicode.ToUnicodeMap>,
+    pub unicode_to_code: map.HashMap<u32, u16>,
 }
 
 const GLYPH_Y0_DEFAULT: f64 = -0.2;
 const GLYPH_Y1_DEFAULT: f64 = 0.85;
 
 /// Glyph extent below and above the baseline (units of the font size) for `fm_opt`.
-fn glyph_y_extent(fm_opt: Option<&FontMetric>) -> (f64, f64) {
+pub fn glyph_y_extent(fm_opt: Option<&FontMetric>) -> (f64, f64) {
     return match fm_opt {
         Option.Some(fm) => (fm.glyph_y0, fm.glyph_y1),
         Option.None => (GLYPH_Y0_DEFAULT, GLYPH_Y1_DEFAULT),
@@ -318,7 +319,7 @@ fn single_utf8_codepoint(s: &str) -> Option<u32> {
 }
 
 impl FontMetric {
-    fn width_em(&self, code: u16) -> f64 {
+    pub fn width_em(&self, code: u16) -> f64 {
         if self.is_type0 {
             match self.cid_widths.get(&code) {
                 Option.Some(w) => { return *w; }
@@ -905,7 +906,7 @@ fn scale_type3_metrics(
     return (y0, y1);
 }
 
-fn lookup_font_metric(
+pub fn lookup_font_metric(
     font_pool: &[FontMetric],
     fonts: &map.HashMap<string.String, usize>,
     name: &string.String,
@@ -916,7 +917,7 @@ fn lookup_font_metric(
     };
 }
 
-fn load_page_resources(
+pub fn load_page_resources(
     d: &mut doc.PdfDocument,
     res_opt: Option<idx.Id<types.ObjSlot>>,
     need_reverse_map: bool,
@@ -1001,7 +1002,7 @@ fn load_page_resources(
     return Result.Ok((fonts, image_xobjs));
 }
 
-fn decode_page_contents(
+pub fn decode_page_contents(
     d: &mut doc.PdfDocument,
     page_id: idx.Id<types.ObjSlot>,
 ) -> Result<vec.Vec<u8>, error.PdfError> {
@@ -1066,20 +1067,20 @@ fn decode_page_contents(
     return Result.Ok(page_buf);
 }
 
-struct GState {
-    ctm: [f64; 6],
-    font_name: string.String,
-    font_size: f64,
-    line_width: f64,
-    t_l: f64,
-    t_c: f64,
-    t_w: f64,
-    t_h: f64,
-    t_rise: f64,
+pub struct GState {
+    pub ctm: [f64; 6],
+    pub font_name: string.String,
+    pub font_size: f64,
+    pub line_width: f64,
+    pub t_l: f64,
+    pub t_c: f64,
+    pub t_w: f64,
+    pub t_h: f64,
+    pub t_rise: f64,
 }
 
 impl GState {
-    fn new() -> GState {
+    pub fn new() -> GState {
         return GState.{
             ctm: MAT_IDENTITY,
             font_name: string.String.new(),
@@ -1093,7 +1094,7 @@ impl GState {
         };
     }
 
-    fn clone_state(&self) -> GState {
+    pub fn clone_state(&self) -> GState {
         return GState.{
             ctm: self.ctm,
             font_name: string.String.from_str(self.font_name.as_str()),
@@ -1131,7 +1132,7 @@ fn write_str_pdf(store: &mut types.CosStore, bytes: &[u8], is_type0: bool, out: 
     }
 }
 
-fn emit_content_op(store: &types.CosStore, op: &stream.ContentOp, out: &mut vec.Vec<u8>) {
+pub fn emit_content_op(store: &types.CosStore, op: &stream.ContentOp, out: &mut vec.Vec<u8>) {
     if op.operator.as_str().eq("BI") && !op.operands.is_empty() {
         match store.get(op.operands[0]) {
             types.CosObj.Stream(st) => {
@@ -1580,7 +1581,7 @@ fn collect_page_contents_obj_nums(
     }
 }
 
-fn apply_common_gstate_op(
+pub fn apply_common_gstate_op(
     store: &types.CosStore,
     op: &stream.ContentOp,
     gs: &mut GState,
@@ -1796,7 +1797,7 @@ fn rewrite_page_content_stream_raw(
     return new_cs;
 }
 
-fn replace_pages_contents_streams(
+pub fn replace_pages_contents_streams(
     copied: &mut ops.CopiedPdf,
     page_streams: &[(usize, vec.Vec<u8>)],
 ) -> Result<(), error.PdfError> {
@@ -2727,14 +2728,14 @@ rec fn redact_do_op(
     return Result.Ok(());
 }
 
-fn is_path_paint_op(name: &str) -> bool {
+pub fn is_path_paint_op(name: &str) -> bool {
     return match name {
         "S" | "s" | "f" | "F" | "f*" | "B" | "B*" | "b" | "b*" | "n" => true,
         _ => false,
     };
 }
 
-fn is_stroking_paint_op(name: &str) -> bool {
+pub fn is_stroking_paint_op(name: &str) -> bool {
     return match name {
         "S" | "s" | "B" | "B*" | "b" | "b*" => true,
         _ => false,
@@ -4007,7 +4008,7 @@ pub fn redact_text(
     return redact_text_maybe_pw(pdf_bytes, Option.None, page_idx, query, case_insensitive, r, g, b);
 }
 
-fn measure_winansi_width_pt(bytes: &[u8], font_size: f64, is_mono: bool, is_bold: bool) -> f64 {
+pub fn measure_winansi_width_pt(bytes: &[u8], font_size: f64, is_mono: bool, is_bold: bool) -> f64 {
     if is_mono {
         return ((bytes.len() as~ f64) * 0.6) * font_size;
     }
@@ -4023,7 +4024,7 @@ fn compute_wrap_limit(max_width: f64, font_size: f64) -> f64 {
     return max_width + 1.5f64.max((max_width * 0.025).min(font_size * 0.4));
 }
 
-fn layout_paragraph_lines(
+pub fn layout_paragraph_lines(
     text: &str,
     font_size: f64,
     max_width: f64,
@@ -4105,7 +4106,7 @@ fn measure_cp_fallback_width_pt(cp: u32, font_size: f64, is_mono: bool, is_bold:
     return (w_em * bold_scale * 0.001) * font_size;
 }
 
-fn measure_utf8_span_width_pt(
+pub fn measure_utf8_span_width_pt(
     bytes: &[u8],
     font_size: f64,
     custom_ef: Option<&embed_font.EmbeddedFont>,
@@ -4146,7 +4147,7 @@ fn measure_utf8_span_width_pt(
     return sum;
 }
 
-fn layout_utf8_lines(
+pub fn layout_utf8_lines(
     text: &str,
     font_size: f64,
     max_width: f64,
@@ -4218,7 +4219,7 @@ fn layout_utf8_lines(
     return out;
 }
 
-fn push_font_tf_op(
+pub fn push_font_tf_op(
     res_name: &str,
     fs: f64,
     out: &mut vec.Vec<u8>,
@@ -4230,7 +4231,7 @@ fn push_font_tf_op(
     out.extend_from_slice(mem.str_bytes(" Tf\n"));
 }
 
-fn emit_matched_font_line_segments(
+pub fn emit_matched_font_line_segments(
     store: &mut types.CosStore,
     line_utf8: &[u8],
     orig_res_name: &str,
@@ -4923,7 +4924,7 @@ fn is_path_paint_or_end_op(name: &str) -> bool {
         || name.eq("n");
 }
 
-fn is_path_construct_op(name: &str) -> bool {
+pub fn is_path_construct_op(name: &str) -> bool {
     return name.eq("m")
         || name.eq("l")
         || name.eq("c")
@@ -4933,7 +4934,7 @@ fn is_path_construct_op(name: &str) -> bool {
         || name.eq("re");
 }
 
-fn op_fills_path(name: &str) -> bool {
+pub fn op_fills_path(name: &str) -> bool {
     return name.eq("f")
         || name.eq("F")
         || name.eq("f*")
@@ -4943,7 +4944,7 @@ fn op_fills_path(name: &str) -> bool {
         || name.eq("b*");
 }
 
-fn op_strokes_path(name: &str) -> bool {
+pub fn op_strokes_path(name: &str) -> bool {
     return name.eq("S")
         || name.eq("s")
         || name.eq("B")

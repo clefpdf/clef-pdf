@@ -1,0 +1,3832 @@
+// Tagged PDF table inspection (CLTB v1) and grid/box resizing with cell text reflow.
+// Requires /Table elements in /StructTreeRoot (including custom tags mapped via /RoleMap).
+// Preserves /StructTreeRoot, /MarkInfo, and <tag> <</MCID m>> BDC ... EMC sequences.
+
+import chars;
+import content.stream;
+import cos.doc;
+import cos.encrypt;
+import cos.types;
+import cos.writer;
+import doc.ops;
+import doc.redact;
+import doc.tagged;
+import error;
+import flate.deflate;
+import render.display_list as dl;
+import render.eval;
+import std.debug;
+import std.idx;
+import std.map;
+import std.mem;
+import std.string;
+import std.vec;
+
+pub const TABLE_RESIZE_FLAG_AUTO_GROW_ROWS: u32 = 1;
+pub const TABLE_RESIZE_FLAG_EXPLICIT_FLAGS: u32 = 2;
+
+pub const TABLE_ALIGN_LEFT: u32 = 0;
+pub const TABLE_ALIGN_CENTER: u32 = 1;
+pub const TABLE_ALIGN_RIGHT: u32 = 2;
+
+pub const CLTB_MAGIC: u32 = 0x42544C43; // "CLTB"
+pub const CLTB_VERSION: u32 = 1;
+
+const MIN_GRID_SPAN_PT: f64 = 4.0;
+const MIN_TARGET_SPAN_PT: f64 = 8.0;
+const THIN_RULE_MAX_PT: f64 = 3.0;
+
+pub struct TableCellInfo {
+    pub elem_idx: usize,
+    pub row: u32,
+    pub col: u32,
+    pub row_span: u32,
+    pub col_span: u32,
+    pub min_height: f64,
+}
+
+pub struct PageTableInfo {
+    pub struct_elem_idx: u32,
+    pub num_rows: u32,
+    pub num_cols: u32,
+    pub bbox: ops.Rect,
+    pub col_x: vec.Vec<f64>,
+    pub row_y: vec.Vec<f64>,
+    pub cells: vec.Vec<TableCellInfo>,
+}
+
+struct CellMcidRef {
+    mcid: u32,
+    para_group: u32,
+}
+
+impl Copy for CellMcidRef {}
+
+struct CellTopology {
+    elem_idx: usize,
+    row_elem_idx: usize,
+    row: u32,
+    col: u32,
+    row_span: u32,
+    col_span: u32,
+    bbox_attr: Option<ops.Rect>,
+    mcids: vec.Vec<CellMcidRef>,
+}
+
+struct TableTopology {
+    struct_elem_idx: u32,
+    table_bbox_attr: Option<ops.Rect>,
+    num_rows: u32,
+    num_cols: u32,
+    row_elem_idxs: vec.Vec<usize>,
+    row_bbox_attrs: vec.Vec<Option<ops.Rect>>,
+    cells: vec.Vec<CellTopology>,
+}
+
+struct McStackEntry {
+    mcid: Option<u32>,
+    is_artifact: bool,
+    bdc_op_idx: usize,
+}
+
+impl Copy for McStackEntry {}
+
+struct McidOpSpan {
+    mcid: u32,
+    bdc_op_idx: usize,
+    emc_op_idx: usize,
+}
+
+impl Copy for McidOpSpan {}
+
+struct GeomSegment {
+    coord: f64,
+    thickness: f64,
+    span_min: f64,
+    span_max: f64,
+    weight: f64,
+}
+
+impl Copy for GeomSegment {}
+
+struct ParaSegment {
+    para_group: u32,
+    text: string.String,
+    emc_op_idx: Option<usize>,
+}
+
+struct ParaLineRange {
+    emc_op_idx: usize,
+    line_start: usize,
+    line_end: usize,
+}
+
+impl Copy for ParaLineRange {}
+
+struct CellAnalysis {
+    text: string.String,
+    para_segments: vec.Vec<ParaSegment>,
+    has_text_bbox: bool,
+    tx0: f64,
+    ty0: f64,
+    tx1: f64,
+    ty1: f64,
+    prev_para_group: u32,
+    has_prev_glyph: bool,
+    prev_base_y: f64,
+    prev_end_x: f64,
+    prev_eff_fs: f64,
+    has_top_baseline: bool,
+    top_baseline_y: f64,
+    line_spans: vec.Vec<(f64, f64, f64)>,
+    style_counts: vec.Vec<(string.String, f64, f64, f64, f64, usize)>,
+    skew_sum: f64,
+    skew_count: usize,
+    // Resolved style & inferred box layout
+    font_res_name: string.String,
+    font_size: f64,
+    fill_rgb: (f64, f64, f64),
+    tm_skew: f64,
+    leading: f64,
+    text_align: u32,
+    pad_left: f64,
+    pad_right: f64,
+    pad_bottom: f64,
+    baseline_from_top: f64,
+    min_height: f64,
+    primary_mcid: Option<u32>,
+    primary_emc_op_idx: Option<usize>,
+}
+
+impl CellAnalysis {
+    fn new() -> CellAnalysis {
+        return CellAnalysis.{
+            text: string.String.new(),
+            para_segments: vec.Vec::<ParaSegment>.new(),
+            has_text_bbox: false,
+            tx0: 0.0,
+            ty0: 0.0,
+            tx1: 0.0,
+            ty1: 0.0,
+            prev_para_group: 0,
+            has_prev_glyph: false,
+            prev_base_y: 0.0,
+            prev_end_x: 0.0,
+            prev_eff_fs: 10.0,
+            has_top_baseline: false,
+            top_baseline_y: 0.0,
+            line_spans: vec.Vec::<(f64, f64, f64)>.new(),
+            style_counts: vec.Vec::<(string.String, f64, f64, f64, f64, usize)>.new(),
+            skew_sum: 0.0,
+            skew_count: 0,
+            font_res_name: string.String.new(),
+            font_size: 10.0,
+            fill_rgb: (0.0, 0.0, 0.0),
+            tm_skew: 0.0,
+            leading: 12.0,
+            text_align: TABLE_ALIGN_LEFT,
+            pad_left: 4.0,
+            pad_right: 4.0,
+            pad_bottom: 2.0,
+            baseline_from_top: 8.5,
+            min_height: 12.0,
+            primary_mcid: Option.None,
+            primary_emc_op_idx: Option.None,
+        };
+    }
+}
+
+struct AnalyzedTable {
+    topo: TableTopology,
+    non_axis_aligned: bool,
+    bbox: ops.Rect,
+    col_x: vec.Vec<f64>,
+    row_y: vec.Vec<f64>,
+    cells: vec.Vec<CellAnalysis>,
+    mcid_to_cell: map.HashMap<u32, usize>,
+}
+
+impl AnalyzedTable {
+    fn to_info(&self) -> PageTableInfo {
+        let mut cell_infos = vec.Vec::<TableCellInfo>.with_capacity(self.topo.cells.len());
+        for i in 0..self.topo.cells.len() {
+            let ct = &self.topo.cells[i];
+            let ca = &self.cells[i];
+            cell_infos.push(TableCellInfo.{
+                elem_idx: ct.elem_idx,
+                row: ct.row,
+                col: ct.col,
+                row_span: ct.row_span,
+                col_span: ct.col_span,
+                min_height: ca.min_height,
+            });
+        }
+        return PageTableInfo.{
+            struct_elem_idx: self.topo.struct_elem_idx,
+            num_rows: self.topo.num_rows,
+            num_cols: self.topo.num_cols,
+            bbox: self.bbox,
+            col_x: vec.Vec.from_slice(self.col_x.as_slice()),
+            row_y: vec.Vec.from_slice(self.row_y.as_slice()),
+            cells: cell_infos,
+        };
+    }
+}
+
+struct ReflowCellPlan {
+    use_matched_font: bool,
+    orig_res_name: string.String,
+    fb_res_name: string.String,
+    fb_base_font: string.String,
+    is_mono: bool,
+    is_bold: bool,
+    lines: vec.Vec<vec.Vec<u8>>,
+    para_ranges: vec.Vec<ParaLineRange>,
+}
+
+fn is_table_section_role(role: &str) -> bool {
+    return role.eq("THead")
+        || role.eq("TBody")
+        || role.eq("TFoot")
+        || role.eq("Sect")
+        || role.eq("Part")
+        || role.eq("Div");
+}
+
+fn is_block_para_role(role: &str) -> bool {
+    return role.eq("P")
+        || role.eq("H1")
+        || role.eq("H2")
+        || role.eq("H3")
+        || role.eq("H4")
+        || role.eq("H5")
+        || role.eq("H6")
+        || role.eq("LI")
+        || role.eq("LBody")
+        || role.eq("Div")
+        || role.eq("BlockQuote");
+}
+
+fn load_page_properties_mcids(
+    d: &mut doc.PdfDocument,
+    res_opt: Option<idx.Id<types.ObjSlot>>,
+) -> Result<map.HashMap<string.String, u32>, error.PdfError> {
+    let mut out = map.HashMap::<string.String, u32>.new();
+    let Option.Some(res_raw) = res_opt else {
+        return Result.Ok(out);
+    };
+    let res_id = d.resolve_obj_id(res_raw)?;
+    let Option.Some(props_raw) = d.store.dict_get(res_id, "Properties") else {
+        return Result.Ok(out);
+    };
+    let props_id = d.resolve_obj_id(props_raw)?;
+    let mut pairs = vec.Vec::<(string.String, idx.Id<types.ObjSlot>)>.new();
+    match d.store.get(props_id) {
+        types.CosObj.Dict(es) => {
+            for e in es {
+                pairs.push((string.String.from_str(e.key.as_str()), e.val));
+            }
+        }
+        _ => {}
+    }
+    for pair in &pairs {
+        let vid = d.resolve_obj_id(pair.1)?;
+        match d.store.dict_get_int(vid, "MCID") {
+            Option.Some(m) => {
+                if m >= 0 && m <= 0xFFFF_FFFF {
+                    let _ = out.insert(string.String.from_str(pair.0.as_str()), m as% u32);
+                }
+            }
+            Option.None => {}
+        }
+    }
+    return Result.Ok(out);
+}
+
+fn op_bdc_mcid(
+    store: &types.CosStore,
+    op: &stream.ContentOp,
+    prop_mcids: &map.HashMap<string.String, u32>,
+) -> Option<u32> {
+    if op.operands.len() < 2 {
+        return Option.None;
+    }
+    let pid = op.operands[1];
+    match store.get(pid) {
+        types.CosObj.Dict(_) => {
+            match store.dict_get_int(pid, "MCID") {
+                Option.Some(m) => {
+                    if m >= 0 && m <= 0xFFFF_FFFF {
+                        return Option.Some(m as% u32);
+                    }
+                    return Option.None;
+                }
+                Option.None => { return Option.None; }
+            }
+        }
+        types.CosObj.Name(nm) => {
+            match prop_mcids.get(nm) {
+                Option.Some(m) => { return Option.Some(*m); }
+                Option.None => { return Option.None; }
+            }
+        }
+        _ => { return Option.None; }
+    }
+}
+
+fn collect_present_page_mcids(
+    store: &types.CosStore,
+    parsed_ops: &[stream.ContentOp],
+    prop_mcids: &map.HashMap<string.String, u32>,
+) -> map.HashMap<u32, bool> {
+    let mut present = map.HashMap::<u32, bool>.new();
+    for op in parsed_ops {
+        if op.operator.as_str().eq("BDC") {
+            match op_bdc_mcid(store, op, prop_mcids) {
+                Option.Some(m) => {
+                    let _ = present.insert(m, true);
+                }
+                Option.None => {}
+            }
+        }
+    }
+    return present;
+}
+
+fn page_box_size(d: &mut doc.PdfDocument, page_id: idx.Id<types.ObjSlot>, inherited_mb: Option<idx.Id<types.ObjSlot>>, inherited_cb: Option<idx.Id<types.ObjSlot>>) -> (f64, f64) {
+    let box_raw_opt = match d.store.dict_get(page_id, "CropBox") {
+        Option.Some(r) => Option.Some(r),
+        Option.None => match inherited_cb {
+            Option.Some(r) => Option.Some(r),
+            Option.None => match d.store.dict_get(page_id, "MediaBox") {
+                Option.Some(r) => Option.Some(r),
+                Option.None => inherited_mb,
+            },
+        },
+    };
+    let Option.Some(box_raw) = box_raw_opt else {
+        return (612.0, 792.0);
+    };
+    let Result.Ok(bid) = d.resolve_obj_id(box_raw) else {
+        return (612.0, 792.0);
+    };
+    let mut vals: [f64; 4] = [0.0, 0.0, 612.0, 792.0];
+    let mut ok = false;
+    match d.store.get(bid) {
+        types.CosObj.Array(arr) => {
+            if arr.len() >= 4 {
+                ok = true;
+                for i in 0..4usize {
+                    match d.store.obj_as_f64(arr[i]) {
+                        Option.Some(v) => { vals[i] = v; }
+                        Option.None => { ok = false; }
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    if !ok {
+        return (612.0, 792.0);
+    }
+    let w = (vals[2] - vals[0]).abs();
+    let h = (vals[3] - vals[1]).abs();
+    if w > 1.0 && h > 1.0 {
+        return (w, h);
+    }
+    return (612.0, 792.0);
+}
+
+rec fn collect_cell_mcids_rec(
+    tree: &tagged.StructTree,
+    attrs: &[tagged.TableElemAttr],
+    elem_idx: usize,
+    target_page_idx: usize,
+    table_eff_page: Option<usize>,
+    present_mcids: &map.HashMap<u32, bool>,
+    para_group: u32,
+    next_para_group: &mut u32,
+    out: &mut vec.Vec<CellMcidRef>,
+    has_other_page_mcid: &mut bool,
+    depth: u32,
+) {
+    if depth > 48 || elem_idx >= tree.elems.len() {
+        return;
+    }
+    let el = &tree.elems[elem_idx];
+    let at = &attrs[elem_idx];
+    let mut cur_group = para_group;
+    if depth > 0 && is_block_para_role(el.role.as_str()) {
+        cur_group = *next_para_group;
+        *next_para_group = *next_para_group + 1;
+    }
+    for mp in &at.mcid_pages {
+        let opt_pg = mp.0;
+        let mcid = mp.1;
+        let mut matches_target = false;
+        match opt_pg {
+            Option.Some(pg) => {
+                if pg != target_page_idx {
+                    *has_other_page_mcid = true;
+                } else {
+                    matches_target = present_mcids.contains_key(&mcid);
+                }
+            }
+            Option.None => {
+                let tbl_ok = match table_eff_page {
+                    Option.Some(tpg) => tpg == target_page_idx,
+                    Option.None => true,
+                };
+                matches_target = tbl_ok && present_mcids.contains_key(&mcid);
+            }
+        }
+        if matches_target {
+            let mut dup = false;
+            for existing in &*out {
+                if existing.mcid == mcid {
+                    dup = true;
+                    break;
+                }
+            }
+            if !dup {
+                out.push(CellMcidRef.{ mcid: mcid, para_group: cur_group });
+            }
+        }
+    }
+    for child in &el.children {
+        collect_cell_mcids_rec(
+            tree,
+            attrs,
+            *child,
+            target_page_idx,
+            table_eff_page,
+            present_mcids,
+            cur_group,
+            next_para_group,
+            out,
+            has_other_page_mcid,
+            depth + 1,
+        );
+    }
+}
+
+fn collect_table_rows(tree: &tagged.StructTree, table_idx: usize) -> vec.Vec<usize> {
+    let mut rows = vec.Vec::<usize>.new();
+    if table_idx >= tree.elems.len() {
+        return rows;
+    }
+    for child in &tree.elems[table_idx].children {
+        let cidx = *child;
+        if cidx >= tree.elems.len() {
+            continue;
+        }
+        let crole = tree.elems[cidx].role.as_str();
+        if crole.eq("TR") {
+            rows.push(cidx);
+        } else if is_table_section_role(crole) {
+            for grand in &tree.elems[cidx].children {
+                let gidx = *grand;
+                if gidx < tree.elems.len() && tree.elems[gidx].role.as_str().eq("TR") {
+                    rows.push(gidx);
+                }
+            }
+        }
+    }
+    return rows;
+}
+
+fn extract_table_topologies(
+    tree: &tagged.StructTree,
+    attrs: &[tagged.TableElemAttr],
+    target_page_idx: usize,
+    present_mcids: &map.HashMap<u32, bool>,
+) -> vec.Vec<TableTopology> {
+    let mut out = vec.Vec::<TableTopology>.new();
+    for tidx in 0..tree.elems.len() {
+        if !tree.elems[tidx].role.as_str().eq("Table") {
+            continue;
+        }
+        let table_eff_page = attrs[tidx].eff_page_index;
+        let raw_rows = collect_table_rows(tree, tidx);
+        if raw_rows.is_empty() {
+            continue;
+        }
+
+        // First scan all rows to determine whether this table spans multiple pages.
+        let mut table_has_other_page = false;
+        let mut row_kept_flags = vec.Vec::<bool>.with_capacity(raw_rows.len());
+        let mut row_cell_elems = vec.Vec::<vec.Vec<usize>>.with_capacity(raw_rows.len());
+        let mut row_cell_mcids = vec.Vec::<vec.Vec<vec.Vec<CellMcidRef>>>.with_capacity(raw_rows.len());
+        let mut any_row_on_target = false;
+
+        for r_ptr in &raw_rows {
+            let r_elem = *r_ptr;
+            let mut c_elems = vec.Vec::<usize>.new();
+            let mut c_mcids = vec.Vec::<vec.Vec<CellMcidRef>>.new();
+            let mut row_has_target_mcid = false;
+            let mut row_has_other_page = false;
+            let row_eff_pg = attrs[r_elem].eff_page_index;
+            let row_matches_target = match row_eff_pg {
+                Option.Some(rpg) => rpg == target_page_idx,
+                Option.None => false,
+            };
+            if row_eff_pg.is_some() && !row_matches_target {
+                row_has_other_page = true;
+            }
+
+            for child in &tree.elems[r_elem].children {
+                let cidx = *child;
+                if cidx >= tree.elems.len() {
+                    continue;
+                }
+                let crole = tree.elems[cidx].role.as_str();
+                if !crole.eq("TH") && !crole.eq("TD") {
+                    continue;
+                }
+                let mut mcids = vec.Vec::<CellMcidRef>.new();
+                let mut next_group: u32 = 1;
+                let mut cell_other_page = false;
+                collect_cell_mcids_rec(
+                    tree,
+                    attrs,
+                    cidx,
+                    target_page_idx,
+                    table_eff_page,
+                    present_mcids,
+                    0,
+                    &mut next_group,
+                    &mut mcids,
+                    &mut cell_other_page,
+                    0,
+                );
+                if cell_other_page {
+                    row_has_other_page = true;
+                }
+                if !mcids.is_empty() {
+                    row_has_target_mcid = true;
+                }
+                c_elems.push(cidx);
+                c_mcids.push(mcids);
+            }
+            if row_has_other_page {
+                table_has_other_page = true;
+            }
+            let keep = row_has_target_mcid || row_matches_target;
+            if keep {
+                any_row_on_target = true;
+            }
+            row_kept_flags.push(keep);
+            row_cell_elems.push(c_elems);
+            row_cell_mcids.push(c_mcids);
+        }
+
+        if !any_row_on_target {
+            continue;
+        }
+        // Keep empty rows too if the entire table sits on target_page_idx.
+        if !table_has_other_page {
+            for ri in 0..row_kept_flags.len() {
+                if !row_cell_elems[ri].is_empty() {
+                    row_kept_flags[ri] = true;
+                }
+            }
+        }
+
+        let mut kept_row_elems = vec.Vec::<usize>.new();
+        let mut kept_row_bboxes = vec.Vec::<Option<ops.Rect>>.new();
+        let mut kept_cell_elems = vec.Vec::<vec.Vec<usize>>.new();
+        let mut kept_cell_mcids = vec.Vec::<vec.Vec<vec.Vec<CellMcidRef>>>.new();
+        for ri in 0..raw_rows.len() {
+            if row_kept_flags[ri] && !row_cell_elems[ri].is_empty() {
+                let re = raw_rows[ri];
+                kept_row_elems.push(re);
+                kept_row_bboxes.push(attrs[re].bbox);
+                let moved_ce = mem.replace(&mut row_cell_elems[ri], vec.Vec::<usize>.new());
+                let moved_cm = mem.replace(&mut row_cell_mcids[ri], vec.Vec::<vec.Vec<CellMcidRef>>.new());
+                kept_cell_elems.push(moved_ce);
+                kept_cell_mcids.push(moved_cm);
+            }
+        }
+        let num_rows = kept_row_elems.len();
+        if num_rows == 0 {
+            continue;
+        }
+
+        // Assign 2D grid coordinates using an occupancy table.
+        let mut occupied = vec.Vec::<vec.Vec<bool>>.with_capacity(num_rows);
+        for _ in 0..num_rows {
+            occupied.push(vec.Vec::<bool>.new());
+        }
+        let mut max_cols: usize = 0;
+        let mut cells = vec.Vec::<CellTopology>.new();
+
+        for r in 0..num_rows {
+            let mut c: usize = 0;
+            for ci in 0..kept_cell_elems[r].len() {
+                while c < occupied[r].len() && occupied[r][c] {
+                    c = c + 1;
+                }
+                let ce = kept_cell_elems[r][ci];
+                let cs = (attrs[ce].col_span.max(1) as usize).min(64);
+                let rs_raw = (attrs[ce].row_span.max(1) as usize).min(256);
+                let rs = rs_raw.min(num_rows - r).max(1);
+                let end_c = c + cs;
+                if end_c > max_cols {
+                    max_cols = end_c;
+                }
+                for rr in r..(r + rs) {
+                    while occupied[rr].len() < end_c {
+                        occupied[rr].push(false);
+                    }
+                    for cc in c..end_c {
+                        occupied[rr][cc] = true;
+                    }
+                }
+                let moved_m = mem.replace(&mut kept_cell_mcids[r][ci], vec.Vec::<CellMcidRef>.new());
+                cells.push(CellTopology.{
+                    elem_idx: ce,
+                    row_elem_idx: kept_row_elems[r],
+                    row: r as% u32,
+                    col: c as% u32,
+                    row_span: rs as% u32,
+                    col_span: cs as% u32,
+                    bbox_attr: attrs[ce].bbox,
+                    mcids: moved_m,
+                });
+                c = end_c;
+            }
+        }
+
+        if max_cols == 0 || cells.is_empty() {
+            continue;
+        }
+        out.push(TableTopology.{
+            struct_elem_idx: tidx as% u32,
+            table_bbox_attr: attrs[tidx].bbox,
+            num_rows: num_rows as% u32,
+            num_cols: max_cols as% u32,
+            row_elem_idxs: kept_row_elems,
+            row_bbox_attrs: kept_row_bboxes,
+            cells: cells,
+        });
+    }
+    return out;
+}
+
+fn update_fill_color_op(
+    store: &types.CosStore,
+    op: &stream.ContentOp,
+    fill_rgb: &mut (f64, f64, f64),
+) {
+    let nm = op.operator.as_str();
+    if nm.eq("g") && !op.operands.is_empty() {
+        let g = redact.op_f64(store, op, 0, 0.0).clamp(0.0, 1.0);
+        *fill_rgb = (g, g, g);
+    } else if nm.eq("rg") && op.operands.len() >= 3 {
+        let r = redact.op_f64(store, op, 0, 0.0).clamp(0.0, 1.0);
+        let g = redact.op_f64(store, op, 1, 0.0).clamp(0.0, 1.0);
+        let b = redact.op_f64(store, op, 2, 0.0).clamp(0.0, 1.0);
+        *fill_rgb = (r, g, b);
+    } else if nm.eq("k") && op.operands.len() >= 4 {
+        let c = redact.op_f64(store, op, 0, 0.0).clamp(0.0, 1.0) as~ f32;
+        let m = redact.op_f64(store, op, 1, 0.0).clamp(0.0, 1.0) as~ f32;
+        let y = redact.op_f64(store, op, 2, 0.0).clamp(0.0, 1.0) as~ f32;
+        let k = redact.op_f64(store, op, 3, 0.0).clamp(0.0, 1.0) as~ f32;
+        let (r, g, b) = eval.cmyk_to_rgb_f32(c, m, y, k);
+        *fill_rgb = (r as f64, g as f64, b as f64);
+    } else if (nm.eq("sc") || nm.eq("scn")) {
+        let mut n = op.operands.len();
+        if n > 0 {
+            if redact.op_name(store, op, n - 1).is_some() {
+                n = n - 1;
+            }
+        }
+        if n == 1 {
+            let g = redact.op_f64(store, op, 0, 0.0).clamp(0.0, 1.0);
+            *fill_rgb = (g, g, g);
+        } else if n == 3 {
+            let r = redact.op_f64(store, op, 0, 0.0).clamp(0.0, 1.0);
+            let g = redact.op_f64(store, op, 1, 0.0).clamp(0.0, 1.0);
+            let b = redact.op_f64(store, op, 2, 0.0).clamp(0.0, 1.0);
+            *fill_rgb = (r, g, b);
+        } else if n == 4 {
+            let c = redact.op_f64(store, op, 0, 0.0).clamp(0.0, 1.0) as~ f32;
+            let m = redact.op_f64(store, op, 1, 0.0).clamp(0.0, 1.0) as~ f32;
+            let y = redact.op_f64(store, op, 2, 0.0).clamp(0.0, 1.0) as~ f32;
+            let k = redact.op_f64(store, op, 3, 0.0).clamp(0.0, 1.0) as~ f32;
+            let (r, g, b) = eval.cmyk_to_rgb_f32(c, m, y, k);
+            *fill_rgb = (r as f64, g as f64, b as f64);
+        }
+    }
+}
+
+fn active_mc_mcid(mc_stack: &[McStackEntry]) -> Option<u32> {
+    let mut i = mc_stack.len();
+    while i > 0 {
+        i = i - 1;
+        if mc_stack[i].is_artifact {
+            return Option.None;
+        }
+        if mc_stack[i].mcid.is_some() {
+            return mc_stack[i].mcid;
+        }
+    }
+    return Option.None;
+}
+
+fn push_utf8_char_for_glyph(
+    raw_slice: &[u8],
+    fm_opt: Option<&redact.FontMetric>,
+    is_valid_utf8_whole: bool,
+    winansi_tbl: &[u32],
+    out: &mut vec.Vec<u8>,
+) {
+    match fm_opt {
+        Option.Some(fm) => {
+            match &fm.to_unicode {
+                Option.Some(cmap) => {
+                    let s = cmap.decode_bytes(raw_slice);
+                    out.extend_from_slice(s.as_bytes());
+                    return;
+                }
+                Option.None => {}
+            }
+        }
+        Option.None => {}
+    }
+    if is_valid_utf8_whole {
+        out.extend_from_slice(raw_slice);
+        return;
+    }
+    for b_ref in raw_slice {
+        let b = *b_ref as usize;
+        let cp = if b < winansi_tbl.len() && winansi_tbl[b] != 0 then winansi_tbl[b] else (b as% u32);
+        if cp < 0x80 {
+            out.push(cp as% u8);
+        } else if cp < 0x800 {
+            out.push((0xC0 | (cp >> 6)) as% u8);
+            out.push((0x80 | (cp & 0x3F)) as% u8);
+        } else if cp < 0x10000 {
+            out.push((0xE0 | (cp >> 12)) as% u8);
+            out.push((0x80 | ((cp >> 6) & 0x3F)) as% u8);
+            out.push((0x80 | (cp & 0x3F)) as% u8);
+        }
+    }
+}
+
+fn is_only_ascii_space_bytes(b: &[u8]) -> bool {
+    if b.len() == 0 {
+        return true;
+    }
+    for ch in b {
+        let c = *ch;
+        if c != 0x20 && c != 0x09 && c != 0x0A && c != 0x0D {
+            return false;
+        }
+    }
+    return true;
+}
+
+fn cell_text_ends_with_ws(s: &string.String) -> bool {
+    let b = s.as_bytes();
+    if b.len() == 0 {
+        return true;
+    }
+    let last = b[b.len() - 1];
+    return last == chars.SPACE || last == chars.LF || last == chars.CR || last == 0x09;
+}
+
+fn ensure_para_segment_idx(cell: &mut CellAnalysis, para_group: u32) -> usize {
+    for i in 0..cell.para_segments.len() {
+        if cell.para_segments[i].para_group == para_group {
+            return i;
+        }
+    }
+    let idx = cell.para_segments.len();
+    cell.para_segments.push(ParaSegment.{
+        para_group: para_group,
+        text: string.String.new(),
+        emc_op_idx: Option.None,
+    });
+    return idx;
+}
+
+fn cell_para_append_space(cell: &mut CellAnalysis, para_group: u32) {
+    let idx = ensure_para_segment_idx(cell, para_group);
+    if !cell_text_ends_with_ws(&cell.para_segments[idx].text) {
+        cell.para_segments[idx].text.push(' ');
+    }
+}
+
+fn cell_para_append_str(cell: &mut CellAnalysis, para_group: u32, s: &str) {
+    let idx = ensure_para_segment_idx(cell, para_group);
+    cell.para_segments[idx].text.push_str(s);
+}
+
+fn strip_trailing_soft_hyphen_in(s: &mut string.String) {
+    let b = s.as_bytes();
+    if b.len() >= 2 && b[b.len() - 2] == 0xC2 && b[b.len() - 1] == 0xAD {
+        let copied_bytes = vec.Vec::<u8>.from_slice(&b[0..(b.len() - 2)]);
+        match string.String.from_utf8(copied_bytes) {
+            Result.Ok(ns) => { *s = ns; }
+            Result.Err(_) => {}
+        }
+    }
+}
+
+fn cell_para_strip_trailing_soft_hyphen(cell: &mut CellAnalysis, para_group: u32) {
+    let idx = ensure_para_segment_idx(cell, para_group);
+    strip_trailing_soft_hyphen_in(&mut cell.para_segments[idx].text);
+}
+
+fn cell_text_append_space(cell: &mut CellAnalysis) {
+    if !cell_text_ends_with_ws(&cell.text) {
+        cell.text.push(' ');
+    }
+}
+
+fn cell_text_strip_trailing_soft_hyphen(cell: &mut CellAnalysis) {
+    strip_trailing_soft_hyphen_in(&mut cell.text);
+}
+
+fn cell_record_style(
+    cell: &mut CellAnalysis,
+    font_name: &str,
+    eff_fs: f64,
+    fill_rgb: (f64, f64, f64),
+) {
+    let fs_round = (eff_fs * 10.0).round() * 0.1;
+    for entry in &mut cell.style_counts {
+        if entry.0.as_str().eq(font_name)
+            && (entry.1 - fs_round).abs() <= 0.25
+            && (entry.2 - fill_rgb.0).abs() <= 0.02
+            && (entry.3 - fill_rgb.1).abs() <= 0.02
+            && (entry.4 - fill_rgb.2).abs() <= 0.02 {
+            entry.5 = entry.5 + 1;
+            return;
+        }
+    }
+    cell.style_counts.push((
+        string.String.from_str(font_name),
+        fs_round,
+        fill_rgb.0,
+        fill_rgb.1,
+        fill_rgb.2,
+        1usize,
+    ));
+}
+
+fn cell_record_line_span(cell: &mut CellAnalysis, base_y: f64, bx0: f64, bx1: f64) {
+    for ent in &mut cell.line_spans {
+        if (ent.0 - base_y).abs() <= 1.2 {
+            ent.1 = ent.1.min(bx0);
+            ent.2 = ent.2.max(bx1);
+            return;
+        }
+    }
+    cell.line_spans.push((base_y, bx0, bx1));
+}
+
+fn is_ctm_axis_aligned_table(ctm: [f64; 6]) -> bool {
+    return ctm[1].abs() <= 1.0e-4
+        && ctm[2].abs() <= 1.0e-4
+        && ctm[0].abs() >= 1.0e-6
+        && ctm[3].abs() >= 1.0e-6;
+}
+
+fn consume_cell_text_bytes(
+    raw: &[u8],
+    fm_opt: Option<&redact.FontMetric>,
+    gs: &redact.GState,
+    fill_rgb: (f64, f64, f64),
+    origin_tm: [f64; 6],
+    para_group: u32,
+    winansi_tbl: &[u32],
+    local_x: &mut f64,
+    cell: &mut CellAnalysis,
+    non_axis_aligned: &mut bool,
+) {
+    if !is_ctm_axis_aligned_table(gs.ctm) {
+        *non_axis_aligned = true;
+    }
+    let mut is_type0 = false;
+    match fm_opt {
+        Option.Some(fm) => { is_type0 = fm.is_type0; }
+        Option.None => {}
+    }
+    let step: usize = if is_type0 then 2 else 1;
+    let h_scale = gs.t_h / 100.0;
+    let fs = gs.font_size;
+    let trm = redact.mat_mul(gs.ctm, origin_tm);
+    let (glyph_y0, glyph_y1) = redact.glyph_y_extent(fm_opt);
+    let is_valid_utf8_whole = string.valid_utf8(raw);
+
+    let mut pos: usize = 0;
+    let mut gbuf = vec.Vec::<u8>.with_capacity(8);
+    while pos + step <= raw.len() {
+        let mut code: u16 = raw[pos] as u16;
+        if is_type0 {
+            code = ((raw[pos] as u16) << 8) | (raw[pos + 1] as u16);
+        }
+        let w_em = match fm_opt {
+            Option.Some(fm) => fm.width_em(code),
+            Option.None => redact.default_helvetica_width(code as u32),
+        };
+        let word_sp = if !is_type0 && code == 0x20 then gs.t_w else 0.0;
+        let adv_u = ((w_em * 0.001) * fs + gs.t_c + word_sp) * h_scale;
+        let g_w = if adv_u > 0.0 then adv_u else (fs * 0.5 * h_scale);
+
+        let gx0 = *local_x;
+        let gy0 = gs.t_rise + glyph_y0 * fs;
+        let gx1 = *local_x + g_w;
+        let gy1 = gs.t_rise + glyph_y1 * fs;
+        let (bx0, by0, bx1, by1) = redact.transform_aabb(trm, gx0, gy0, gx1, gy1);
+        let (base_x, base_y) = redact.mat_apply(trm, gx0, gs.t_rise);
+        let (end_x, _) = redact.mat_apply(trm, gx0 + adv_u, gs.t_rise);
+        let (top_x, top_y) = redact.mat_apply(trm, gx0, gs.t_rise + fs);
+        let dx_fs = top_x - base_x;
+        let dy_fs = top_y - base_y;
+        let eff_fs = (dx_fs * dx_fs + dy_fs * dy_fs).sqrt().max(1.0);
+
+        gbuf.clear();
+        push_utf8_char_for_glyph(&raw[pos..(pos + step)], fm_opt, is_valid_utf8_whole, winansi_tbl, &mut gbuf);
+        let is_ws = is_only_ascii_space_bytes(gbuf.as_slice());
+
+        if is_ws {
+            if !cell.text.is_empty() {
+                cell_text_append_space(cell);
+                if cell.has_prev_glyph && para_group == cell.prev_para_group {
+                    cell_para_append_space(cell, para_group);
+                }
+            }
+        } else {
+            if cell.has_prev_glyph {
+                if para_group != cell.prev_para_group {
+                    // Trim trailing space before hard paragraph break.
+                    let tb = cell.text.as_bytes();
+                    if tb.len() > 0 && tb[tb.len() - 1] == chars.SPACE {
+                        let copied_bytes = vec.Vec::<u8>.from_slice(&tb[0..(tb.len() - 1)]);
+                        match string.String.from_utf8(copied_bytes) {
+                            Result.Ok(ns) => { cell.text = ns; }
+                            Result.Err(_) => {}
+                        }
+                    }
+                    if !cell.text.is_empty() {
+                        cell.text.push('\n');
+                    }
+                } else {
+                    let dy = (base_y - cell.prev_base_y).abs();
+                    if dy > 0.35 * eff_fs.max(cell.prev_eff_fs) {
+                        let tb = cell.text.as_bytes();
+                        let had_soft_hyphen = tb.len() >= 2 && tb[tb.len() - 2] == 0xC2 && tb[tb.len() - 1] == 0xAD;
+                        if had_soft_hyphen {
+                            cell_text_strip_trailing_soft_hyphen(cell);
+                            cell_para_strip_trailing_soft_hyphen(cell, para_group);
+                        } else {
+                            cell_text_append_space(cell);
+                            cell_para_append_space(cell, para_group);
+                        }
+                    } else if base_x - cell.prev_end_x > 0.20 * eff_fs {
+                        cell_text_append_space(cell);
+                        cell_para_append_space(cell, para_group);
+                    }
+                }
+            }
+
+            match string.String.from_utf8(vec.Vec.from_slice(gbuf.as_slice())) {
+                Result.Ok(gs_str) => {
+                    cell.text.push_str(gs_str.as_str());
+                    cell_para_append_str(cell, para_group, gs_str.as_str());
+                }
+                Result.Err(_) => {}
+            }
+
+            if !cell.has_text_bbox {
+                cell.has_text_bbox = true;
+                cell.tx0 = bx0;
+                cell.ty0 = by0;
+                cell.tx1 = bx1;
+                cell.ty1 = by1;
+            } else {
+                cell.tx0 = cell.tx0.min(bx0);
+                cell.ty0 = cell.ty0.min(by0);
+                cell.tx1 = cell.tx1.max(bx1);
+                cell.ty1 = cell.ty1.max(by1);
+            }
+            if !cell.has_top_baseline || base_y > cell.top_baseline_y {
+                cell.has_top_baseline = true;
+                cell.top_baseline_y = base_y;
+            }
+            cell_record_line_span(cell, base_y, bx0, bx1);
+            cell_record_style(cell, gs.font_name.as_str(), eff_fs, fill_rgb);
+            if trm[0] > 1.0e-6 && trm[3] > 1.0e-6 && trm[1].abs() < 1.0e-3 {
+                cell.skew_sum = cell.skew_sum + (trm[2] / trm[3]);
+                cell.skew_count = cell.skew_count + 1;
+            }
+            cell.prev_para_group = para_group;
+            cell.has_prev_glyph = true;
+            cell.prev_base_y = base_y;
+            cell.prev_end_x = end_x;
+            cell.prev_eff_fs = eff_fs;
+        }
+
+        *local_x = *local_x + adv_u;
+        pos = pos + step;
+    }
+}
+
+fn push_geom_from_path(
+    store: &types.CosStore,
+    parsed_ops: &[stream.ContentOp],
+    pending: &[usize],
+    paint_name: &str,
+    has_clip: bool,
+    ctm: [f64; 6],
+    line_width: f64,
+    page_w: f64,
+    page_h: f64,
+    h_segs: &mut vec.Vec<GeomSegment>,
+    v_segs: &mut vec.Vec<GeomSegment>,
+) {
+    let is_fill = redact.op_fills_path(paint_name);
+    let is_stroke = redact.op_strokes_path(paint_name);
+    let mut cur_x: f64 = 0.0;
+    let mut cur_y: f64 = 0.0;
+    let mut sub_x: f64 = 0.0;
+    let mut sub_y: f64 = 0.0;
+    let mut have_pt = false;
+
+    for oi in pending {
+        let op = &parsed_ops[*oi];
+        let nm = op.operator.as_str();
+        if nm.eq("re") && op.operands.len() >= 4 {
+            let rx = redact.op_f64(store, op, 0, 0.0);
+            let ry = redact.op_f64(store, op, 1, 0.0);
+            let rw = redact.op_f64(store, op, 2, 0.0);
+            let rh = redact.op_f64(store, op, 3, 0.0);
+            let (px0, py0, px1, py1) = redact.transform_aabb(ctm, rx, ry, rx + rw, ry + rh);
+            let pw = px1 - px0;
+            let ph = py1 - py0;
+            if pw >= page_w * 0.92 && ph >= page_h * 0.92 {
+                continue;
+            }
+            if is_fill && !is_stroke && ph <= THIN_RULE_MAX_PT && pw >= 6.0 {
+                h_segs.push(GeomSegment.{ coord: (py0 + py1) * 0.5, thickness: ph, span_min: px0, span_max: px1, weight: pw * 2.0 });
+            } else if is_fill && !is_stroke && pw <= THIN_RULE_MAX_PT && ph >= 6.0 {
+                v_segs.push(GeomSegment.{ coord: (px0 + px1) * 0.5, thickness: pw, span_min: py0, span_max: py1, weight: ph * 2.0 });
+            } else if pw > THIN_RULE_MAX_PT && ph > THIN_RULE_MAX_PT && (is_fill || is_stroke || has_clip) {
+                let w_mul: f64 = if is_stroke then 1.5 else if is_fill then 1.0 else 0.7;
+                h_segs.push(GeomSegment.{ coord: py0, thickness: 0.0, span_min: px0, span_max: px1, weight: pw * w_mul });
+                h_segs.push(GeomSegment.{ coord: py1, thickness: 0.0, span_min: px0, span_max: px1, weight: pw * w_mul });
+                v_segs.push(GeomSegment.{ coord: px0, thickness: 0.0, span_min: py0, span_max: py1, weight: ph * w_mul });
+                v_segs.push(GeomSegment.{ coord: px1, thickness: 0.0, span_min: py0, span_max: py1, weight: ph * w_mul });
+            }
+            cur_x = rx;
+            cur_y = ry;
+            sub_x = rx;
+            sub_y = ry;
+            have_pt = true;
+        } else if nm.eq("m") && op.operands.len() >= 2 {
+            cur_x = redact.op_f64(store, op, 0, 0.0);
+            cur_y = redact.op_f64(store, op, 1, 0.0);
+            sub_x = cur_x;
+            sub_y = cur_y;
+            have_pt = true;
+        } else if nm.eq("l") && op.operands.len() >= 2 {
+            let nx = redact.op_f64(store, op, 0, cur_x);
+            let ny = redact.op_f64(store, op, 1, cur_y);
+            if have_pt && is_stroke {
+                let (ax, ay) = redact.mat_apply(ctm, cur_x, cur_y);
+                let (bx, by) = redact.mat_apply(ctm, nx, ny);
+                if (by - ay).abs() < 0.5 && (bx - ax).abs() >= 6.0 {
+                    let sx0 = ax.min(bx);
+                    let sx1 = ax.max(bx);
+                    if sx1 - sx0 < page_w * 0.92 {
+                        h_segs.push(GeomSegment.{ coord: (ay + by) * 0.5, thickness: line_width, span_min: sx0, span_max: sx1, weight: (sx1 - sx0) * 2.0 });
+                    }
+                } else if (bx - ax).abs() < 0.5 && (by - ay).abs() >= 6.0 {
+                    let sy0 = ay.min(by);
+                    let sy1 = ay.max(by);
+                    if sy1 - sy0 < page_h * 0.92 {
+                        v_segs.push(GeomSegment.{ coord: (ax + bx) * 0.5, thickness: line_width, span_min: sy0, span_max: sy1, weight: (sy1 - sy0) * 2.0 });
+                    }
+                }
+            }
+            cur_x = nx;
+            cur_y = ny;
+            have_pt = true;
+        } else if nm.eq("h") && have_pt && is_stroke {
+            let (ax, ay) = redact.mat_apply(ctm, cur_x, cur_y);
+            let (bx, by) = redact.mat_apply(ctm, sub_x, sub_y);
+            if (by - ay).abs() < 0.5 && (bx - ax).abs() >= 6.0 {
+                let sx0 = ax.min(bx);
+                let sx1 = ax.max(bx);
+                if sx1 - sx0 < page_w * 0.92 {
+                    h_segs.push(GeomSegment.{ coord: (ay + by) * 0.5, thickness: line_width, span_min: sx0, span_max: sx1, weight: (sx1 - sx0) * 2.0 });
+                }
+            } else if (bx - ax).abs() < 0.5 && (by - ay).abs() >= 6.0 {
+                let sy0 = ay.min(by);
+                let sy1 = ay.max(by);
+                if sy1 - sy0 < page_h * 0.92 {
+                    v_segs.push(GeomSegment.{ coord: (ax + bx) * 0.5, thickness: line_width, span_min: sy0, span_max: sy1, weight: (sy1 - sy0) * 2.0 });
+                }
+            }
+            cur_x = sub_x;
+            cur_y = sub_y;
+        }
+    }
+}
+
+fn sort_f64_asc(vals: &mut [f64]) {
+    let n = vals.len();
+    for i in 1..n {
+        let key = vals[i];
+        let mut j = i;
+        while j > 0 && vals[j - 1] > key {
+            vals[j] = vals[j - 1];
+            j = j - 1;
+        }
+        vals[j] = key;
+    }
+}
+
+fn compute_median_leading(baselines: &mut [f64], fallback: f64) -> f64 {
+    if baselines.len() < 2 {
+        return fallback;
+    }
+    sort_f64_asc(baselines);
+    let mut diffs = vec.Vec::<f64>.new();
+    for i in 1..baselines.len() {
+        let d = baselines[i] - baselines[i - 1];
+        if d > 1.0 && d < fallback * 4.0 {
+            diffs.push(d);
+        }
+    }
+    if diffs.is_empty() {
+        return fallback;
+    }
+    sort_f64_asc(diffs.as_mut_slice());
+    return diffs[diffs.len() / 2];
+}
+
+fn best_segment_in_range(
+    segs: &[GeomSegment],
+    lo: f64,
+    hi: f64,
+    ortho_lo: f64,
+    ortho_hi: f64,
+    prefer_lo: bool,
+    prefer_hi: bool,
+) -> Option<f64> {
+    // Cluster nearby coordinates within 1.0pt and pick the highest-weight cluster.
+    let mut cands = vec.Vec::<(f64, f64)>.new(); // (coord_weighted_sum, weight_sum)
+    for seg in segs {
+        if seg.coord < lo || seg.coord > hi {
+            continue;
+        }
+        if seg.span_max < ortho_lo || seg.span_min > ortho_hi {
+            continue;
+        }
+        let mut merged = false;
+        for c in &mut cands {
+            let avg = c.0 / c.1;
+            if (avg - seg.coord).abs() <= 1.0 {
+                c.0 = c.0 + seg.coord * seg.weight;
+                c.1 = c.1 + seg.weight;
+                merged = true;
+                break;
+            }
+        }
+        if !merged {
+            cands.push((seg.coord * seg.weight, seg.weight));
+        }
+    }
+    if cands.is_empty() {
+        return Option.None;
+    }
+    let mut best_coord = cands[0].0 / cands[0].1;
+    let mut best_score = cands[0].1;
+    for i in 1..cands.len() {
+        let coord = cands[i].0 / cands[i].1;
+        let w = cands[i].1;
+        let better = if prefer_lo
+            then (w > best_score * 1.15 || ((w >= best_score * 0.85) && coord < best_coord))
+            else if prefer_hi
+            then (w > best_score * 1.15 || ((w >= best_score * 0.85) && coord > best_coord))
+            else (w > best_score);
+        if better {
+            best_score = w;
+            best_coord = coord;
+        }
+    }
+    return Option.Some(best_coord);
+}
+
+fn solve_col_x(
+    topo: &TableTopology,
+    cells: &[CellAnalysis],
+    h_segs: &[GeomSegment],
+    v_segs: &[GeomSegment],
+    hx0: f64,
+    hy0: f64,
+    hx1: f64,
+    hy1: f64,
+) -> vec.Vec<f64> {
+    let nc = topo.num_cols as usize;
+    let mut col_x = vec.Vec.filled(nc + 1, 0.0f64);
+    let mut resolved = vec.Vec.filled(nc + 1, false);
+    let ortho_lo = hy0 - 36.0;
+    let ortho_hi = hy1 + 36.0;
+
+    // Outer left col_x[0]
+    let mut left_min = hx0;
+    let mut has_left_text = false;
+    for i in 0..topo.cells.len() {
+        if topo.cells[i].col == 0 && cells[i].has_text_bbox {
+            if !has_left_text || cells[i].tx0 < left_min {
+                left_min = cells[i].tx0;
+                has_left_text = true;
+            }
+        }
+    }
+    match topo.table_bbox_attr {
+        Option.Some(tb) => {
+            col_x[0] = tb.llx;
+            resolved[0] = true;
+        }
+        Option.None => {
+            match best_segment_in_range(v_segs, left_min - 36.0, left_min + 2.0, ortho_lo, ortho_hi, true, false) {
+                Option.Some(vx) => {
+                    col_x[0] = vx;
+                    resolved[0] = true;
+                }
+                Option.None => {
+                    // Try leftmost endpoint of horizontal rules overlapping the table.
+                    let mut found_end = false;
+                    let mut best_end = left_min;
+                    for hs in h_segs {
+                        if hs.coord >= hy0 - 36.0 && hs.coord <= hy1 + 36.0 && hs.span_min >= left_min - 36.0 && hs.span_min <= left_min + 2.0 && hs.span_max > left_min {
+                            if !found_end || hs.span_min < best_end {
+                                best_end = hs.span_min;
+                                found_end = true;
+                            }
+                        }
+                    }
+                    col_x[0] = if found_end then best_end else (left_min - 4.0);
+                    resolved[0] = true;
+                }
+            }
+        }
+    }
+
+    // Outer right col_x[nc]
+    let mut right_max = hx1;
+    let mut has_right_text = false;
+    for i in 0..topo.cells.len() {
+        if (topo.cells[i].col + topo.cells[i].col_span) as usize == nc && cells[i].has_text_bbox {
+            if !has_right_text || cells[i].tx1 > right_max {
+                right_max = cells[i].tx1;
+                has_right_text = true;
+            }
+        }
+    }
+    match topo.table_bbox_attr {
+        Option.Some(tb) => {
+            col_x[nc] = tb.urx;
+            resolved[nc] = true;
+        }
+        Option.None => {
+            let mut hrule_max_x = right_max;
+            for hs in h_segs {
+                if hs.coord >= hy0 - 36.0
+                    && hs.coord <= hy1 + 36.0
+                    && (hs.span_min - col_x[0]).abs() <= 12.0
+                    && hs.span_max >= right_max - 2.0 {
+                    if hs.span_max > hrule_max_x {
+                        hrule_max_x = hs.span_max;
+                    }
+                }
+            }
+            let r_hi = (hx1 + 48.0).max(right_max + 96.0).max(hrule_max_x + 6.0);
+            match best_segment_in_range(v_segs, right_max - 2.0, r_hi, ortho_lo, ortho_hi, false, true) {
+                Option.Some(vx) => {
+                    col_x[nc] = vx;
+                    resolved[nc] = true;
+                }
+                Option.None => {
+                    // Use rightmost endpoint of horizontal rules spanning this table.
+                    let mut found_end = false;
+                    let mut best_end = right_max;
+                    for hs in h_segs {
+                        if hs.coord >= hy0 - 36.0
+                            && hs.coord <= hy1 + 36.0
+                            && hs.span_min <= col_x[0] + 12.0
+                            && hs.span_max >= right_max - 2.0
+                            && hs.span_max <= r_hi {
+                            if !found_end || hs.span_max > best_end {
+                                best_end = hs.span_max;
+                                found_end = true;
+                            }
+                        }
+                    }
+                    col_x[nc] = if found_end then best_end else (right_max + 4.0);
+                    resolved[nc] = true;
+                }
+            }
+        }
+    }
+
+    // Interior boundaries 1..nc
+    for b in 1..nc {
+        let mut lb: f64 = -1.0e300;
+        let mut rb: f64 = 1.0e300;
+        let mut has_lb = false;
+        let mut has_rb = false;
+        for i in 0..topo.cells.len() {
+            let ct = &topo.cells[i];
+            let ca = &cells[i];
+            if !ca.has_text_bbox {
+                continue;
+            }
+            if (ct.col + ct.col_span) as usize == b {
+                if !has_lb || ca.tx1 > lb {
+                    lb = ca.tx1;
+                    has_lb = true;
+                }
+            }
+            if (ct.col as usize) == b {
+                if !has_rb || ca.tx0 < rb {
+                    rb = ca.tx0;
+                    has_rb = true;
+                }
+            }
+        }
+        if has_lb && has_rb && rb >= lb - 4.0 {
+            match best_segment_in_range(v_segs, lb - 2.0, rb + 2.0, ortho_lo, ortho_hi, false, false) {
+                Option.Some(vx) => {
+                    col_x[b] = vx;
+                    resolved[b] = true;
+                }
+                Option.None => {
+                    col_x[b] = (rb - 4.0).clamp(lb.min(rb), lb.max(rb));
+                    resolved[b] = true;
+                }
+            }
+        }
+    }
+
+    // Interpolate unresolved interior boundaries.
+    let mut i: usize = 0;
+    while i < nc {
+        let mut j = i + 1;
+        while j < nc && !resolved[j] {
+            j = j + 1;
+        }
+        if j > i + 1 {
+            let span = (j - i) as~ f64;
+            for k in (i + 1)..j {
+                let t = ((k - i) as~ f64) / span;
+                col_x[k] = col_x[i] + (col_x[j] - col_x[i]) * t;
+            }
+        }
+        i = j;
+    }
+
+    // Enforce strict ascending monotonicity.
+    for b in 1..(nc + 1) {
+        if col_x[b] < col_x[b - 1] + MIN_GRID_SPAN_PT {
+            col_x[b] = col_x[b - 1] + MIN_GRID_SPAN_PT;
+        }
+    }
+    return col_x;
+}
+
+fn solve_row_y(
+    topo: &TableTopology,
+    cells: &[CellAnalysis],
+    h_segs: &[GeomSegment],
+    v_segs: &[GeomSegment],
+    hx0: f64,
+    hy0: f64,
+    hx1: f64,
+    hy1: f64,
+) -> vec.Vec<f64> {
+    let nr = topo.num_rows as usize;
+    let mut row_y = vec.Vec.filled(nr + 1, 0.0f64);
+    let mut resolved = vec.Vec.filled(nr + 1, false);
+    let ortho_lo = hx0 - 36.0;
+    let ortho_hi = hx1 + 36.0;
+
+    // Outer top row_y[0] (max Y)
+    let mut top_max = hy1;
+    let mut has_top_text = false;
+    for i in 0..topo.cells.len() {
+        if topo.cells[i].row == 0 && cells[i].has_text_bbox {
+            if !has_top_text || cells[i].ty1 > top_max {
+                top_max = cells[i].ty1;
+                has_top_text = true;
+            }
+        }
+    }
+    match topo.table_bbox_attr {
+        Option.Some(tb) => {
+            row_y[0] = tb.ury;
+            resolved[0] = true;
+        }
+        Option.None => {
+            match best_segment_in_range(h_segs, top_max - 2.0, top_max + 36.0, ortho_lo, ortho_hi, false, true) {
+                Option.Some(hy) => {
+                    row_y[0] = hy;
+                    resolved[0] = true;
+                }
+                Option.None => {
+                    let mut found_end = false;
+                    let mut best_end = top_max;
+                    for vs in v_segs {
+                        if vs.coord >= hx0 - 36.0 && vs.coord <= hx1 + 36.0 && vs.span_max >= top_max - 2.0 && vs.span_max <= top_max + 36.0 && vs.span_min < top_max {
+                            if !found_end || vs.span_max > best_end {
+                                best_end = vs.span_max;
+                                found_end = true;
+                            }
+                        }
+                    }
+                    row_y[0] = if found_end then best_end else (top_max + 4.0);
+                    resolved[0] = true;
+                }
+            }
+        }
+    }
+
+    // Outer bottom row_y[nr] (min Y)
+    let mut bot_min = hy0;
+    let mut has_bot_text = false;
+    for i in 0..topo.cells.len() {
+        if (topo.cells[i].row + topo.cells[i].row_span) as usize == nr && cells[i].has_text_bbox {
+            if !has_bot_text || cells[i].ty0 < bot_min {
+                bot_min = cells[i].ty0;
+                has_bot_text = true;
+            }
+        }
+    }
+    match topo.table_bbox_attr {
+        Option.Some(tb) => {
+            row_y[nr] = tb.lly;
+            resolved[nr] = true;
+        }
+        Option.None => {
+            let mut vrule_min_y = bot_min;
+            for vs in v_segs {
+                if vs.coord >= hx0 - 36.0
+                    && vs.coord <= hx1 + 36.0
+                    && (vs.span_max - row_y[0]).abs() <= 12.0
+                    && vs.span_min <= bot_min + 2.0 {
+                    if vs.span_min < vrule_min_y {
+                        vrule_min_y = vs.span_min;
+                    }
+                }
+            }
+            let b_lo = (bot_min - 36.0).min(vrule_min_y - 6.0);
+            match best_segment_in_range(h_segs, b_lo, bot_min + 2.0, ortho_lo, ortho_hi, true, false) {
+                Option.Some(hy) => {
+                    row_y[nr] = hy;
+                    resolved[nr] = true;
+                }
+                Option.None => {
+                    let mut found_end = false;
+                    let mut best_end = bot_min;
+                    for vs in v_segs {
+                        if vs.coord >= hx0 - 36.0
+                            && vs.coord <= hx1 + 36.0
+                            && vs.span_min >= b_lo
+                            && vs.span_min <= bot_min + 2.0
+                            && vs.span_max > bot_min {
+                            if !found_end || vs.span_min < best_end {
+                                best_end = vs.span_min;
+                                found_end = true;
+                            }
+                        }
+                    }
+                    row_y[nr] = if found_end then best_end else (bot_min - 4.0);
+                    resolved[nr] = true;
+                }
+            }
+        }
+    }
+
+    // Interior row boundaries 1..nr (descending Y)
+    for b in 1..nr {
+        let mut upper: f64 = 1.0e300;
+        let mut lower: f64 = -1.0e300;
+        let mut has_upper = false;
+        let mut has_lower = false;
+        for i in 0..topo.cells.len() {
+            let ct = &topo.cells[i];
+            let ca = &cells[i];
+            if !ca.has_text_bbox {
+                continue;
+            }
+            if (ct.row + ct.row_span) as usize == b {
+                if !has_upper || ca.ty0 < upper {
+                    upper = ca.ty0;
+                    has_upper = true;
+                }
+            }
+            if (ct.row as usize) == b {
+                if !has_lower || ca.ty1 > lower {
+                    lower = ca.ty1;
+                    has_lower = true;
+                }
+            }
+        }
+        if has_upper && has_lower && upper >= lower - 4.0 {
+            let lo = lower.min(upper) - 2.0;
+            let hi = lower.max(upper) + 2.0;
+            match best_segment_in_range(h_segs, lo, hi, ortho_lo, ortho_hi, false, false) {
+                Option.Some(hy) => {
+                    row_y[b] = hy;
+                    resolved[b] = true;
+                }
+                Option.None => {
+                    row_y[b] = (lower + upper) * 0.5;
+                    resolved[b] = true;
+                }
+            }
+        }
+    }
+
+    // Interpolate unresolved interior boundaries.
+    let mut i: usize = 0;
+    while i < nr {
+        let mut j = i + 1;
+        while j < nr && !resolved[j] {
+            j = j + 1;
+        }
+        if j > i + 1 {
+            let span = (j - i) as~ f64;
+            for k in (i + 1)..j {
+                let t = ((k - i) as~ f64) / span;
+                row_y[k] = row_y[i] + (row_y[j] - row_y[i]) * t;
+            }
+        }
+        i = j;
+    }
+
+    // Enforce strict descending monotonicity (row_y[0] top -> row_y[nr] bottom).
+    for b in 1..(nr + 1) {
+        if row_y[b] > row_y[b - 1] - MIN_GRID_SPAN_PT {
+            row_y[b] = row_y[b - 1] - MIN_GRID_SPAN_PT;
+        }
+    }
+    return row_y;
+}
+
+fn analyze_tables_on_page(
+    d: &mut doc.PdfDocument,
+    parsed_ops: &[stream.ContentOp],
+    prop_mcids: &map.HashMap<string.String, u32>,
+    font_pool: &[redact.FontMetric],
+    fonts: &map.HashMap<string.String, usize>,
+    page_w: f64,
+    page_h: f64,
+    topos: vec.Vec<TableTopology>,
+) -> (vec.Vec<AnalyzedTable>, vec.Vec<McidOpSpan>) {
+    let winansi_tbl = eval.make_winansi_table();
+    let mut mcid_to_tbl_cell = map.HashMap::<u32, (usize, usize)>.new();
+    let mut analyzed = vec.Vec::<AnalyzedTable>.with_capacity(topos.len());
+
+    for ti in 0..topos.len() {
+        let topo = &topos[ti];
+        let mut cell_vec = vec.Vec::<CellAnalysis>.with_capacity(topo.cells.len());
+        let mut local_map = map.HashMap::<u32, usize>.new();
+        for ci in 0..topo.cells.len() {
+            cell_vec.push(CellAnalysis.new());
+            for mr in &topo.cells[ci].mcids {
+                let _ = mcid_to_tbl_cell.insert(mr.mcid, (ti, ci));
+                let _ = local_map.insert(mr.mcid, ci);
+            }
+        }
+        analyzed.push(AnalyzedTable.{
+            topo: TableTopology.{
+                struct_elem_idx: topo.struct_elem_idx,
+                table_bbox_attr: topo.table_bbox_attr,
+                num_rows: topo.num_rows,
+                num_cols: topo.num_cols,
+                row_elem_idxs: vec.Vec.from_slice(topo.row_elem_idxs.as_slice()),
+                row_bbox_attrs: vec.Vec.from_slice(topo.row_bbox_attrs.as_slice()),
+                cells: vec.Vec::<CellTopology>.new(),
+            },
+            non_axis_aligned: false,
+            bbox: ops.Rect.{ llx: 0.0, lly: 0.0, urx: 0.0, ury: 0.0 },
+            col_x: vec.Vec::<f64>.new(),
+            row_y: vec.Vec::<f64>.new(),
+            cells: cell_vec,
+            mcid_to_cell: local_map,
+        });
+    }
+    let mut mut_topos = topos;
+    for ti in 0..mut_topos.len() {
+        analyzed[ti].topo.cells = mem.replace(&mut mut_topos[ti].cells, vec.Vec::<CellTopology>.new());
+    }
+
+    let mut gs = redact.GState.new();
+    let mut gs_stack = vec.Vec::<redact.GState>.new();
+    let mut fill_rgb: (f64, f64, f64) = (0.0, 0.0, 0.0);
+    let mut fill_stack = vec.Vec::<(f64, f64, f64)>.new();
+    let mut tm = redact.MAT_IDENTITY;
+    let mut tlm = redact.MAT_IDENTITY;
+    let mut mc_stack = vec.Vec::<McStackEntry>.new();
+    let mut spans = vec.Vec::<McidOpSpan>.new();
+    let mut pending_path = vec.Vec::<usize>.new();
+    let mut pending_clip = false;
+    let mut h_segs = vec.Vec::<GeomSegment>.new();
+    let mut v_segs = vec.Vec::<GeomSegment>.new();
+
+    for oi in 0..parsed_ops.len() {
+        let op = &parsed_ops[oi];
+        let nm = op.operator.as_str();
+
+        if redact.is_path_construct_op(nm) {
+            pending_path.push(oi);
+            continue;
+        }
+        if !pending_path.is_empty() {
+            if nm.eq("W") || nm.eq("W*") {
+                pending_clip = true;
+                pending_path.push(oi);
+                continue;
+            }
+            if redact.is_path_paint_op(nm) {
+                push_geom_from_path(
+                    &d.store,
+                    parsed_ops,
+                    pending_path.as_slice(),
+                    nm,
+                    pending_clip,
+                    gs.ctm,
+                    gs.line_width,
+                    page_w,
+                    page_h,
+                    &mut h_segs,
+                    &mut v_segs,
+                );
+                pending_path.clear();
+                pending_clip = false;
+                continue;
+            }
+            pending_path.clear();
+            pending_clip = false;
+        }
+
+        if nm.eq("q") {
+            if fill_stack.len() < 64 {
+                fill_stack.push(fill_rgb);
+            }
+        } else if nm.eq("Q") {
+            match fill_stack.pop() {
+                Option.Some(prev) => { fill_rgb = prev; }
+                Option.None => {}
+            }
+        } else {
+            update_fill_color_op(&d.store, op, &mut fill_rgb);
+        }
+
+        if redact.apply_common_gstate_op(&d.store, op, &mut gs, &mut gs_stack, &mut tm, &mut tlm) {
+            continue;
+        }
+
+        if nm.eq("BMC") {
+            let tag = redact.op_name(&d.store, op, 0).unwrap_or(string.String.new());
+            mc_stack.push(McStackEntry.{ mcid: Option.None, is_artifact: tag.as_str().eq("Artifact"), bdc_op_idx: oi });
+            continue;
+        }
+        if nm.eq("BDC") {
+            let tag = redact.op_name(&d.store, op, 0).unwrap_or(string.String.new());
+            let mcid_opt = op_bdc_mcid(&d.store, op, prop_mcids);
+            mc_stack.push(McStackEntry.{ mcid: mcid_opt, is_artifact: tag.as_str().eq("Artifact"), bdc_op_idx: oi });
+            continue;
+        }
+        if nm.eq("EMC") {
+            match mc_stack.pop() {
+                Option.Some(ent) => {
+                    match ent.mcid {
+                        Option.Some(m) => {
+                            spans.push(McidOpSpan.{ mcid: m, bdc_op_idx: ent.bdc_op_idx, emc_op_idx: oi });
+                            match mcid_to_tbl_cell.get(&m) {
+                                Option.Some((ti, ci)) => {
+                                    let mut pg_id: u32 = 0;
+                                    for mr in &analyzed[*ti].topo.cells[*ci].mcids {
+                                        if mr.mcid == m {
+                                            pg_id = mr.para_group;
+                                            break;
+                                        }
+                                    }
+                                    let ca = &mut analyzed[*ti].cells[*ci];
+                                    if ca.primary_emc_op_idx.is_none() {
+                                        ca.primary_mcid = Option.Some(m);
+                                        ca.primary_emc_op_idx = Option.Some(oi);
+                                    }
+                                    let seg_i = ensure_para_segment_idx(ca, pg_id);
+                                    if ca.para_segments[seg_i].emc_op_idx.is_none() {
+                                        ca.para_segments[seg_i].emc_op_idx = Option.Some(oi);
+                                    }
+                                }
+                                Option.None => {}
+                            }
+                        }
+                        Option.None => {}
+                    }
+                }
+                Option.None => {}
+            }
+            continue;
+        }
+
+        let is_text_show = nm.eq("Tj") || nm.eq("TJ") || nm.eq("'") || nm.eq("\"");
+        if !is_text_show {
+            continue;
+        }
+        let Option.Some(active_mcid) = active_mc_mcid(mc_stack.as_slice()) else {
+            continue;
+        };
+        let Option.Some((ti, ci)) = mcid_to_tbl_cell.get(&active_mcid) else {
+            continue;
+        };
+        let mut para_group: u32 = 0;
+        for mr in &analyzed[*ti].topo.cells[*ci].mcids {
+            if mr.mcid == active_mcid {
+                para_group = mr.para_group;
+                break;
+            }
+        }
+        let fm_opt = redact.lookup_font_metric(font_pool, fonts, &gs.font_name);
+        let mut non_axis = false;
+        let cell_ref = &mut analyzed[*ti].cells[*ci];
+
+        if nm.eq("Tj") && !op.operands.is_empty() {
+            let mut raw = vec.Vec::<u8>.new();
+            match d.store.get(op.operands[0]) {
+                types.CosObj.Str(s) => { raw.extend_from_slice(s.as_slice()); }
+                _ => {}
+            }
+            let origin_tm = tm;
+            let mut local_x: f64 = 0.0;
+            consume_cell_text_bytes(raw.as_slice(), fm_opt, &gs, fill_rgb, origin_tm, para_group, winansi_tbl.as_slice(), &mut local_x, cell_ref, &mut non_axis);
+            tm = redact.mat_mul(origin_tm, [1.0, 0.0, 0.0, 1.0, local_x, 0.0]);
+        } else if nm.eq("'") && !op.operands.is_empty() {
+            tlm = redact.mat_mul(tlm, [1.0, 0.0, 0.0, 1.0, 0.0, -gs.t_l]);
+            tm = tlm;
+            let mut raw = vec.Vec::<u8>.new();
+            match d.store.get(op.operands[0]) {
+                types.CosObj.Str(s) => { raw.extend_from_slice(s.as_slice()); }
+                _ => {}
+            }
+            let origin_tm = tm;
+            let mut local_x: f64 = 0.0;
+            consume_cell_text_bytes(raw.as_slice(), fm_opt, &gs, fill_rgb, origin_tm, para_group, winansi_tbl.as_slice(), &mut local_x, cell_ref, &mut non_axis);
+            tm = redact.mat_mul(origin_tm, [1.0, 0.0, 0.0, 1.0, local_x, 0.0]);
+        } else if nm.eq("\"") && op.operands.len() >= 3 {
+            gs.t_w = redact.op_f64(&d.store, op, 0, 0.0);
+            gs.t_c = redact.op_f64(&d.store, op, 1, 0.0);
+            tlm = redact.mat_mul(tlm, [1.0, 0.0, 0.0, 1.0, 0.0, -gs.t_l]);
+            tm = tlm;
+            let mut raw = vec.Vec::<u8>.new();
+            match d.store.get(op.operands[2]) {
+                types.CosObj.Str(s) => { raw.extend_from_slice(s.as_slice()); }
+                _ => {}
+            }
+            let origin_tm = tm;
+            let mut local_x: f64 = 0.0;
+            consume_cell_text_bytes(raw.as_slice(), fm_opt, &gs, fill_rgb, origin_tm, para_group, winansi_tbl.as_slice(), &mut local_x, cell_ref, &mut non_axis);
+            tm = redact.mat_mul(origin_tm, [1.0, 0.0, 0.0, 1.0, local_x, 0.0]);
+        } else if nm.eq("TJ") && !op.operands.is_empty() {
+            let mut arr_ids = vec.Vec::<idx.Id<types.ObjSlot>>.new();
+            match d.store.get(op.operands[0]) {
+                types.CosObj.Array(arr) => { arr_ids.extend_from_slice(arr.as_slice()); }
+                _ => {}
+            }
+            let origin_tm = tm;
+            let denom = gs.font_size * (gs.t_h / 100.0);
+            let mut local_x: f64 = 0.0;
+            for arr_id in &arr_ids {
+                let mut is_str = false;
+                let mut raw = vec.Vec::<u8>.new();
+                match d.store.get(*arr_id) {
+                    types.CosObj.Str(s) => {
+                        is_str = true;
+                        raw.extend_from_slice(s.as_slice());
+                    }
+                    _ => {}
+                }
+                if is_str {
+                    consume_cell_text_bytes(raw.as_slice(), fm_opt, &gs, fill_rgb, origin_tm, para_group, winansi_tbl.as_slice(), &mut local_x, cell_ref, &mut non_axis);
+                } else {
+                    match d.store.obj_as_f64(*arr_id) {
+                        Option.Some(adj) => {
+                            if adj < -120.0 && !cell_ref.text.is_empty() {
+                                cell_text_append_space(cell_ref);
+                                cell_para_append_space(cell_ref, para_group);
+                            }
+                            local_x = local_x - (adj * 0.001) * denom;
+                        }
+                        Option.None => {}
+                    }
+                }
+            }
+            tm = redact.mat_mul(origin_tm, [1.0, 0.0, 0.0, 1.0, local_x, 0.0]);
+        }
+        if non_axis {
+            analyzed[*ti].non_axis_aligned = true;
+        }
+    }
+
+    // Solve grid geometry and per-cell styles/padding/alignment for each table.
+    let mut final_tables = vec.Vec::<AnalyzedTable>.new();
+    for tbl in &mut analyzed {
+        let mut have_hull = false;
+        let mut hx0: f64 = 1.0e300;
+        let mut hy0: f64 = 1.0e300;
+        let mut hx1: f64 = -1.0e300;
+        let mut hy1: f64 = -1.0e300;
+        match tbl.topo.table_bbox_attr {
+            Option.Some(tb) => {
+                have_hull = true;
+                hx0 = tb.llx;
+                hy0 = tb.lly;
+                hx1 = tb.urx;
+                hy1 = tb.ury;
+            }
+            Option.None => {}
+        }
+        for i in 0..tbl.cells.len() {
+            let ca = &tbl.cells[i];
+            if ca.has_text_bbox {
+                if !have_hull {
+                    have_hull = true;
+                    hx0 = ca.tx0;
+                    hy0 = ca.ty0;
+                    hx1 = ca.tx1;
+                    hy1 = ca.ty1;
+                } else {
+                    hx0 = hx0.min(ca.tx0);
+                    hy0 = hy0.min(ca.ty0);
+                    hx1 = hx1.max(ca.tx1);
+                    hy1 = hy1.max(ca.ty1);
+                }
+            }
+            match tbl.topo.cells[i].bbox_attr {
+                Option.Some(cb) => {
+                    if !have_hull {
+                        have_hull = true;
+                        hx0 = cb.llx;
+                        hy0 = cb.lly;
+                        hx1 = cb.urx;
+                        hy1 = cb.ury;
+                    } else {
+                        hx0 = hx0.min(cb.llx);
+                        hy0 = hy0.min(cb.lly);
+                        hx1 = hx1.max(cb.urx);
+                        hy1 = hy1.max(cb.ury);
+                    }
+                }
+                Option.None => {}
+            }
+        }
+        if !have_hull {
+            continue;
+        }
+
+        let col_x = solve_col_x(&tbl.topo, tbl.cells.as_slice(), h_segs.as_slice(), v_segs.as_slice(), hx0, hy0, hx1, hy1);
+        let row_y = solve_row_y(&tbl.topo, tbl.cells.as_slice(), h_segs.as_slice(), v_segs.as_slice(), hx0, hy0, hx1, hy1);
+        let nc = tbl.topo.num_cols as usize;
+        let nr = tbl.topo.num_rows as usize;
+        tbl.bbox = ops.Rect.{ llx: col_x[0], lly: row_y[nr], urx: col_x[nc], ury: row_y[0] };
+        tbl.col_x = col_x;
+        tbl.row_y = row_y;
+
+        // Determine a table-wide fallback style from the first styled cell.
+        let mut fb_font = string.String.new();
+        let mut fb_fs: f64 = 10.0;
+        let mut fb_rgb: (f64, f64, f64) = (0.0, 0.0, 0.0);
+        for ca in &tbl.cells {
+            if !ca.style_counts.is_empty() {
+                let mut best: usize = 0;
+                for si in 1..ca.style_counts.len() {
+                    if ca.style_counts[si].5 > ca.style_counts[best].5 {
+                        best = si;
+                    }
+                }
+                fb_font = string.String.from_str(ca.style_counts[best].0.as_str());
+                fb_fs = ca.style_counts[best].1.max(1.0);
+                fb_rgb = (ca.style_counts[best].2, ca.style_counts[best].3, ca.style_counts[best].4);
+                break;
+            }
+        }
+
+        for i in 0..tbl.cells.len() {
+            let ct = &tbl.topo.cells[i];
+            let cx0 = tbl.col_x[ct.col as usize];
+            let cx1 = tbl.col_x[(ct.col + ct.col_span) as usize];
+            let cy_top = tbl.row_y[ct.row as usize];
+            let cy_bot = tbl.row_y[(ct.row + ct.row_span) as usize];
+            let cw = cx1 - cx0;
+            let ch = cy_top - cy_bot;
+            let ca = &mut tbl.cells[i];
+
+            if !ca.style_counts.is_empty() {
+                let mut best: usize = 0;
+                for si in 1..ca.style_counts.len() {
+                    if ca.style_counts[si].5 > ca.style_counts[best].5 {
+                        best = si;
+                    }
+                }
+                ca.font_res_name = string.String.from_str(ca.style_counts[best].0.as_str());
+                ca.font_size = ca.style_counts[best].1.max(1.0);
+                ca.fill_rgb = (ca.style_counts[best].2, ca.style_counts[best].3, ca.style_counts[best].4);
+            } else {
+                ca.font_res_name = string.String.from_str(fb_font.as_str());
+                ca.font_size = fb_fs;
+                ca.fill_rgb = fb_rgb;
+            }
+            let avg_skew = if ca.skew_count > 0 then (ca.skew_sum / (ca.skew_count as~ f64)) else 0.0;
+            ca.tm_skew = if avg_skew.abs() > 0.03 && avg_skew.abs() < 1.0 then avg_skew else 0.0;
+            let mut baselines = vec.Vec::<f64>.with_capacity(ca.line_spans.len());
+            for ls in &ca.line_spans {
+                baselines.push(ls.0);
+            }
+            ca.leading = compute_median_leading(baselines.as_mut_slice(), ca.font_size * 1.2);
+
+            if ca.has_text_bbox {
+                let left_gap = (ca.tx0 - cx0).max(0.0);
+                let right_gap = (cx1 - ca.tx1).max(0.0);
+                let mut decided_align = false;
+                let mut inferred_align: u32 = TABLE_ALIGN_LEFT;
+
+                // Multi-line spread check: classify Left/Center/Right directly from line edges.
+                if ca.line_spans.len() >= 2 {
+                    let mut min_lx0 = ca.line_spans[0].1;
+                    let mut max_lx0 = ca.line_spans[0].1;
+                    let mut min_lx1 = ca.line_spans[0].2;
+                    let mut max_lx1 = ca.line_spans[0].2;
+                    let m0 = (ca.line_spans[0].1 + ca.line_spans[0].2) * 0.5;
+                    let mut min_mid = m0;
+                    let mut max_mid = m0;
+                    let w0 = ca.line_spans[0].2 - ca.line_spans[0].1;
+                    let mut min_lw = w0;
+                    let mut max_lw = w0;
+                    for si in 1..ca.line_spans.len() {
+                        let lx0 = ca.line_spans[si].1;
+                        let lx1 = ca.line_spans[si].2;
+                        let mid = (lx0 + lx1) * 0.5;
+                        let lw = lx1 - lx0;
+                        min_lx0 = min_lx0.min(lx0);
+                        max_lx0 = max_lx0.max(lx0);
+                        min_lx1 = min_lx1.min(lx1);
+                        max_lx1 = max_lx1.max(lx1);
+                        min_mid = min_mid.min(mid);
+                        max_mid = max_mid.max(mid);
+                        min_lw = min_lw.min(lw);
+                        max_lw = max_lw.max(lw);
+                    }
+                    if max_lw - min_lw >= 4.0 {
+                        let left_spread = max_lx0 - min_lx0;
+                        let right_spread = max_lx1 - min_lx1;
+                        let mid_spread = max_mid - min_mid;
+                        if left_spread <= 2.5 && left_spread + 1.5 < mid_spread && left_spread + 1.5 < right_spread {
+                            inferred_align = TABLE_ALIGN_LEFT;
+                            decided_align = true;
+                        } else if right_spread <= 2.5 && right_spread + 1.5 < mid_spread && right_spread + 1.5 < left_spread {
+                            inferred_align = TABLE_ALIGN_RIGHT;
+                            decided_align = true;
+                        } else if mid_spread <= 3.5 && mid_spread < left_spread && mid_spread < right_spread {
+                            inferred_align = TABLE_ALIGN_CENTER;
+                            decided_align = true;
+                        }
+                    }
+                }
+
+                if !decided_align {
+                    let center_tol = 3.0f64.max((left_gap + right_gap) * 0.12);
+                    let min_center_gap = 10.0f64.min(cw * 0.14);
+                    if (left_gap - right_gap).abs() <= center_tol && left_gap > min_center_gap && right_gap > min_center_gap {
+                        inferred_align = TABLE_ALIGN_CENTER;
+                    } else if right_gap + 3.0 < left_gap && left_gap > 8.0 && right_gap <= 14.0 {
+                        inferred_align = TABLE_ALIGN_RIGHT;
+                    } else {
+                        inferred_align = TABLE_ALIGN_LEFT;
+                    }
+                }
+
+                ca.text_align = inferred_align;
+                if inferred_align == TABLE_ALIGN_CENTER {
+                    ca.pad_left = left_gap.min(8.0);
+                    ca.pad_right = right_gap.min(8.0);
+                } else if inferred_align == TABLE_ALIGN_RIGHT {
+                    ca.pad_right = right_gap;
+                    ca.pad_left = right_gap.min(8.0);
+                } else {
+                    let pl = left_gap.clamp(1.0, (cw * 0.35).max(1.0));
+                    ca.pad_left = pl;
+                    ca.pad_right = pl.min(right_gap.max(2.0));
+                }
+                let max_base_off = (ch - ca.font_size * 0.15).max(ca.font_size * 0.75);
+                ca.baseline_from_top = (cy_top - ca.top_baseline_y).clamp(ca.font_size * 0.75, max_base_off);
+                let max_pad_bot = (ca.font_size * 0.6).max(1.5);
+                ca.pad_bottom = (ca.ty0 - cy_bot).clamp(1.5, max_pad_bot);
+            } else {
+                ca.text_align = TABLE_ALIGN_LEFT;
+                ca.pad_left = 4.0;
+                ca.pad_right = 4.0;
+                ca.baseline_from_top = ca.font_size * 0.85;
+                ca.pad_bottom = 2.0;
+            }
+            ca.min_height = (ca.baseline_from_top + ca.font_size * 0.28 + ca.pad_bottom).max(MIN_TARGET_SPAN_PT);
+        }
+
+        let moved = mem.replace(tbl, AnalyzedTable.{
+            topo: TableTopology.{
+                struct_elem_idx: 0,
+                table_bbox_attr: Option.None,
+                num_rows: 0,
+                num_cols: 0,
+                row_elem_idxs: vec.Vec::<usize>.new(),
+                row_bbox_attrs: vec.Vec::<Option<ops.Rect>>.new(),
+                cells: vec.Vec::<CellTopology>.new(),
+            },
+            non_axis_aligned: false,
+            bbox: ops.Rect.{ llx: 0.0, lly: 0.0, urx: 0.0, ury: 0.0 },
+            col_x: vec.Vec::<f64>.new(),
+            row_y: vec.Vec::<f64>.new(),
+            cells: vec.Vec::<CellAnalysis>.new(),
+            mcid_to_cell: map.HashMap::<u32, usize>.new(),
+        });
+        final_tables.push(moved);
+    }
+
+    return (final_tables, spans);
+}
+
+fn load_page_and_analyze_tables(
+    d: &mut doc.PdfDocument,
+    page_idx: usize,
+    need_reverse_map: bool,
+) -> Result<(
+    idx.Id<types.ObjSlot>,
+    vec.Vec<stream.ContentOp>,
+    vec.Vec<redact.FontMetric>,
+    map.HashMap<string.String, usize>,
+    map.HashMap<string.String, u32>,
+    f64,
+    f64,
+    vec.Vec<AnalyzedTable>,
+), error.PdfError> {
+    let pages = ops.collect_doc_pages(d)?;
+    if page_idx >= pages.len() {
+        return Result.Err(error.PdfError.ObjectNotFound);
+    }
+    let page_entry = &pages[page_idx];
+    let page_id = d.get_object(page_entry.page_num)?;
+    let (page_w, page_h) = page_box_size(d, page_id, page_entry.inherited_mediabox, page_entry.inherited_cropbox);
+    let res_opt = match d.store.dict_get(page_id, "Resources") {
+        Option.Some(rid) => Option.Some(rid),
+        Option.None => page_entry.inherited_resources,
+    };
+    let mut font_pool = vec.Vec::<redact.FontMetric>.new();
+    let mut font_obj_cache = map.HashMap::<u32, usize>.new();
+    let (fonts, _) = redact.load_page_resources(d, res_opt, need_reverse_map, &mut font_pool, &mut font_obj_cache)?;
+    let prop_mcids = load_page_properties_mcids(d, res_opt)?;
+    let raw_cs = redact.decode_page_contents(d, page_id)?;
+    let parsed_ops = stream.parse_content_stream(raw_cs.as_slice(), &mut d.store)?;
+    let present_mcids = collect_present_page_mcids(&d.store, parsed_ops.as_slice(), &prop_mcids);
+    let (tree, attrs) = tagged.read_struct_tree_with_table_attrs_from_doc(d)?;
+    let topos = extract_table_topologies(&tree, attrs.as_slice(), page_idx, &present_mcids);
+    let (tables, _) = analyze_tables_on_page(
+        d,
+        parsed_ops.as_slice(),
+        &prop_mcids,
+        font_pool.as_slice(),
+        &fonts,
+        page_w,
+        page_h,
+        topos,
+    );
+    return Result.Ok((page_id, parsed_ops, font_pool, fonts, prop_mcids, page_w, page_h, tables));
+}
+
+pub fn inspect_page_tables_from_doc(
+    d: &mut doc.PdfDocument,
+    page_idx: usize,
+) -> Result<vec.Vec<PageTableInfo>, error.PdfError> {
+    let (_, _, _, _, _, _, _, tables) = load_page_and_analyze_tables(d, page_idx, false)?;
+    let mut out = vec.Vec::<PageTableInfo>.new();
+    for tbl in &tables {
+        if !tbl.non_axis_aligned {
+            out.push(tbl.to_info());
+        }
+    }
+    return Result.Ok(out);
+}
+
+pub fn inspect_page_tables_maybe_pw(
+    pdf_bytes: &[u8],
+    pw_opt: Option<&[u8]>,
+    page_idx: usize,
+) -> Result<vec.Vec<PageTableInfo>, error.PdfError> {
+    let mut d = doc.open_maybe_with_password(vec.Vec.from_slice(pdf_bytes), pw_opt)?;
+    return inspect_page_tables_from_doc(&mut d, page_idx);
+}
+
+pub fn inspect_page_tables(pdf_bytes: &[u8], page_idx: usize) -> Result<vec.Vec<PageTableInfo>, error.PdfError> {
+    return inspect_page_tables_maybe_pw(pdf_bytes, Option.None, page_idx);
+}
+
+/// Binary wire format `CLTB` v1 for `Session::page_tables_bin`:
+/// - Header (12 bytes LE): magic `0x42544C43` ("CLTB"), version `1`, `table_count: u32`.
+/// - Per table:
+///   - `struct_elem_idx: u32`, `num_rows: u32` (R), `num_cols: u32` (C), `cell_count: u32`
+///   - `bbox: [f32; 4]` (llx, lly, urx, ury)
+///   - `col_x: [f32; C + 1]` (ascending, left-to-right)
+///   - `row_y: [f32; R + 1]` (descending in PDF Y-up space, top-to-bottom)
+///   - `cells: [CellRec; cell_count]`, each 20 bytes: `row, col, row_span, col_span: u32`, `min_height: f32`.
+pub fn encode_page_tables_cltb(tables: &[PageTableInfo]) -> vec.Vec<u8> {
+    let mut out = vec.Vec::<u8>.with_capacity(12 + tables.len() * 64);
+    dl.push_u32_le(&mut out, CLTB_MAGIC);
+    dl.push_u32_le(&mut out, CLTB_VERSION);
+    dl.push_u32_le(&mut out, tables.len() as% u32);
+    for t in tables {
+        dl.push_u32_le(&mut out, t.struct_elem_idx);
+        dl.push_u32_le(&mut out, t.num_rows);
+        dl.push_u32_le(&mut out, t.num_cols);
+        dl.push_u32_le(&mut out, t.cells.len() as% u32);
+        dl.push_f32_le(&mut out, t.bbox.llx as~ f32);
+        dl.push_f32_le(&mut out, t.bbox.lly as~ f32);
+        dl.push_f32_le(&mut out, t.bbox.urx as~ f32);
+        dl.push_f32_le(&mut out, t.bbox.ury as~ f32);
+        for x in &t.col_x {
+            dl.push_f32_le(&mut out, (*x) as~ f32);
+        }
+        for y in &t.row_y {
+            dl.push_f32_le(&mut out, (*y) as~ f32);
+        }
+        for c in &t.cells {
+            dl.push_u32_le(&mut out, c.row);
+            dl.push_u32_le(&mut out, c.col);
+            dl.push_u32_le(&mut out, c.row_span);
+            dl.push_u32_le(&mut out, c.col_span);
+            dl.push_f32_le(&mut out, c.min_height as~ f32);
+        }
+    }
+    return out;
+}
+
+fn rect_match_err(a: ops.Rect, b: ops.Rect) -> f64 {
+    return (a.llx - b.llx).abs() + (a.lly - b.lly).abs() + (a.urx - b.urx).abs() + (a.ury - b.ury).abs();
+}
+
+fn select_target_table(
+    tables: &[AnalyzedTable],
+    struct_elem_idx_opt: Option<u32>,
+    src_rect: ops.Rect,
+) -> Option<usize> {
+    if tables.len() == 0 {
+        return Option.None;
+    }
+    match struct_elem_idx_opt {
+        Option.Some(want_idx) => {
+            for i in 0..tables.len() {
+                if tables[i].topo.struct_elem_idx == want_idx {
+                    return Option.Some(i);
+                }
+            }
+            return Option.None;
+        }
+        Option.None => {
+            let norm = ops.Rect.{
+                llx: src_rect.llx.min(src_rect.urx),
+                lly: src_rect.lly.min(src_rect.ury),
+                urx: src_rect.llx.max(src_rect.urx),
+                ury: src_rect.lly.max(src_rect.ury),
+            };
+            let mut best_idx: usize = 0;
+            let mut best_err = rect_match_err(tables[0].bbox, norm);
+            for i in 1..tables.len() {
+                let err = rect_match_err(tables[i].bbox, norm);
+                if err < best_err {
+                    best_err = err;
+                    best_idx = i;
+                }
+            }
+            if best_err > 128.0 && !(tables[best_idx].bbox.llx < norm.urx
+                && tables[best_idx].bbox.urx > norm.llx
+                && tables[best_idx].bbox.lly < norm.ury
+                && tables[best_idx].bbox.ury > norm.lly) {
+                return Option.None;
+            }
+            return Option.Some(best_idx);
+        }
+    }
+}
+
+fn map_piecewise_asc(old_stops: &[f64], new_stops: &[f64], v: f64) -> f64 {
+    let n = old_stops.len();
+    if n < 2 || new_stops.len() != n {
+        return v;
+    }
+    if v <= old_stops[0] {
+        return new_stops[0] + (v - old_stops[0]);
+    }
+    if v >= old_stops[n - 1] {
+        return new_stops[n - 1] + (v - old_stops[n - 1]);
+    }
+    for i in 0..(n - 1) {
+        if v <= old_stops[i + 1] {
+            let span = old_stops[i + 1] - old_stops[i];
+            if span.abs() < 1.0e-9 {
+                return new_stops[i];
+            }
+            let t = (v - old_stops[i]) / span;
+            return new_stops[i] + (new_stops[i + 1] - new_stops[i]) * t;
+        }
+    }
+    return new_stops[n - 1];
+}
+
+fn map_piecewise_desc(old_stops: &[f64], new_stops: &[f64], v: f64) -> f64 {
+    let n = old_stops.len();
+    if n < 2 || new_stops.len() != n {
+        return v;
+    }
+    if v >= old_stops[0] {
+        return new_stops[0] + (v - old_stops[0]);
+    }
+    if v <= old_stops[n - 1] {
+        return new_stops[n - 1] + (v - old_stops[n - 1]);
+    }
+    for i in 0..(n - 1) {
+        if v >= old_stops[i + 1] {
+            let span = old_stops[i] - old_stops[i + 1];
+            if span.abs() < 1.0e-9 {
+                return new_stops[i];
+            }
+            let t = (old_stops[i] - v) / span;
+            return new_stops[i] + (new_stops[i + 1] - new_stops[i]) * t;
+        }
+    }
+    return new_stops[n - 1];
+}
+
+fn compute_reflow_plans_and_grow(
+    tbl: &AnalyzedTable,
+    font_pool: &[redact.FontMetric],
+    fonts: &map.HashMap<string.String, usize>,
+    new_col_x: &[f64],
+    new_row_y: &mut [f64],
+    auto_grow: bool,
+) -> vec.Vec<ReflowCellPlan> {
+    let nr = tbl.topo.num_rows as usize;
+    let mut plans = vec.Vec::<ReflowCellPlan>.with_capacity(tbl.cells.len());
+
+    for i in 0..tbl.cells.len() {
+        let ct = &tbl.topo.cells[i];
+        let ca = &tbl.cells[i];
+        if ca.text.is_empty() {
+            plans.push(ReflowCellPlan.{
+                use_matched_font: false,
+                orig_res_name: string.String.new(),
+                fb_res_name: string.String.new(),
+                fb_base_font: string.String.new(),
+                is_mono: false,
+                is_bold: false,
+                lines: vec.Vec::<vec.Vec<u8>>.new(),
+                para_ranges: vec.Vec::<ParaLineRange>.new(),
+            });
+            continue;
+        }
+
+        let mut style = redact.TextStyleSpec.{
+            family: redact.REPLACE_TEXT_FAMILY_SANS,
+            bold: false,
+            italic: false,
+        };
+        let fm_opt = redact.lookup_font_metric(font_pool, fonts, &ca.font_res_name);
+        match fm_opt {
+            Option.Some(fm) => {
+                style = redact.classify_font_style(fm.base_font.as_str(), fm.fd_flags, fm.font_weight);
+            }
+            Option.None => {}
+        }
+        let (fb_res, fb_base) = redact.standard_font_for_style(style);
+        let is_mono = style.family == redact.REPLACE_TEXT_FAMILY_MONO;
+
+        let new_cw = new_col_x[(ct.col + ct.col_span) as usize] - new_col_x[ct.col as usize];
+        let avail_w = (new_cw - ca.pad_left - ca.pad_right).max(ca.font_size * 0.75);
+
+        let mut use_matched = false;
+        let mut orig_res = string.String.new();
+        match fm_opt {
+            Option.Some(fm) => {
+                if fm.has_embedded_font
+                    && !fm.is_type3
+                    && !fm.unicode_to_code.is_empty()
+                    && (!fm.is_type0 || fm.is_identity_h) {
+                    use_matched = true;
+                    orig_res = string.String.from_str(ca.font_res_name.as_str());
+                } else if !ca.font_res_name.is_empty() && !fm.is_type0 && !fm.is_type3 {
+                    // Preserve original non-embedded single-byte font resource (e.g. /F1, /F2).
+                    orig_res = string.String.from_str(ca.font_res_name.as_str());
+                }
+            }
+            Option.None => {}
+        }
+
+        let mut lines = vec.Vec::<vec.Vec<u8>>.new();
+        let mut para_ranges = vec.Vec::<ParaLineRange>.new();
+        let mut has_non_empty_seg = false;
+        for seg in &ca.para_segments {
+            if seg.text.is_empty() {
+                continue;
+            }
+            has_non_empty_seg = true;
+            let seg_lines = if use_matched
+                then redact.layout_utf8_lines(
+                    seg.text.as_str(),
+                    ca.font_size,
+                    avail_w,
+                    true,
+                    Option.None,
+                    fm_opt,
+                    is_mono,
+                    style.bold,
+                )
+                else redact.layout_paragraph_lines(
+                    seg.text.as_str(),
+                    ca.font_size,
+                    avail_w,
+                    true,
+                    is_mono,
+                    style.bold,
+                );
+            let l_start = lines.len();
+            for sl in &seg_lines {
+                lines.push(vec.Vec.from_slice(sl.as_slice()));
+            }
+            let l_end = lines.len();
+            let eoi_opt = if seg.emc_op_idx.is_some() then seg.emc_op_idx else ca.primary_emc_op_idx;
+            match eoi_opt {
+                Option.Some(eoi) => {
+                    if l_end > l_start {
+                        para_ranges.push(ParaLineRange.{
+                            emc_op_idx: eoi,
+                            line_start: l_start,
+                            line_end: l_end,
+                        });
+                    }
+                }
+                Option.None => {}
+            }
+        }
+        if !has_non_empty_seg && !ca.text.is_empty() {
+            let fallback_lines = if use_matched
+                then redact.layout_utf8_lines(
+                    ca.text.as_str(),
+                    ca.font_size,
+                    avail_w,
+                    true,
+                    Option.None,
+                    fm_opt,
+                    is_mono,
+                    style.bold,
+                )
+                else redact.layout_paragraph_lines(
+                    ca.text.as_str(),
+                    ca.font_size,
+                    avail_w,
+                    true,
+                    is_mono,
+                    style.bold,
+                );
+            for fl in &fallback_lines {
+                lines.push(vec.Vec.from_slice(fl.as_slice()));
+            }
+            match ca.primary_emc_op_idx {
+                Option.Some(eoi) => {
+                    if !lines.is_empty() {
+                        para_ranges.push(ParaLineRange.{
+                            emc_op_idx: eoi,
+                            line_start: 0,
+                            line_end: lines.len(),
+                        });
+                    }
+                }
+                Option.None => {}
+            }
+        }
+
+        let lc = lines.len().max(1);
+        let needed_h = ca.baseline_from_top + ((lc - 1) as~ f64) * ca.leading + ca.font_size * 0.28 + ca.pad_bottom;
+        if auto_grow {
+            let r_top = ct.row as usize;
+            let r_end = (ct.row + ct.row_span) as usize;
+            let cur_h = new_row_y[r_top] - new_row_y[r_end];
+            if needed_h > cur_h {
+                let delta = needed_h - cur_h;
+                for rk in r_end..(nr + 1) {
+                    new_row_y[rk] = new_row_y[rk] - delta;
+                }
+            }
+        }
+
+        plans.push(ReflowCellPlan.{
+            use_matched_font: use_matched,
+            orig_res_name: orig_res,
+            fb_res_name: string.String.from_str(fb_res),
+            fb_base_font: string.String.from_str(fb_base),
+            is_mono: is_mono,
+            is_bold: style.bold,
+            lines: lines,
+            para_ranges: para_ranges,
+        });
+    }
+    return plans;
+}
+
+fn subpath_bbox_in_page(
+    store: &types.CosStore,
+    parsed_ops: &[stream.ContentOp],
+    idxs: &[usize],
+    ctm: [f64; 6],
+) -> Option<(f64, f64, f64, f64)> {
+    let mut x0: f64 = 1.0e300;
+    let mut y0: f64 = 1.0e300;
+    let mut x1: f64 = -1.0e300;
+    let mut y1: f64 = -1.0e300;
+    for oi in idxs {
+        let op = &parsed_ops[*oi];
+        let nm = op.operator.as_str();
+        if nm.eq("re") && op.operands.len() >= 4 {
+            let rx = redact.op_f64(store, op, 0, 0.0);
+            let ry = redact.op_f64(store, op, 1, 0.0);
+            let rw = redact.op_f64(store, op, 2, 0.0);
+            let rh = redact.op_f64(store, op, 3, 0.0);
+            let (ax, ay, bx, by) = redact.transform_aabb(ctm, rx, ry, rx + rw, ry + rh);
+            x0 = x0.min(ax);
+            y0 = y0.min(ay);
+            x1 = x1.max(bx);
+            y1 = y1.max(by);
+        } else {
+            let pairs = op.operands.len() / 2;
+            for k in 0..pairs {
+                let (px, py) = redact.mat_apply(
+                    ctm,
+                    redact.op_f64(store, op, k * 2, 0.0),
+                    redact.op_f64(store, op, k * 2 + 1, 0.0),
+                );
+                x0 = x0.min(px);
+                y0 = y0.min(py);
+                x1 = x1.max(px);
+                y1 = y1.max(py);
+            }
+        }
+    }
+    if !(x0 <= x1 && y0 <= y1 && x0.is_finite() && y1.is_finite()) {
+        return Option.None;
+    }
+    return Option.Some((x0, y0, x1, y1));
+}
+
+fn push_real_sp(v: f64, out: &mut vec.Vec<u8>) {
+    writer.write_pdf_real(v, out);
+    out.push(chars.SPACE);
+}
+
+fn emit_remapped_path_op(
+    store: &types.CosStore,
+    op: &stream.ContentOp,
+    ctm: [f64; 6],
+    ctm_inv: [f64; 6],
+    old_col_x: &[f64],
+    new_col_x: &[f64],
+    old_row_y: &[f64],
+    new_row_y: &[f64],
+    preserve_thin_fill: bool,
+    out: &mut vec.Vec<u8>,
+) {
+    let nm = op.operator.as_str();
+    if nm.eq("re") && op.operands.len() >= 4 {
+        let rx = redact.op_f64(store, op, 0, 0.0);
+        let ry = redact.op_f64(store, op, 1, 0.0);
+        let rw = redact.op_f64(store, op, 2, 0.0);
+        let rh = redact.op_f64(store, op, 3, 0.0);
+        let (px0, py0, px1, py1) = redact.transform_aabb(ctm, rx, ry, rx + rw, ry + rh);
+        let pw = px1 - px0;
+        let ph = py1 - py0;
+        let mut npx0 = map_piecewise_asc(old_col_x, new_col_x, px0);
+        let mut npx1 = map_piecewise_asc(old_col_x, new_col_x, px1);
+        let mut npy0 = map_piecewise_desc(old_row_y, new_row_y, py0);
+        let mut npy1 = map_piecewise_desc(old_row_y, new_row_y, py1);
+        if preserve_thin_fill && ph <= THIN_RULE_MAX_PT && pw > THIN_RULE_MAX_PT {
+            let mid = map_piecewise_desc(old_row_y, new_row_y, (py0 + py1) * 0.5);
+            npy0 = mid - ph * 0.5;
+            npy1 = mid + ph * 0.5;
+        } else if preserve_thin_fill && pw <= THIN_RULE_MAX_PT && ph > THIN_RULE_MAX_PT {
+            let mid = map_piecewise_asc(old_col_x, new_col_x, (px0 + px1) * 0.5);
+            npx0 = mid - pw * 0.5;
+            npx1 = mid + pw * 0.5;
+        }
+        let (ux0, uy0, ux1, uy1) = redact.transform_aabb(ctm_inv, npx0, npy0, npx1, npy1);
+        push_real_sp(ux0, out);
+        push_real_sp(uy0, out);
+        push_real_sp(ux1 - ux0, out);
+        push_real_sp(uy1 - uy0, out);
+        out.extend_from_slice(mem.str_bytes("re\n"));
+        return;
+    }
+    if (nm.eq("m") || nm.eq("l") || nm.eq("c") || nm.eq("v") || nm.eq("y")) && op.operands.len() >= 2 {
+        let pairs = op.operands.len() / 2;
+        for k in 0..pairs {
+            let ux = redact.op_f64(store, op, k * 2, 0.0);
+            let uy = redact.op_f64(store, op, k * 2 + 1, 0.0);
+            let (px, py) = redact.mat_apply(ctm, ux, uy);
+            let npx = map_piecewise_asc(old_col_x, new_col_x, px);
+            let npy = map_piecewise_desc(old_row_y, new_row_y, py);
+            let (nux, nuy) = redact.mat_apply(ctm_inv, npx, npy);
+            push_real_sp(nux, out);
+            push_real_sp(nuy, out);
+        }
+        out.extend_from_slice(op.operator.as_bytes());
+        out.push(chars.LF);
+        return;
+    }
+    redact.emit_content_op(store, op, out);
+}
+
+fn flush_remapped_path(
+    store: &types.CosStore,
+    parsed_ops: &[stream.ContentOp],
+    pending: &[usize],
+    has_clip: bool,
+    paint: &stream.ContentOp,
+    ctm: [f64; 6],
+    old_col_x: &[f64],
+    new_col_x: &[f64],
+    old_row_y: &[f64],
+    new_row_y: &[f64],
+    env_x0: f64,
+    env_y0: f64,
+    env_x1: f64,
+    env_y1: f64,
+    page_w: f64,
+    page_h: f64,
+    out: &mut vec.Vec<u8>,
+) {
+    let Option.Some(ctm_inv) = redact.mat_invert(ctm) else {
+        for oi in pending {
+            redact.emit_content_op(store, &parsed_ops[*oi], out);
+        }
+        redact.emit_content_op(store, paint, out);
+        return;
+    };
+    let pname = paint.operator.as_str();
+    let preserve_thin_fill = !has_clip && redact.op_fills_path(pname) && !redact.is_stroking_paint_op(pname);
+
+    let mut groups = vec.Vec::<vec.Vec<usize>>.new();
+    for oi in pending {
+        let onm = parsed_ops[*oi].operator.as_str();
+        if onm.eq("m") || onm.eq("re") || groups.is_empty() {
+            groups.push(vec.Vec::<usize>.new());
+        }
+        let last = groups.len() - 1;
+        groups[last].push(*oi);
+    }
+
+    let mut group_match = vec.Vec::<bool>.with_capacity(groups.len());
+    let mut all_match = true;
+    for g in &groups {
+        let mut inside = false;
+        match subpath_bbox_in_page(store, parsed_ops, g.as_slice(), ctm) {
+            Option.Some((bx0, by0, bx1, by1)) => {
+                let bw = bx1 - bx0;
+                let bh = by1 - by0;
+                let is_full_page = bw >= page_w * 0.92 && bh >= page_h * 0.92;
+                if !is_full_page && bx0 >= env_x0 && bx1 <= env_x1 && by0 >= env_y0 && by1 <= env_y1 {
+                    inside = true;
+                }
+            }
+            Option.None => {}
+        }
+        if !inside {
+            all_match = false;
+        }
+        group_match.push(inside);
+    }
+
+    if has_clip {
+        for gi in 0..groups.len() {
+            for oi in &groups[gi] {
+                let op = &parsed_ops[*oi];
+                let onm = op.operator.as_str();
+                if all_match && !onm.eq("W") && !onm.eq("W*") {
+                    emit_remapped_path_op(store, op, ctm, ctm_inv, old_col_x, new_col_x, old_row_y, new_row_y, false, out);
+                } else {
+                    redact.emit_content_op(store, op, out);
+                }
+            }
+        }
+        redact.emit_content_op(store, paint, out);
+        return;
+    }
+
+    for gi in 0..groups.len() {
+        for oi in &groups[gi] {
+            let op = &parsed_ops[*oi];
+            if group_match[gi] {
+                emit_remapped_path_op(store, op, ctm, ctm_inv, old_col_x, new_col_x, old_row_y, new_row_y, preserve_thin_fill, out);
+            } else {
+                redact.emit_content_op(store, op, out);
+            }
+        }
+    }
+    redact.emit_content_op(store, paint, out);
+}
+
+fn ctm_is_near_identity(m: [f64; 6]) -> bool {
+    return (m[0] - 1.0).abs() <= 1.0e-6
+        && m[1].abs() <= 1.0e-6
+        && m[2].abs() <= 1.0e-6
+        && (m[3] - 1.0).abs() <= 1.0e-6
+        && m[4].abs() <= 1.0e-6
+        && m[5].abs() <= 1.0e-6;
+}
+
+fn emit_cell_reflow_block(
+    store: &mut types.CosStore,
+    tbl: &AnalyzedTable,
+    cell_idx: usize,
+    plan: &ReflowCellPlan,
+    line_start: usize,
+    line_end: usize,
+    font_pool: &[redact.FontMetric],
+    fonts: &map.HashMap<string.String, usize>,
+    new_col_x: &[f64],
+    new_row_y: &[f64],
+    active_ctm: [f64; 6],
+    in_bt: bool,
+    gs: &redact.GState,
+    tlm: [f64; 6],
+    needed_fb_fonts: &mut vec.Vec<(string.String, string.String)>,
+    out: &mut vec.Vec<u8>,
+) {
+    let ct = &tbl.topo.cells[cell_idx];
+    let ca = &tbl.cells[cell_idx];
+    if ca.text.is_empty() || line_start >= line_end || line_end > plan.lines.len() {
+        return;
+    }
+    let cx0 = new_col_x[ct.col as usize];
+    let cx1 = new_col_x[(ct.col + ct.col_span) as usize];
+    let cy_top = new_row_y[ct.row as usize];
+    let cy_bot = new_row_y[(ct.row + ct.row_span) as usize];
+    let cw = (cx1 - cx0).max(0.5);
+    let ch = (cy_top - cy_bot).max(0.5);
+    let inner_x0 = cx0 + ca.pad_left;
+    let inner_x1 = (cx1 - ca.pad_right).max(inner_x0);
+    let start_y = cy_top - ca.baseline_from_top;
+
+    if in_bt {
+        out.extend_from_slice(mem.str_bytes("ET\n"));
+    }
+    out.extend_from_slice(mem.str_bytes("q\n"));
+    if !ctm_is_near_identity(active_ctm) {
+        match redact.mat_invert(active_ctm) {
+            Option.Some(inv) => {
+                for k in 0..6usize {
+                    push_real_sp(inv[k], out);
+                }
+                out.extend_from_slice(mem.str_bytes("cm\n"));
+            }
+            Option.None => {}
+        }
+    }
+
+    // Strict cell clip so text never escapes cell bounds.
+    push_real_sp(cx0, out);
+    push_real_sp(cy_bot, out);
+    push_real_sp(cw, out);
+    push_real_sp(ch, out);
+    out.extend_from_slice(mem.str_bytes("re W n\n"));
+
+    push_real_sp(ca.fill_rgb.0, out);
+    push_real_sp(ca.fill_rgb.1, out);
+    push_real_sp(ca.fill_rgb.2, out);
+    out.extend_from_slice(mem.str_bytes("rg\nBT\n"));
+
+    if plan.use_matched_font {
+        match redact.lookup_font_metric(font_pool, fonts, &plan.orig_res_name) {
+            Option.Some(fm) => {
+                let mut active_orig: i32 = -1;
+                let mut used_fb = false;
+                for li in line_start..line_end {
+                    let lslice = plan.lines[li].as_slice();
+                    if lslice.len() == 0 {
+                        continue;
+                    }
+                    let mut raw_lx = inner_x0;
+                    if ca.text_align == TABLE_ALIGN_CENTER || ca.text_align == TABLE_ALIGN_RIGHT {
+                        let lw = redact.measure_utf8_span_width_pt(
+                            lslice,
+                            ca.font_size,
+                            Option.None,
+                            Option.Some(fm),
+                            plan.is_mono,
+                            plan.is_bold,
+                        );
+                        raw_lx = if ca.text_align == TABLE_ALIGN_CENTER
+                            then ((cx0 + cx1) * 0.5 - lw * 0.5)
+                            else (cx1 - ca.pad_right - lw);
+                    }
+                    let lx = raw_lx.max(cx0);
+                    let ly = start_y - (li as~ f64) * ca.leading;
+                    out.extend_from_slice(mem.str_bytes("1 0 "));
+                    push_real_sp(ca.tm_skew, out);
+                    out.extend_from_slice(mem.str_bytes("1 "));
+                    push_real_sp(lx, out);
+                    writer.write_pdf_real(ly, out);
+                    out.extend_from_slice(mem.str_bytes(" Tm\n"));
+                    redact.emit_matched_font_line_segments(
+                        store,
+                        lslice,
+                        plan.orig_res_name.as_str(),
+                        plan.fb_res_name.as_str(),
+                        fm,
+                        ca.font_size,
+                        &mut active_orig,
+                        &mut used_fb,
+                        out,
+                    );
+                }
+                if used_fb {
+                    push_unique_fb_font(needed_fb_fonts, plan.fb_res_name.as_str(), plan.fb_base_font.as_str());
+                }
+            }
+            Option.None => {}
+        }
+    } else {
+        let target_res = if !plan.orig_res_name.is_empty()
+            then plan.orig_res_name.as_str()
+            else plan.fb_res_name.as_str();
+        if plan.orig_res_name.is_empty() {
+            push_unique_fb_font(needed_fb_fonts, plan.fb_res_name.as_str(), plan.fb_base_font.as_str());
+        }
+        redact.push_font_tf_op(target_res, ca.font_size, out);
+        for li in line_start..line_end {
+            let lbytes = plan.lines[li].as_slice();
+            if lbytes.len() == 0 {
+                continue;
+            }
+            let mut raw_lx = inner_x0;
+            if ca.text_align == TABLE_ALIGN_CENTER || ca.text_align == TABLE_ALIGN_RIGHT {
+                let lw = redact.measure_winansi_width_pt(lbytes, ca.font_size, plan.is_mono, plan.is_bold);
+                raw_lx = if ca.text_align == TABLE_ALIGN_CENTER
+                    then ((cx0 + cx1) * 0.5 - lw * 0.5)
+                    else (cx1 - ca.pad_right - lw);
+            }
+            let lx = raw_lx.max(cx0);
+            let ly = start_y - (li as~ f64) * ca.leading;
+            out.extend_from_slice(mem.str_bytes("1 0 "));
+            push_real_sp(ca.tm_skew, out);
+            out.extend_from_slice(mem.str_bytes("1 "));
+            push_real_sp(lx, out);
+            writer.write_pdf_real(ly, out);
+            out.extend_from_slice(mem.str_bytes(" Tm\n"));
+            let sid = store.add_str(lbytes);
+            writer.write_obj(store, sid, out);
+            out.extend_from_slice(mem.str_bytes(" Tj\n"));
+        }
+    }
+    out.extend_from_slice(mem.str_bytes("ET\nQ\n"));
+
+    if in_bt {
+        out.extend_from_slice(mem.str_bytes("BT\n"));
+        if !gs.font_name.is_empty() {
+            redact.push_font_tf_op(gs.font_name.as_str(), gs.font_size, out);
+        }
+        writer.write_pdf_real(gs.t_l, out);
+        out.extend_from_slice(mem.str_bytes(" TL\n"));
+        writer.write_pdf_real(gs.t_c, out);
+        out.extend_from_slice(mem.str_bytes(" Tc\n"));
+        writer.write_pdf_real(gs.t_w, out);
+        out.extend_from_slice(mem.str_bytes(" Tw\n"));
+        writer.write_pdf_real(gs.t_h, out);
+        out.extend_from_slice(mem.str_bytes(" Tz\n"));
+        writer.write_pdf_real(gs.t_rise, out);
+        out.extend_from_slice(mem.str_bytes(" Ts\n"));
+        for k in 0..6usize {
+            push_real_sp(tlm[k], out);
+        }
+        out.extend_from_slice(mem.str_bytes("Tm\n"));
+    }
+}
+
+fn push_unique_fb_font(list: &mut vec.Vec<(string.String, string.String)>, res_name: &str, base_font: &str) {
+    if res_name.len() == 0 {
+        return;
+    }
+    for ent in &*list {
+        if ent.0.as_str().eq(res_name) {
+            return;
+        }
+    }
+    list.push((string.String.from_str(res_name), string.String.from_str(base_font)));
+}
+
+fn rewrite_table_content_stream(
+    store: &mut types.CosStore,
+    parsed_ops: &[stream.ContentOp],
+    prop_mcids: &map.HashMap<string.String, u32>,
+    font_pool: &[redact.FontMetric],
+    fonts: &map.HashMap<string.String, usize>,
+    tbl: &AnalyzedTable,
+    plans: &[ReflowCellPlan],
+    new_col_x: &[f64],
+    new_row_y: &[f64],
+    page_w: f64,
+    page_h: f64,
+) -> (vec.Vec<u8>, vec.Vec<(string.String, string.String)>) {
+    let mut out = vec.Vec::<u8>.with_capacity(parsed_ops.len() * 16 + 256);
+    let mut needed_fb_fonts = vec.Vec::<(string.String, string.String)>.new();
+
+    let nc = tbl.topo.num_cols as usize;
+    let nr = tbl.topo.num_rows as usize;
+    let env_x0 = tbl.col_x[0] - 4.0;
+    let env_x1 = tbl.col_x[nc] + 4.0;
+    let env_y0 = tbl.row_y[nr] - 4.0;
+    let env_y1 = tbl.row_y[0] + 4.0;
+
+    let mut emc_emissions = map.HashMap::<usize, vec.Vec<(usize, usize, usize)>>.new();
+    for ci in 0..plans.len() {
+        for pr in &plans[ci].para_ranges {
+            let eoi = pr.emc_op_idx;
+            match emc_emissions.get_mut(&eoi) {
+                Option.Some(list) => {
+                    list.push((ci, pr.line_start, pr.line_end));
+                }
+                Option.None => {
+                    let mut list = vec.Vec::<(usize, usize, usize)>.new();
+                    list.push((ci, pr.line_start, pr.line_end));
+                    let _ = emc_emissions.insert(eoi, list);
+                }
+            }
+        }
+    }
+
+    let mut gs = redact.GState.new();
+    let mut gs_stack = vec.Vec::<redact.GState>.new();
+    let mut tm = redact.MAT_IDENTITY;
+    let mut tlm = redact.MAT_IDENTITY;
+    let mut in_bt = false;
+    let mut mc_stack = vec.Vec::<McStackEntry>.new();
+    let mut pending_path = vec.Vec::<usize>.new();
+    let mut pending_clip = false;
+
+    for oi in 0..parsed_ops.len() {
+        let op = &parsed_ops[oi];
+        let nm = op.operator.as_str();
+
+        if redact.is_path_construct_op(nm) {
+            pending_path.push(oi);
+            continue;
+        }
+        if !pending_path.is_empty() {
+            if nm.eq("W") || nm.eq("W*") {
+                pending_clip = true;
+                pending_path.push(oi);
+                continue;
+            }
+            if redact.is_path_paint_op(nm) {
+                flush_remapped_path(
+                    store,
+                    parsed_ops,
+                    pending_path.as_slice(),
+                    pending_clip,
+                    op,
+                    gs.ctm,
+                    tbl.col_x.as_slice(),
+                    new_col_x,
+                    tbl.row_y.as_slice(),
+                    new_row_y,
+                    env_x0,
+                    env_y0,
+                    env_x1,
+                    env_y1,
+                    page_w,
+                    page_h,
+                    &mut out,
+                );
+                pending_path.clear();
+                pending_clip = false;
+                continue;
+            }
+            for pi in &pending_path {
+                redact.emit_content_op(store, &parsed_ops[*pi], &mut out);
+            }
+            pending_path.clear();
+            pending_clip = false;
+        }
+
+        if nm.eq("BT") {
+            in_bt = true;
+        } else if nm.eq("ET") {
+            in_bt = false;
+        }
+
+        if redact.apply_common_gstate_op(store, op, &mut gs, &mut gs_stack, &mut tm, &mut tlm) {
+            redact.emit_content_op(store, op, &mut out);
+            continue;
+        }
+
+        if nm.eq("BMC") {
+            let tag = redact.op_name(store, op, 0).unwrap_or(string.String.new());
+            mc_stack.push(McStackEntry.{ mcid: Option.None, is_artifact: tag.as_str().eq("Artifact"), bdc_op_idx: oi });
+            redact.emit_content_op(store, op, &mut out);
+            continue;
+        }
+        if nm.eq("BDC") {
+            let tag = redact.op_name(store, op, 0).unwrap_or(string.String.new());
+            let mcid_opt = op_bdc_mcid(store, op, prop_mcids);
+            mc_stack.push(McStackEntry.{ mcid: mcid_opt, is_artifact: tag.as_str().eq("Artifact"), bdc_op_idx: oi });
+            redact.emit_content_op(store, op, &mut out);
+            continue;
+        }
+        if nm.eq("EMC") {
+            match emc_emissions.get(&oi) {
+                Option.Some(list) => {
+                    for ent in list {
+                        let ci = ent.0;
+                        emit_cell_reflow_block(
+                            store,
+                            tbl,
+                            ci,
+                            &plans[ci],
+                            ent.1,
+                            ent.2,
+                            font_pool,
+                            fonts,
+                            new_col_x,
+                            new_row_y,
+                            gs.ctm,
+                            in_bt,
+                            &gs,
+                            tlm,
+                            &mut needed_fb_fonts,
+                            &mut out,
+                        );
+                    }
+                }
+                Option.None => {}
+            }
+            let _ = mc_stack.pop();
+            redact.emit_content_op(store, op, &mut out);
+            continue;
+        }
+
+        let is_text_show = nm.eq("Tj") || nm.eq("TJ") || nm.eq("'") || nm.eq("\"");
+        if is_text_show {
+            let strip = match active_mc_mcid(mc_stack.as_slice()) {
+                Option.Some(m) => tbl.mcid_to_cell.contains_key(&m),
+                Option.None => false,
+            };
+            if strip {
+                continue;
+            }
+        }
+
+        redact.emit_content_op(store, op, &mut out);
+    }
+
+    for pi in &pending_path {
+        redact.emit_content_op(store, &parsed_ops[*pi], &mut out);
+    }
+    return (out, needed_fb_fonts);
+}
+
+fn validate_target_grid(
+    tbl: &AnalyzedTable,
+    req_col_x: &[f64],
+    req_row_y: &[f64],
+) -> Result<(vec.Vec<f64>, vec.Vec<f64>), error.PdfError> {
+    let nc = tbl.topo.num_cols as usize;
+    let nr = tbl.topo.num_rows as usize;
+    if req_col_x.len() != nc + 1 || req_row_y.len() != nr + 1 {
+        return Result.Err(error.PdfError.InvalidSyntax);
+    }
+    let mut col_x = vec.Vec::<f64>.with_capacity(nc + 1);
+    for i in 0..(nc + 1) {
+        let x = req_col_x[i];
+        if !x.is_finite() {
+            return Result.Err(error.PdfError.InvalidSyntax);
+        }
+        if i > 0 && x <= col_x[i - 1] {
+            return Result.Err(error.PdfError.InvalidSyntax);
+        }
+        if i > 0 && x < col_x[i - 1] + MIN_TARGET_SPAN_PT {
+            col_x.push(col_x[i - 1] + MIN_TARGET_SPAN_PT);
+        } else {
+            col_x.push(x);
+        }
+    }
+    let mut row_y = vec.Vec::<f64>.with_capacity(nr + 1);
+    for i in 0..(nr + 1) {
+        let y = req_row_y[i];
+        if !y.is_finite() {
+            return Result.Err(error.PdfError.InvalidSyntax);
+        }
+        if i > 0 && y >= row_y[i - 1] {
+            return Result.Err(error.PdfError.InvalidSyntax);
+        }
+        if i > 0 && y > row_y[i - 1] - MIN_TARGET_SPAN_PT {
+            row_y.push(row_y[i - 1] - MIN_TARGET_SPAN_PT);
+        } else {
+            row_y.push(y);
+        }
+    }
+    return Result.Ok((col_x, row_y));
+}
+
+fn execute_table_grid_resize(
+    pdf_bytes: &[u8],
+    pw_opt: Option<&[u8]>,
+    page_idx: usize,
+    src: &mut doc.PdfDocument,
+    parsed_ops: &[stream.ContentOp],
+    font_pool: &[redact.FontMetric],
+    fonts: &map.HashMap<string.String, usize>,
+    prop_mcids: &map.HashMap<string.String, u32>,
+    page_w: f64,
+    page_h: f64,
+    tbl: &AnalyzedTable,
+    req_col_x: &[f64],
+    req_row_y: &[f64],
+    flags: u32,
+) -> Result<vec.Vec<u8>, error.PdfError> {
+    if tbl.non_axis_aligned {
+        return Result.Err(error.PdfError.InvalidSyntax);
+    }
+    let (new_col_x, mut new_row_y) = validate_target_grid(tbl, req_col_x, req_row_y)?;
+    let auto_grow = (flags & TABLE_RESIZE_FLAG_AUTO_GROW_ROWS) != 0;
+    let plans = compute_reflow_plans_and_grow(
+        tbl,
+        font_pool,
+        fonts,
+        new_col_x.as_slice(),
+        new_row_y.as_mut_slice(),
+        auto_grow,
+    );
+
+    let (new_cs, needed_fb_fonts) = rewrite_table_content_stream(
+        &mut src.store,
+        parsed_ops,
+        prop_mcids,
+        font_pool,
+        fonts,
+        tbl,
+        plans.as_slice(),
+        new_col_x.as_slice(),
+        new_row_y.as_slice(),
+        page_w,
+        page_h,
+    );
+
+    // Must use KEEP_CATALOG_ALL so /StructTreeRoot and /MarkInfo survive the edit.
+    let mut copied = ops.copy_all_pages_full_maybe_pw(pdf_bytes, pw_opt)?;
+    if page_idx >= copied.page_ids.len() {
+        return Result.Err(error.PdfError.ObjectNotFound);
+    }
+    for fbf in &needed_fb_fonts {
+        ops.ensure_page_standard_font(&mut copied, page_idx, fbf.0.as_str(), fbf.1.as_str());
+    }
+
+    let compressed = deflate.zlib_compress(new_cs.as_slice());
+    let mut page_streams = vec.Vec::<(usize, vec.Vec<u8>)>.with_capacity(1);
+    page_streams.push((page_idx, compressed));
+    redact.replace_pages_contents_streams(&mut copied, page_streams.as_slice())?;
+
+    // Refresh /BBox and remove stale /Width /Height on /Table, /TR, and /TH /TD.
+    let nc = tbl.topo.num_cols as usize;
+    let nr = tbl.topo.num_rows as usize;
+    let mut bbox_updates = vec.Vec::<(usize, ops.Rect)>.with_capacity(1 + nr + tbl.topo.cells.len());
+    bbox_updates.push((
+        tbl.topo.struct_elem_idx as usize,
+        ops.Rect.{
+            llx: new_col_x[0],
+            lly: new_row_y[nr],
+            urx: new_col_x[nc],
+            ury: new_row_y[0],
+        },
+    ));
+    for r in 0..nr {
+        bbox_updates.push((
+            tbl.topo.row_elem_idxs[r],
+            ops.Rect.{
+                llx: new_col_x[0],
+                lly: new_row_y[r + 1],
+                urx: new_col_x[nc],
+                ury: new_row_y[r],
+            },
+        ));
+    }
+    for ct in &tbl.topo.cells {
+        bbox_updates.push((
+            ct.elem_idx,
+            ops.Rect.{
+                llx: new_col_x[ct.col as usize],
+                lly: new_row_y[(ct.row + ct.row_span) as usize],
+                urx: new_col_x[(ct.col + ct.col_span) as usize],
+                ury: new_row_y[ct.row as usize],
+            },
+        ));
+    }
+    tagged.update_table_struct_bboxes_in_copied(&mut copied, bbox_updates.as_slice());
+
+    return Result.Ok(writer.write_pdf(&copied.store, copied.objs.as_slice(), copied.cat_ref, copied.info_ref));
+}
+
+pub fn resize_tagged_table_grid_maybe_pw(
+    pdf_bytes: &[u8],
+    pw_opt: Option<&[u8]>,
+    page_idx: usize,
+    struct_elem_idx_opt: Option<u32>,
+    src_rect: ops.Rect,
+    req_col_x: &[f64],
+    req_row_y: &[f64],
+    flags: u32,
+) -> Result<vec.Vec<u8>, error.PdfError> {
+    let mut src = doc.open_maybe_with_password(vec.Vec.from_slice(pdf_bytes), pw_opt)?;
+    let (_, parsed_ops, font_pool, fonts, prop_mcids, page_w, page_h, tables) =
+        load_page_and_analyze_tables(&mut src, page_idx, true)?;
+    let Option.Some(ti) = select_target_table(tables.as_slice(), struct_elem_idx_opt, src_rect) else {
+        return Result.Err(error.PdfError.ObjectNotFound);
+    };
+    return execute_table_grid_resize(
+        pdf_bytes,
+        pw_opt,
+        page_idx,
+        &mut src,
+        parsed_ops.as_slice(),
+        font_pool.as_slice(),
+        &fonts,
+        &prop_mcids,
+        page_w,
+        page_h,
+        &tables[ti],
+        req_col_x,
+        req_row_y,
+        flags,
+    );
+}
+
+pub fn resize_tagged_table_grid(
+    pdf_bytes: &[u8],
+    page_idx: usize,
+    struct_elem_idx_opt: Option<u32>,
+    src_rect: ops.Rect,
+    req_col_x: &[f64],
+    req_row_y: &[f64],
+    flags: u32,
+) -> Result<vec.Vec<u8>, error.PdfError> {
+    return resize_tagged_table_grid_maybe_pw(
+        pdf_bytes,
+        Option.None,
+        page_idx,
+        struct_elem_idx_opt,
+        src_rect,
+        req_col_x,
+        req_row_y,
+        flags,
+    );
+}
+
+pub fn resize_tagged_table_box_maybe_pw(
+    pdf_bytes: &[u8],
+    pw_opt: Option<&[u8]>,
+    page_idx: usize,
+    src_rect: ops.Rect,
+    dst_rect: ops.Rect,
+    flags: u32,
+) -> Result<vec.Vec<u8>, error.PdfError> {
+    if !src_rect.llx.is_finite() || !src_rect.lly.is_finite() || !src_rect.urx.is_finite() || !src_rect.ury.is_finite()
+        || !dst_rect.llx.is_finite() || !dst_rect.lly.is_finite() || !dst_rect.urx.is_finite() || !dst_rect.ury.is_finite() {
+        return Result.Err(error.PdfError.InvalidSyntax);
+    }
+    let nx0 = dst_rect.llx.min(dst_rect.urx);
+    let nx1 = dst_rect.llx.max(dst_rect.urx);
+    let ny_bot = dst_rect.lly.min(dst_rect.ury);
+    let ny_top = dst_rect.lly.max(dst_rect.ury);
+    if nx1 - nx0 < MIN_TARGET_SPAN_PT || ny_top - ny_bot < MIN_TARGET_SPAN_PT {
+        return Result.Err(error.PdfError.InvalidSyntax);
+    }
+
+    let mut src = doc.open_maybe_with_password(vec.Vec.from_slice(pdf_bytes), pw_opt)?;
+    let (_, parsed_ops, font_pool, fonts, prop_mcids, page_w, page_h, tables) =
+        load_page_and_analyze_tables(&mut src, page_idx, true)?;
+    let Option.Some(ti) = select_target_table(tables.as_slice(), Option.None, src_rect) else {
+        return Result.Err(error.PdfError.ObjectNotFound);
+    };
+    let tbl = &tables[ti];
+    let nc = tbl.topo.num_cols as usize;
+    let nr = tbl.topo.num_rows as usize;
+    let ow = (tbl.col_x[nc] - tbl.col_x[0]).max(1.0e-6);
+    let oh = (tbl.row_y[0] - tbl.row_y[nr]).max(1.0e-6);
+
+    let mut req_col_x = vec.Vec::<f64>.with_capacity(nc + 1);
+    for i in 0..(nc + 1) {
+        let t = (tbl.col_x[i] - tbl.col_x[0]) / ow;
+        req_col_x.push(nx0 + (nx1 - nx0) * t);
+    }
+    let mut req_row_y = vec.Vec::<f64>.with_capacity(nr + 1);
+    for i in 0..(nr + 1) {
+        let t = (tbl.row_y[0] - tbl.row_y[i]) / oh;
+        req_row_y.push(ny_top - (ny_top - ny_bot) * t);
+    }
+
+    return execute_table_grid_resize(
+        pdf_bytes,
+        pw_opt,
+        page_idx,
+        &mut src,
+        parsed_ops.as_slice(),
+        font_pool.as_slice(),
+        &fonts,
+        &prop_mcids,
+        page_w,
+        page_h,
+        tbl,
+        req_col_x.as_slice(),
+        req_row_y.as_slice(),
+        flags,
+    );
+}
+
+pub fn resize_tagged_table_box(
+    pdf_bytes: &[u8],
+    page_idx: usize,
+    src_rect: ops.Rect,
+    dst_rect: ops.Rect,
+    flags: u32,
+) -> Result<vec.Vec<u8>, error.PdfError> {
+    return resize_tagged_table_box_maybe_pw(pdf_bytes, Option.None, page_idx, src_rect, dst_rect, flags);
+}
+
+// ============================================================================
+// Unit tests
+// ============================================================================
+
+fn t_build_tagged_table_pdf(content_stream: &str, nested_p: bool, with_spans: bool) -> vec.Vec<u8> {
+    let mut store = types.CosStore.new();
+    let mut objs = vec.Vec::<writer.IndirectObj>.new();
+    let cat_ref = types.ObjRef.{ num: 1, gen: 0 };
+    let pages_ref = types.ObjRef.{ num: 2, gen: 0 };
+    let page0_ref = types.ObjRef.{ num: 3, gen: 0 };
+    let cs_ref = types.ObjRef.{ num: 4, gen: 0 };
+    let f1_ref = types.ObjRef.{ num: 5, gen: 0 };
+    let f2_ref = types.ObjRef.{ num: 6, gen: 0 };
+    let sr_ref = types.ObjRef.{ num: 7, gen: 0 };
+    let tbl_ref = types.ObjRef.{ num: 8, gen: 0 };
+    let mut next_num: u32 = 9;
+
+    // /F1 Helvetica, /F2 Helvetica-Bold
+    let mut f1 = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut f1, "Type", store.add_name("Font"));
+    types.entries_set(&mut f1, "Subtype", store.add_name("Type1"));
+    types.entries_set(&mut f1, "BaseFont", store.add_name("Helvetica"));
+    types.entries_set(&mut f1, "Encoding", store.add_name("WinAnsiEncoding"));
+    objs.push(writer.IndirectObj.{ obj_ref: f1_ref, id: store.add_dict(f1) });
+
+    let mut f2 = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut f2, "Type", store.add_name("Font"));
+    types.entries_set(&mut f2, "Subtype", store.add_name("Type1"));
+    types.entries_set(&mut f2, "BaseFont", store.add_name("Helvetica-Bold"));
+    types.entries_set(&mut f2, "Encoding", store.add_name("WinAnsiEncoding"));
+    objs.push(writer.IndirectObj.{ obj_ref: f2_ref, id: store.add_dict(f2) });
+
+    let mut fonts = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut fonts, "F1", store.add_ref(f1_ref));
+    types.entries_set(&mut fonts, "F2", store.add_ref(f2_ref));
+    let mut res = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut res, "Font", store.add_dict(fonts));
+
+    objs.push(writer.IndirectObj.{
+        obj_ref: cs_ref,
+        id: store.add_stream(vec.Vec::<types.DictEntry>.new(), vec.Vec.from_slice(mem.str_bytes(content_stream))),
+    });
+
+    let mb = vec.Vec.from_slice(&[store.add_int(0), store.add_int(0), store.add_int(612), store.add_int(792)]);
+    let mut page0 = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut page0, "Type", store.add_name("Page"));
+    types.entries_set(&mut page0, "Parent", store.add_ref(pages_ref));
+    types.entries_set(&mut page0, "MediaBox", store.add_array(mb));
+    types.entries_set(&mut page0, "Resources", store.add_dict(res));
+    types.entries_set(&mut page0, "Contents", store.add_ref(cs_ref));
+    objs.push(writer.IndirectObj.{ obj_ref: page0_ref, id: store.add_dict(page0) });
+
+    let mut kids = vec.Vec::<idx.Id<types.ObjSlot>>.new();
+    kids.push(store.add_ref(page0_ref));
+    let mut pages = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut pages, "Type", store.add_name("Pages"));
+    types.entries_set(&mut pages, "Kids", store.add_array(kids));
+    types.entries_set(&mut pages, "Count", store.add_int(1));
+    objs.push(writer.IndirectObj.{ obj_ref: pages_ref, id: store.add_dict(pages) });
+
+    let mut tr_refs = vec.Vec::<idx.Id<types.ObjSlot>>.new();
+    if nested_p {
+        // 2x2 table: r0c0 has two /P children (mcids 0 and 1 via /Span), r0c1 has mcid 2, r1c0 mcid 3, r1c1 mcid 4
+        let mut r0_cells = vec.Vec::<idx.Id<types.ObjSlot>>.new();
+        let sp0_ref = types.ObjRef.{ num: next_num, gen: 0 };
+        next_num = next_num + 1;
+        let mut sp0 = vec.Vec::<types.DictEntry>.new();
+        types.entries_set(&mut sp0, "S", store.add_name("Span"));
+        types.entries_set(&mut sp0, "K", store.add_int(0));
+        objs.push(writer.IndirectObj.{ obj_ref: sp0_ref, id: store.add_dict(sp0) });
+
+        let p0_ref = types.ObjRef.{ num: next_num, gen: 0 };
+        next_num = next_num + 1;
+        let mut p0 = vec.Vec::<types.DictEntry>.new();
+        types.entries_set(&mut p0, "S", store.add_name("P"));
+        types.entries_set(&mut p0, "K", store.add_ref(sp0_ref));
+        objs.push(writer.IndirectObj.{ obj_ref: p0_ref, id: store.add_dict(p0) });
+
+        let p1_ref = types.ObjRef.{ num: next_num, gen: 0 };
+        next_num = next_num + 1;
+        let mut p1 = vec.Vec::<types.DictEntry>.new();
+        types.entries_set(&mut p1, "S", store.add_name("P"));
+        types.entries_set(&mut p1, "K", store.add_int(1));
+        objs.push(writer.IndirectObj.{ obj_ref: p1_ref, id: store.add_dict(p1) });
+
+        let c0_ref = types.ObjRef.{ num: next_num, gen: 0 };
+        next_num = next_num + 1;
+        let mut c0 = vec.Vec::<types.DictEntry>.new();
+        types.entries_set(&mut c0, "S", store.add_name("TD"));
+        let p0_id = store.add_ref(p0_ref);
+        let p1_id = store.add_ref(p1_ref);
+        types.entries_set(&mut c0, "K", store.add_array(vec.Vec.from_slice(&[p0_id, p1_id])));
+        objs.push(writer.IndirectObj.{ obj_ref: c0_ref, id: store.add_dict(c0) });
+        r0_cells.push(store.add_ref(c0_ref));
+
+        let c1_ref = types.ObjRef.{ num: next_num, gen: 0 };
+        next_num = next_num + 1;
+        let mut c1 = vec.Vec::<types.DictEntry>.new();
+        types.entries_set(&mut c1, "S", store.add_name("TD"));
+        types.entries_set(&mut c1, "K", store.add_int(2));
+        objs.push(writer.IndirectObj.{ obj_ref: c1_ref, id: store.add_dict(c1) });
+        r0_cells.push(store.add_ref(c1_ref));
+
+        let tr0_ref = types.ObjRef.{ num: next_num, gen: 0 };
+        next_num = next_num + 1;
+        let mut tr0 = vec.Vec::<types.DictEntry>.new();
+        types.entries_set(&mut tr0, "S", store.add_name("TR"));
+        types.entries_set(&mut tr0, "K", store.add_array(r0_cells));
+        objs.push(writer.IndirectObj.{ obj_ref: tr0_ref, id: store.add_dict(tr0) });
+        tr_refs.push(store.add_ref(tr0_ref));
+
+        let mut r1_cells = vec.Vec::<idx.Id<types.ObjSlot>>.new();
+        for m in [3i64, 4i64] {
+            let cr = types.ObjRef.{ num: next_num, gen: 0 };
+            next_num = next_num + 1;
+            let mut cd = vec.Vec::<types.DictEntry>.new();
+            types.entries_set(&mut cd, "S", store.add_name("TD"));
+            types.entries_set(&mut cd, "K", store.add_int(m));
+            objs.push(writer.IndirectObj.{ obj_ref: cr, id: store.add_dict(cd) });
+            r1_cells.push(store.add_ref(cr));
+        }
+        let tr1_ref = types.ObjRef.{ num: next_num, gen: 0 };
+        next_num = next_num + 1;
+        let mut tr1 = vec.Vec::<types.DictEntry>.new();
+        types.entries_set(&mut tr1, "S", store.add_name("TR"));
+        types.entries_set(&mut tr1, "K", store.add_array(r1_cells));
+        objs.push(writer.IndirectObj.{ obj_ref: tr1_ref, id: store.add_dict(tr1) });
+        tr_refs.push(store.add_ref(tr1_ref));
+    } else if with_spans {
+        // 3x3 logical table:
+        // r0: (0,0) ColSpan=2 mcid 0, (0,2) RowSpan=2 mcid 1
+        // r1: (1,0) mcid 2, (1,1) mcid 3
+        // r2: (2,0) mcid 4, (2,1) mcid 5, (2,2) mcid 6
+        let tr0_c0 = types.ObjRef.{ num: next_num, gen: 0 };
+        next_num = next_num + 1;
+        let mut a0 = vec.Vec::<types.DictEntry>.new();
+        types.entries_set(&mut a0, "O", store.add_name("Table"));
+        types.entries_set(&mut a0, "ColSpan", store.add_int(2));
+        let mut c0 = vec.Vec::<types.DictEntry>.new();
+        types.entries_set(&mut c0, "S", store.add_name("TH"));
+        types.entries_set(&mut c0, "A", store.add_dict(a0));
+        types.entries_set(&mut c0, "K", store.add_int(0));
+        objs.push(writer.IndirectObj.{ obj_ref: tr0_c0, id: store.add_dict(c0) });
+
+        let tr0_c1 = types.ObjRef.{ num: next_num, gen: 0 };
+        next_num = next_num + 1;
+        let mut a1 = vec.Vec::<types.DictEntry>.new();
+        types.entries_set(&mut a1, "O", store.add_name("Table"));
+        types.entries_set(&mut a1, "RowSpan", store.add_int(2));
+        let mut c1 = vec.Vec::<types.DictEntry>.new();
+        types.entries_set(&mut c1, "S", store.add_name("TH"));
+        types.entries_set(&mut c1, "A", store.add_dict(a1));
+        types.entries_set(&mut c1, "K", store.add_int(1));
+        objs.push(writer.IndirectObj.{ obj_ref: tr0_c1, id: store.add_dict(c1) });
+
+        let tr0_ref = types.ObjRef.{ num: next_num, gen: 0 };
+        next_num = next_num + 1;
+        let mut tr0 = vec.Vec::<types.DictEntry>.new();
+        types.entries_set(&mut tr0, "S", store.add_name("TR"));
+        let tc0_id = store.add_ref(tr0_c0);
+        let tc1_id = store.add_ref(tr0_c1);
+        types.entries_set(&mut tr0, "K", store.add_array(vec.Vec.from_slice(&[tc0_id, tc1_id])));
+        objs.push(writer.IndirectObj.{ obj_ref: tr0_ref, id: store.add_dict(tr0) });
+        tr_refs.push(store.add_ref(tr0_ref));
+
+        let mut r1_kids = vec.Vec::<idx.Id<types.ObjSlot>>.new();
+        for m in [2i64, 3i64] {
+            let cr = types.ObjRef.{ num: next_num, gen: 0 };
+            next_num = next_num + 1;
+            let mut cd = vec.Vec::<types.DictEntry>.new();
+            types.entries_set(&mut cd, "S", store.add_name("TD"));
+            types.entries_set(&mut cd, "K", store.add_int(m));
+            objs.push(writer.IndirectObj.{ obj_ref: cr, id: store.add_dict(cd) });
+            r1_kids.push(store.add_ref(cr));
+        }
+        let tr1_ref = types.ObjRef.{ num: next_num, gen: 0 };
+        next_num = next_num + 1;
+        let mut tr1 = vec.Vec::<types.DictEntry>.new();
+        types.entries_set(&mut tr1, "S", store.add_name("TR"));
+        types.entries_set(&mut tr1, "K", store.add_array(r1_kids));
+        objs.push(writer.IndirectObj.{ obj_ref: tr1_ref, id: store.add_dict(tr1) });
+        tr_refs.push(store.add_ref(tr1_ref));
+
+        let mut r2_kids = vec.Vec::<idx.Id<types.ObjSlot>>.new();
+        for m in [4i64, 5i64, 6i64] {
+            let cr = types.ObjRef.{ num: next_num, gen: 0 };
+            next_num = next_num + 1;
+            let mut cd = vec.Vec::<types.DictEntry>.new();
+            types.entries_set(&mut cd, "S", store.add_name("TD"));
+            types.entries_set(&mut cd, "K", store.add_int(m));
+            objs.push(writer.IndirectObj.{ obj_ref: cr, id: store.add_dict(cd) });
+            r2_kids.push(store.add_ref(cr));
+        }
+        let tr2_ref = types.ObjRef.{ num: next_num, gen: 0 };
+        next_num = next_num + 1;
+        let mut tr2 = vec.Vec::<types.DictEntry>.new();
+        types.entries_set(&mut tr2, "S", store.add_name("TR"));
+        types.entries_set(&mut tr2, "K", store.add_array(r2_kids));
+        objs.push(writer.IndirectObj.{ obj_ref: tr2_ref, id: store.add_dict(tr2) });
+        tr_refs.push(store.add_ref(tr2_ref));
+    } else {
+        // Standard 3x3 table, mcids 0..8
+        let mut mcid: i64 = 0;
+        for r in 0..3usize {
+            let mut c_refs = vec.Vec::<idx.Id<types.ObjSlot>>.new();
+            let role = if r == 0 then "TH" else "TD";
+            for _ in 0..3usize {
+                let cr = types.ObjRef.{ num: next_num, gen: 0 };
+                next_num = next_num + 1;
+                let mut cd = vec.Vec::<types.DictEntry>.new();
+                types.entries_set(&mut cd, "S", store.add_name(role));
+                types.entries_set(&mut cd, "K", store.add_int(mcid));
+                mcid = mcid + 1;
+                objs.push(writer.IndirectObj.{ obj_ref: cr, id: store.add_dict(cd) });
+                c_refs.push(store.add_ref(cr));
+            }
+            let tr_ref = types.ObjRef.{ num: next_num, gen: 0 };
+            next_num = next_num + 1;
+            let mut tr_d = vec.Vec::<types.DictEntry>.new();
+            types.entries_set(&mut tr_d, "S", store.add_name("TR"));
+            types.entries_set(&mut tr_d, "K", store.add_array(c_refs));
+            objs.push(writer.IndirectObj.{ obj_ref: tr_ref, id: store.add_dict(tr_d) });
+            tr_refs.push(store.add_ref(tr_ref));
+        }
+    }
+
+    let mut tbl = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut tbl, "S", store.add_name("Table"));
+    types.entries_set(&mut tbl, "Pg", store.add_ref(page0_ref));
+    types.entries_set(&mut tbl, "K", store.add_array(tr_refs));
+    objs.push(writer.IndirectObj.{ obj_ref: tbl_ref, id: store.add_dict(tbl) });
+
+    let mut sr = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut sr, "Type", store.add_name("StructTreeRoot"));
+    types.entries_set(&mut sr, "K", store.add_ref(tbl_ref));
+    objs.push(writer.IndirectObj.{ obj_ref: sr_ref, id: store.add_dict(sr) });
+
+    let mut mi = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut mi, "Marked", store.add_bool(true));
+    let mut cat = vec.Vec::<types.DictEntry>.new();
+    types.entries_set(&mut cat, "Type", store.add_name("Catalog"));
+    types.entries_set(&mut cat, "Pages", store.add_ref(pages_ref));
+    types.entries_set(&mut cat, "MarkInfo", store.add_dict(mi));
+    types.entries_set(&mut cat, "StructTreeRoot", store.add_ref(sr_ref));
+    objs.push(writer.IndirectObj.{ obj_ref: cat_ref, id: store.add_dict(cat) });
+
+    return writer.write_pdf(&store, objs.as_slice(), cat_ref, Option.None);
+}
+
+fn t_basic_3x3_stream() -> string.String {
+    let s = concat_str_parts(&[
+        // Outer & grid stroked lines: x=[50, 210, 310, 410], y=[700, 676, 652, 628]
+        "0.5 w 0 0 0 RG ",
+        "50 700 m 410 700 l S ",
+        "50 676 m 410 676 l S ",
+        "50 652 m 410 652 l S ",
+        "50 628 m 410 628 l S ",
+        "50 700 m 50 628 l S ",
+        "210 700 m 210 628 l S ",
+        "310 700 m 310 628 l S ",
+        "410 700 m 410 628 l S ",
+        // Row 0 (header, bold dark blue /F2 11 Tf)
+        "/TH <</MCID 0>> BDC BT /F2 11 Tf 0 0.2 0.6 rg 1 0 0 1 56 684 Tm (Quarterly Revenue Report) Tj ET EMC ",
+        "/TH <</MCID 1>> BDC BT /F2 11 Tf 0 0.2 0.6 rg 1 0 0 1 243 684 Tm (Status) Tj ET EMC ",
+        "/TH <</MCID 2>> BDC BT /F2 11 Tf 0 0.2 0.6 rg 1 0 0 1 362 684 Tm (Amount) Tj ET EMC ",
+        // Row 1 (body, /F1 10 Tf gray): left, center, right
+        "/TD <</MCID 3>> BDC BT /F1 10 Tf 0.2 0.2 0.2 rg 1 0 0 1 56 660 Tm (North America) Tj ET EMC ",
+        "/TD <</MCID 4>> BDC BT /F1 10 Tf 0.2 0.2 0.2 rg 1 0 0 1 251 660 Tm (OK) Tj ET EMC ",
+        "/TD <</MCID 5>> BDC BT /F1 10 Tf 0.2 0.2 0.2 rg 1 0 0 1 368 660 Tm ($1,250) Tj ET EMC ",
+        // Row 2
+        "/TD <</MCID 6>> BDC BT /F1 10 Tf 0.2 0.2 0.2 rg 1 0 0 1 56 636 Tm (Europe) Tj ET EMC ",
+        "/TD <</MCID 7>> BDC BT /F1 10 Tf 0.2 0.2 0.2 rg 1 0 0 1 245 636 Tm (Open) Tj ET EMC ",
+        "/TD <</MCID 8>> BDC BT /F1 10 Tf 0.2 0.2 0.2 rg 1 0 0 1 376 636 Tm ($980) Tj ET EMC ",
+    ]);
+    return s;
+}
+
+fn concat_str_parts(parts: &[&str]) -> string.String {
+    let mut out = string.String.new();
+    for p in parts {
+        out.push_str(*p);
+    }
+    return out;
+}
+
+fn t_find_runs_containing(pdf: &[u8], needle: &str) -> vec.Vec<dl.TextRun> {
+    let mut d = doc.open(vec.Vec.from_slice(pdf)).unwrap();
+    let list = eval.build_page_display_list(&mut d, 0).unwrap();
+    let mut out = vec.Vec::<dl.TextRun>.new();
+    for tr in &list.text_runs {
+        if tr.text.as_str().contains(needle) {
+            out.push(dl.TextRun.{
+                font_idx: tr.font_idx,
+                font_name: string.String.from_str(tr.font_name.as_str()),
+                font_size: tr.font_size,
+                ctm: tr.ctm,
+                bbox: tr.bbox,
+                glyph_start: tr.glyph_start,
+                glyph_len: tr.glyph_len,
+                text: string.String.from_str(tr.text.as_str()),
+            });
+        }
+    }
+    return out;
+}
+
+fn t_extract_page_raw_cs(pdf: &[u8], pw_opt: Option<&[u8]>) -> vec.Vec<u8> {
+    let mut d = doc.open_maybe_with_password(vec.Vec.from_slice(pdf), pw_opt).unwrap();
+    let pages = ops.collect_doc_pages(&mut d).unwrap();
+    let pid = d.get_object(pages[0].page_num).unwrap();
+    return redact.decode_page_contents(&mut d, pid).unwrap();
+}
+
+test fn table_edit_basic_3x3_wrap_and_unwrap() {
+    let cs = t_basic_3x3_stream();
+    let pdf = t_build_tagged_table_pdf(cs.as_str(), false, false);
+    let tables = inspect_page_tables(pdf.as_slice(), 0).unwrap();
+    debug.assert(tables.len() == 1, "detected 1 table");
+    let t = &tables[0];
+    debug.assert(t.num_rows == 3 && t.num_cols == 3, "3x3 grid");
+    debug.assert((t.col_x[0] - 50.0).abs() < 1.0 && (t.col_x[1] - 210.0).abs() < 1.0 && (t.col_x[3] - 410.0).abs() < 1.0, "col_x snapped");
+    debug.assert((t.row_y[0] - 700.0).abs() < 1.0 && (t.row_y[1] - 676.0).abs() < 1.0 && (t.row_y[3] - 628.0).abs() < 1.0, "row_y snapped");
+
+    // 1. Narrow col 0 from 160pt to 75pt -> "Quarterly Revenue Report" must wrap onto 2-3 lines and auto-grow row 0!
+    let narrow_cols: [f64; 4] = [50.0, 125.0, 225.0, 325.0];
+    let orig_rows: [f64; 4] = [700.0, 676.0, 652.0, 628.0];
+    let narrowed = resize_tagged_table_grid(
+        pdf.as_slice(),
+        0,
+        Option.Some(t.struct_elem_idx),
+        t.bbox,
+        &narrow_cols,
+        &orig_rows,
+        TABLE_RESIZE_FLAG_AUTO_GROW_ROWS,
+    ).unwrap();
+
+    let t_narrow = inspect_page_tables(narrowed.as_slice(), 0).unwrap();
+    debug.assert(t_narrow.len() == 1, "struct tree survived narrow resize");
+    let row0_h = t_narrow[0].row_y[0] - t_narrow[0].row_y[1];
+    debug.assert(row0_h > 30.0, "row 0 auto-grew for wrapped lines");
+    debug.assert(t_narrow[0].row_y[3] < 620.0, "rows 1-2 shifted down");
+
+    // Verify rendered lines of "Quarterly Revenue Report" fit inside cell [50, row_y[1], 125, 700].
+    let q_runs = t_find_runs_containing(narrowed.as_slice(), "Quarterly");
+    let r_runs = t_find_runs_containing(narrowed.as_slice(), "Report");
+    debug.assert(!q_runs.is_empty() && !r_runs.is_empty(), "wrapped text present in display list");
+    debug.assert((q_runs[0].bbox.min_y - r_runs[0].bbox.min_y).abs() > 8.0, "Quarterly and Report on separate lines");
+    for run in &q_runs {
+        debug.assert((run.bbox.min_x as f64) >= 49.0 && (run.bbox.max_x as f64) <= 126.0, "Quarterly x inside col 0");
+        debug.assert((run.bbox.min_y as f64) >= t_narrow[0].row_y[1] - 1.0 && (run.bbox.max_y as f64) <= 701.0, "Quarterly y inside row 0");
+    }
+
+    // 2. Widen col 0 back to 180pt -> unwraps back onto 1 line!
+    let wide_cols: [f64; 4] = [50.0, 230.0, 330.0, 430.0];
+    let wide_rows: [f64; 4] = [700.0, 676.0, 652.0, 628.0];
+    let widened = resize_tagged_table_grid(
+        narrowed.as_slice(),
+        0,
+        Option.Some(t_narrow[0].struct_elem_idx),
+        t_narrow[0].bbox,
+        &wide_cols,
+        &wide_rows,
+        TABLE_RESIZE_FLAG_AUTO_GROW_ROWS,
+    ).unwrap();
+    let single_runs = t_find_runs_containing(widened.as_slice(), "Quarterly Revenue Report");
+    debug.assert(single_runs.len() == 1, "unwrapped back to single line");
+    debug.assert((single_runs[0].bbox.min_x as f64 - 56.0).abs() < 3.0, "left-aligned wrapped cell stayed left-aligned on edit 2");
+}
+
+test fn table_edit_preserves_alignment_fonts_and_colors() {
+    let cs = t_basic_3x3_stream();
+    let pdf = t_build_tagged_table_pdf(cs.as_str(), false, false);
+    let tables = inspect_page_tables(pdf.as_slice(), 0).unwrap();
+    let t = &tables[0];
+
+    let wide_cols: [f64; 4] = [50.0, 240.0, 360.0, 500.0];
+    let rows: [f64; 4] = [700.0, 672.0, 644.0, 616.0];
+    let out = resize_tagged_table_grid(
+        pdf.as_slice(),
+        0,
+        Option.Some(t.struct_elem_idx),
+        t.bbox,
+        &wide_cols,
+        &rows,
+        TABLE_RESIZE_FLAG_AUTO_GROW_ROWS,
+    ).unwrap();
+
+    let raw = t_extract_page_raw_cs(out.as_slice(), Option.None);
+    let raw_s = string.String.from_utf8(raw).unwrap();
+    debug.assert(raw_s.as_str().contains("/F2 11 Tf"), "header font /F2 11 Tf preserved");
+    debug.assert(raw_s.as_str().contains("/F1 10 Tf"), "body font /F1 10 Tf preserved");
+    debug.assert(raw_s.as_str().contains("0 0.2 0.6 rg"), "header dark blue fill preserved");
+    debug.assert(raw_s.as_str().contains("0.2 0.2 0.2 rg"), "body gray fill preserved");
+
+    // Check alignment: "North America" left near 56, "OK" centered near 300, "$1,250" right near 494.
+    let left_r = t_find_runs_containing(out.as_slice(), "North America");
+    let ctr_r = t_find_runs_containing(out.as_slice(), "OK");
+    let rgt_r = t_find_runs_containing(out.as_slice(), "$1,250");
+    debug.assert(left_r.len() == 1 && (left_r[0].bbox.min_x as f64 - 56.0).abs() < 3.0, "left alignment preserved");
+    let ctr_mid = ((ctr_r[0].bbox.min_x + ctr_r[0].bbox.max_x) * 0.5) as f64;
+    debug.assert(ctr_r.len() == 1 && (ctr_mid - 300.0).abs() < 5.0, "center alignment preserved");
+    debug.assert(rgt_r.len() == 1 && (rgt_r[0].bbox.max_x as f64) > 475.0 && (rgt_r[0].bbox.max_x as f64) < 500.0, "right alignment preserved");
+}
+
+test fn table_edit_nested_mcid_thin_rects_and_bdc_in_bt() {
+    // Word/QuestPDF style: thin 0.5pt filled border rects inside /Artifact BMC ... EMC,
+    // nested /TD -> /P -> /Span MCIDs (two /P in cell (0,0)), and BDC nested inside outer BT ... ET.
+    let cs = concat_str_parts(&[
+        "/Artifact BMC 0 0 0 rg ",
+        "50 700 200 0.5 re f ",
+        "50 660 200 0.5 re f ",
+        "50 620 200 0.5 re f ",
+        "50 620 0.5 80 re f ",
+        "150 620 0.5 80 re f ",
+        "250 620 0.5 80 re f ",
+        "EMC ",
+        "BT /F1 10 Tf ",
+        "/Span <</MCID 0>> BDC 1 0 0 1 56 686 Tm (LineOne) Tj EMC ",
+        "/P <</MCID 1>> BDC 1 0 0 1 56 672 Tm (LineTwo) Tj EMC ",
+        "/TD <</MCID 2>> BDC 1 0 0 1 156 680 Tm (RightTop) Tj EMC ",
+        "/TD <</MCID 3>> BDC 1 0 0 1 56 640 Tm (BotLeft) Tj EMC ",
+        "/TD <</MCID 4>> BDC 1 0 0 1 156 640 Tm (BotRight) Tj EMC ",
+        "ET",
+    ]);
+    let pdf = t_build_tagged_table_pdf(cs.as_str(), true, false);
+    let tables = inspect_page_tables(pdf.as_slice(), 0).unwrap();
+    debug.assert(tables.len() == 1 && tables[0].num_rows == 2 && tables[0].num_cols == 2, "detected nested 2x2 table");
+
+    // Stretch height 2.5x: 80pt -> 200pt (y: 700 -> 500)
+    let dst = ops.Rect.{ llx: 50.0, lly: 500.0, urx: 250.0, ury: 700.0 };
+    let out = resize_tagged_table_box(pdf.as_slice(), 0, tables[0].bbox, dst, TABLE_RESIZE_FLAG_AUTO_GROW_ROWS).unwrap();
+
+    // Verify horizontal thin-rect border thickness remained 0.5pt (not 1.25pt)!
+    let raw = t_extract_page_raw_cs(out.as_slice(), Option.None);
+    let mut d = doc.open(vec.Vec.from_slice(out.as_slice())).unwrap();
+    let parsed = stream.parse_content_stream(raw.as_slice(), &mut d.store).unwrap();
+    let mut found_thin_h: usize = 0;
+    let mut stretched_h: usize = 0;
+    for op in &parsed {
+        if op.operator.as_str().eq("re") && op.operands.len() >= 4 {
+            let w = redact.op_f64(&d.store, op, 2, 0.0);
+            let h = redact.op_f64(&d.store, op, 3, 0.0);
+            if w > 150.0 && h < 5.0 {
+                if (h - 0.5).abs() < 0.05 {
+                    found_thin_h = found_thin_h + 1;
+                } else {
+                    stretched_h = stretched_h + 1;
+                }
+            }
+        }
+    }
+    debug.assert(found_thin_h == 3 && stretched_h == 0, "all 3 horizontal 0.5pt border rects kept 0.5pt thickness");
+
+    // Distinct /P children stay on separate lines
+    let l1 = t_find_runs_containing(out.as_slice(), "LineOne");
+    let l2 = t_find_runs_containing(out.as_slice(), "LineTwo");
+    debug.assert(l1.len() == 1 && l2.len() == 1, "both /P paragraphs rendered");
+    debug.assert((l1[0].bbox.min_y - l2[0].bbox.min_y).abs() > 8.0, "distinct /P children kept hard break");
+
+    // Second consecutive resize keeps distinct /P paragraphs on separate lines!
+    let t2 = inspect_page_tables(out.as_slice(), 0).unwrap();
+    debug.assert(t2.len() == 1, "nested table survived edit 1");
+    let dst2 = ops.Rect.{ llx: 50.0, lly: 500.0, urx: 360.0, ury: 700.0 };
+    let out2 = resize_tagged_table_box(out.as_slice(), 0, t2[0].bbox, dst2, TABLE_RESIZE_FLAG_AUTO_GROW_ROWS).unwrap();
+    let l1_2 = t_find_runs_containing(out2.as_slice(), "LineOne");
+    let l2_2 = t_find_runs_containing(out2.as_slice(), "LineTwo");
+    debug.assert(l1_2.len() == 1 && l2_2.len() == 1, "both /P paragraphs rendered after edit 2");
+    debug.assert((l1_2[0].bbox.min_y - l2_2[0].bbox.min_y).abs() > 8.0, "distinct /P children kept hard break across consecutive edit");
+}
+
+test fn table_edit_colspan_rowspan_and_rejections() {
+    // 3x3 logical table with ColSpan=2 on (0,0) and RowSpan=2 on (0,2)
+    let cs = concat_str_parts(&[
+        "0.5 w 0 0 0 RG ",
+        "50 700 m 350 700 l S 50 676 m 250 676 l S 50 652 m 350 652 l S 50 628 m 350 628 l S ",
+        "50 700 m 50 628 l S 150 676 m 150 628 l S 250 700 m 250 628 l S 350 700 m 350 628 l S ",
+        "/TH <</MCID 0>> BDC BT /F2 10 Tf 1 0 0 1 56 684 Tm (Merged Header Title Across Two) Tj ET EMC ",
+        "/TH <</MCID 1>> BDC BT /F2 10 Tf 1 0 0 1 256 672 Tm (Tall) Tj ET EMC ",
+        "/TD <</MCID 2>> BDC BT /F1 10 Tf 1 0 0 1 56 660 Tm (A1) Tj ET EMC ",
+        "/TD <</MCID 3>> BDC BT /F1 10 Tf 1 0 0 1 156 660 Tm (B1) Tj ET EMC ",
+        "/TD <</MCID 4>> BDC BT /F1 10 Tf 1 0 0 1 56 636 Tm (A2) Tj ET EMC ",
+        "/TD <</MCID 5>> BDC BT /F1 10 Tf 1 0 0 1 156 636 Tm (B2) Tj ET EMC ",
+        "/TD <</MCID 6>> BDC BT /F1 10 Tf 1 0 0 1 256 636 Tm (C2) Tj ET EMC ",
+    ]);
+    let pdf = t_build_tagged_table_pdf(cs.as_str(), false, true);
+    let tables = inspect_page_tables(pdf.as_slice(), 0).unwrap();
+    debug.assert(tables.len() == 1 && tables[0].num_rows == 3 && tables[0].num_cols == 3, "spanned 3x3 grid");
+    debug.assert(tables[0].cells[0].col_span == 2 && tables[0].cells[1].row_span == 2, "ColSpan 2 and RowSpan 2 preserved");
+
+    // Resize so col0+col1 = 220pt -> header fits on 1 line across combined width!
+    let new_cols: [f64; 4] = [50.0, 160.0, 270.0, 370.0];
+    let new_rows: [f64; 4] = [700.0, 676.0, 652.0, 628.0];
+    let out = resize_tagged_table_grid(
+        pdf.as_slice(),
+        0,
+        Option.Some(tables[0].struct_elem_idx),
+        tables[0].bbox,
+        &new_cols,
+        &new_rows,
+        TABLE_RESIZE_FLAG_AUTO_GROW_ROWS,
+    ).unwrap();
+    let hdr = t_find_runs_containing(out.as_slice(), "Merged Header Title Across Two");
+    debug.assert(hdr.len() == 1 && (hdr[0].bbox.max_x as f64) > 165.0 && (hdr[0].bbox.max_x as f64) < 270.0, "ColSpan 2 header spans across cols 0..2");
+
+    // Untagged PDF rejection -> ObjectNotFound
+    let untagged = doc.create_hello_pdf("No table here");
+    debug.assert(match resize_tagged_table_box(
+        untagged.as_slice(),
+        0,
+        ops.Rect.{ llx: 0.0, lly: 0.0, urx: 200.0, ury: 200.0 },
+        ops.Rect.{ llx: 0.0, lly: 0.0, urx: 300.0, ury: 300.0 },
+        TABLE_RESIZE_FLAG_AUTO_GROW_ROWS,
+    ) {
+        Result.Err(error.PdfError.ObjectNotFound) => true,
+        _ => false,
+    }, "untagged PDF returns ObjectNotFound");
+
+    // Non-axis-aligned CTM rejection -> InvalidSyntax
+    let rot_cs = concat_str_parts(&[
+        "q 0 1 -1 0 300 300 cm ",
+        "/TD <</MCID 0>> BDC BT /F1 10 Tf 1 0 0 1 10 10 Tm (Rotated) Tj ET EMC ",
+        "Q",
+    ]);
+    let rot_pdf = t_build_tagged_table_pdf(rot_cs.as_str(), false, false);
+    debug.assert(match resize_tagged_table_box(
+        rot_pdf.as_slice(),
+        0,
+        ops.Rect.{ llx: 0.0, lly: 0.0, urx: 400.0, ury: 400.0 },
+        ops.Rect.{ llx: 0.0, lly: 0.0, urx: 500.0, ury: 500.0 },
+        TABLE_RESIZE_FLAG_AUTO_GROW_ROWS,
+    ) {
+        Result.Err(error.PdfError.InvalidSyntax) => true,
+        _ => false,
+    }, "rotated table returns InvalidSyntax");
+}
+
+test fn table_edit_encrypted_tagged_pdf() {
+    let cs = t_basic_3x3_stream();
+    let plain = t_build_tagged_table_pdf(cs.as_str(), false, false);
+    let pw = mem.str_bytes("tbl-secret");
+    let enc = encrypt.encrypt_pdf(plain.as_slice(), pw, mem.str_bytes("owner"), -4, true).unwrap();
+    let tables = inspect_page_tables_maybe_pw(enc.as_slice(), Option.Some(pw), 0).unwrap();
+    debug.assert(tables.len() == 1 && tables[0].num_rows == 3 && tables[0].num_cols == 3, "inspect encrypted table");
+
+    let dst = ops.Rect.{ llx: 50.0, lly: 600.0, urx: 350.0, ury: 700.0 };
+    let edited = resize_tagged_table_box_maybe_pw(
+        enc.as_slice(),
+        Option.Some(pw),
+        0,
+        tables[0].bbox,
+        dst,
+        TABLE_RESIZE_FLAG_AUTO_GROW_ROWS,
+    ).unwrap();
+    let tables_after = inspect_page_tables_maybe_pw(edited.as_slice(), Option.None, 0).unwrap();
+    debug.assert(tables_after.len() == 1, "table survived encrypted edit");
+}

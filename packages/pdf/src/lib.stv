@@ -15,6 +15,7 @@ import doc.labels;
 import doc.ocg;
 import doc.ops;
 import doc.redact;
+import doc.table_edit;
 import doc.tagged;
 import doc.transform;
 import error;
@@ -840,6 +841,40 @@ pub fn extract_all_text_with_password(bytes: &[u8], password: &[u8]) -> Result<s
     let owned = vec.Vec::<u8>.from_slice(bytes);
     let mut d = doc.open_with_password(owned, password)?;
     return extract_all_text_from_doc(&mut d);
+}
+
+pub fn inspect_page_tables(pdf_bytes: &[u8], page_idx: usize) -> Result<vec.Vec<table_edit.PageTableInfo>, PdfError> {
+    return table_edit.inspect_page_tables(pdf_bytes, page_idx);
+}
+
+pub fn resize_tagged_table_box(
+    pdf_bytes: &[u8],
+    page_idx: usize,
+    src_rect: ops.Rect,
+    dst_rect: ops.Rect,
+    flags: u32,
+) -> Result<vec.Vec<u8>, PdfError> {
+    return table_edit.resize_tagged_table_box(pdf_bytes, page_idx, src_rect, dst_rect, flags);
+}
+
+pub fn resize_tagged_table_grid(
+    pdf_bytes: &[u8],
+    page_idx: usize,
+    struct_elem_idx_opt: Option<u32>,
+    src_rect: ops.Rect,
+    req_col_x: &[f64],
+    req_row_y: &[f64],
+    flags: u32,
+) -> Result<vec.Vec<u8>, PdfError> {
+    return table_edit.resize_tagged_table_grid(
+        pdf_bytes,
+        page_idx,
+        struct_elem_idx_opt,
+        src_rect,
+        req_col_x,
+        req_row_y,
+        flags,
+    );
 }
 
 struct ObjSlot {}
